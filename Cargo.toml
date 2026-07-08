@@ -1,0 +1,11 @@
+# Conclave — get-out-the-way, measure-first rebuild.
+# Crates are added demand-gated: none exists before a slice needs it (SPEC §4, YAGNI).
+# The legacy system lives OUTSIDE this repo at ../conclave.legacy/ (reference only).
+
+[workspace]
+resolver = "2"
+members = ["bench"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.94.1"

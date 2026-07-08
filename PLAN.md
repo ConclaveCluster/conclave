@@ -3,8 +3,8 @@
 ## ▶ Status & Next
 
 - **Spec:** FROZEN v1.0 (D1–D8; spine = get-out-the-way drift budget + determinism).
-- **Done:** SPEC frozen. Phase-0 bootstrap in progress.
-- **Next:** `F1` — Workspace & toolchain.
+- **Done:** SPEC frozen · genesis commit `baa9e2c` · **F1** (workspace + toolchain + `conclave-bench` skeleton).
+- **Next:** `F2` — Gate ladder (`just`): `just check` (frequent) / `just test` (between-rounds) / `just ci` (end-of-slice + drift gate).
 - **Loop:** Foundation tasks (`F*`) run the **lightweight** inner loop (Test Writer → Implementer → Process Reviewer + wiring audit) — the full crew doesn't exist until `F5`. From `S0` on, the **full** adversarial loop applies. Every task: build → gate green → atomic **signed** commit → update this block in the same commit.
 
 ---
@@ -13,7 +13,7 @@
 
 Built lightweight; each an atomic signed commit leaving the gate green. `F3`/`F5`/`F6` complete the Phase-0 bootstrap (methodology Steps 0.6–0.7).
 
-- **F1 — Workspace & toolchain.** Cargo workspace skeleton; `rust-toolchain.toml` pinned (local ≡ CI); `rustfmt.toml`; clippy `-D warnings`; `.gitignore`. **AC:** `cargo build` + `cargo fmt --check` + `cargo clippy` clean on the empty workspace.
+- **F1 — Workspace & toolchain.** ✅ **Done.** Cargo workspace — a virtual manifest needs ≥1 member, so the `conclave-bench` skeleton crate (the ruler; `S0` fills it) lands here; `rust-toolchain.toml` pinned 1.94.1 (local ≡ CI); `rustfmt.toml` (edition 2024, width 120). **AC met:** `cargo build` + `cargo fmt -- --check` + `cargo clippy -- -D warnings` clean.
 - **F2 — Gate ladder (`just`).** The three tiers (SPEC §3): `just check` (frequent), `just test` (between-rounds), `just ci` (end-of-slice, invokes the drift gate). **AC:** each recipe runs; `just ci` is the pre-commit gate.
 - **F3 — Workflow template + PROJECT_CONTEXT.** Obtain the clean `adversarial-development-workflow-template.md` (lift from a sibling project or strip the legacy copy); run its Step-0 self-bootstrap to fill PROJECT_CONTEXT / AGENT_ASSIGNMENTS for the greenfield — composition root, the **overhead forbidden-patterns**, the gate ladder, the **drift oracle**. Confirm nuanced fields with the operator. **AC:** filled `adversarial-development-workflow.md` exists; PROJECT_CONTEXT names the greenfield entry points + the get-out-the-way patterns.
 - **F4 — `CLAUDE.md` constitution.** Cold-start entry point: what Conclave is; document hierarchy + "SPEC wins"; resume protocol; gate ladder + "green only by recipe"; the two spine invariants; one-line workflow summary. **AC:** a cold session can resume from it alone.
