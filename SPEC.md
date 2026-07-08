@@ -1,6 +1,6 @@
 # Conclave — Specification
 
-> Status: **FROZEN v1.0** · D1–D8 · 2026-07-08 · operator sign-off recorded
+> Status: **FROZEN v1.1** · D1–D9 · 2026-07-08 · operator sign-off recorded
 > Mantra: **get out the way.** The hardware's capability is the target; software's only job is to stay out of its way.
 
 ---
@@ -21,6 +21,7 @@ Conclave is a **deterministic, replicated, low-latency state-machine runtime in 
 - **Measure-first ladder.** Nothing is built without (a) the hardware floor it stands on being measured, and (b) a drift budget it must stay within. The product grows one measured layer at a time.
 - **Mechanical sympathy, re-earned by measurement.** The split-path idea from the legacy system — a zero-allocation synchronous hot path (polling, single-writer SPSC rings) + an async management path — is carried forward as a **hypothesis validated per layer by the drift gate**, never as an assumption. A layer keeps a design only if the numbers justify it.
 - **The drift gate.** Each layer's benchmark is a **tail-vs-offered-rate curve** (open-loop, coordinated-omission-corrected). A run is diffed against the prior layer's baseline; drift beyond budget is an automatic finding — *"this layer failed to get out of the way."*
+- **Standards over reinvention (D9).** Where a proven, hardened standard (algorithm, format, library, methodology) meets a requirement, use it. Hand-roll ONLY when the drift gate *measures* the standard standing in the hardware's way — recorded per-case in §8. The gate arbitrates, so "don't reinvent the wheel" and "get out the way" never conflict: the number decides.
 
 ## 3. Commands (the gate ladder)
 
@@ -65,7 +66,8 @@ Grows demand-gated. Foundation establishes only: a Rust workspace, a `bench/` ha
 | **D5** | **Same-host transport** | **OPEN.** The floor probes measure in-process ring / IPC / UDP-loopback / fsync; which the product uses is decided BY those measurements, not before. | OPEN — first transport slice |
 | **D6** | **Command / state-machine API shape** | **OPEN.** | OPEN — first single-node-log slice |
 | **D7** | **Durability / fsync policy** | **OPEN.** | OPEN — durability slice |
-| **D8** | **Consensus protocol** | **OPEN.** Raft is the presumptive default (legacy-proven), re-confirmed against measurement at the consensus slice — not assumed. | OPEN — consensus slice |
+| **D8** | **Consensus protocol** | **OPEN.** Raft is the presumptive algorithm; per **D9** a proven Raft *library* (`raft-rs`, `openraft`) is evaluated FIRST — hand-roll only if the drift gate measures it standing in the way. (Reverses the legacy hand-roll-Raft stance that produced holes like PR-7.) | OPEN — consensus slice |
+| **D9** | **Standards over reinvention** | **Prefer a proven standard / library — RESOLVED 2026-07-08.** Where a hardened standard (algorithm, format, library, methodology) meets a requirement, use it; reinvent ONLY when the drift gate measures it exceeding budget, recorded per-case as its own §8 row with the numbers. Rationale: hardened wheels are usually more correct (esp. consensus, crypto), and reinventing burned enormous effort in the legacy (hand-rolled Raft → the PR-7 divergence hole). The drift gate arbitrates, so this never conflicts with the get-out-the-way spine. Rejected: hand-roll-first (the legacy stance). | RESOLVED |
 
 ## 9. Domain model (the destination, resolved incrementally)
 

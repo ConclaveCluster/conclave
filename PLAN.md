@@ -2,7 +2,7 @@
 
 ## ▶ Status & Next
 
-- **Spec:** FROZEN v1.0 (D1–D8; spine = get-out-the-way drift budget + determinism).
+- **Spec:** FROZEN v1.1 (D1–D9; spine = get-out-the-way drift budget + determinism; D9 = standards over reinvention).
 - **Done:** SPEC frozen · genesis `baa9e2c` · **F1** (workspace + toolchain + skeleton) · **F2** (`just` gate ladder).
 - **Next:** `F3` — Workflow template + PROJECT_CONTEXT: drop in `adversarial-development-workflow-template.md`, self-bootstrap it for the greenfield.
 - **Loop:** Foundation tasks (`F*`) run the **lightweight** inner loop (Test Writer → Implementer → Process Reviewer + wiring audit) — the full crew doesn't exist until `F5`. From `S0` on, the **full** adversarial loop applies. Every task: build → gate green → atomic **signed** commit → update this block in the same commit.
