@@ -43,187 +43,161 @@ When the user invokes this file (e.g., "implement M5.T3, follow @adversarial-dev
 
 ```
 ## Project
-Conclave — a Rust framework for deterministic, replicated state machines with
-native Raft consensus (a "distributed state machine runtime" for financial
-systems: order management, matching, risk engines). Programming model inspired
-by Aeron Cluster + the LMAX Disruptor mechanical-sympathy tradition. 15 crates,
-~3,870+ tests. Roadmap: docs/plans/roadmap.md. Progress: docs/plans/progress.md.
+Conclave — a deterministic, replicated, low-latency state-machine runtime in
+Rust (the Aeron-Cluster problem domain), rebuilt GROUND-UP under continuous
+measurement. Spine invariants (SPEC §1): (1) PERFORMANCE — "get out the way":
+no layer adds overhead beyond its justified drift budget from the measured
+hardware floor; overhead is a defect. (2) CORRECTNESS — determinism: identical
+ordered inputs produce byte-identical state on every replica; no side channels.
+Governance: SPEC.md (FROZEN, §8 = decision log), PLAN.md (▶ Status & Next +
+DEBT-N ledger). If two disagree, SPEC wins. Legacy is reference-only at
+../conclave.legacy/ — its lessons are carried, its code is not.
 
-## Core Model (the determinism contract)
-ALL inputs flow through a Raft-replicated log in total order as ClusterMessage:
-client messages, timer events, session lifecycle, inter-service messages,
-external ingestion, snapshot markers. Every replica processes the same sequence
-on a single-threaded service loop, producing byte-identical state. NO side
-channels — if it affects state, it is a log entry.
+## The Method (measure the floor, then defend it)
+The product grows one MEASURED layer at a time up the ladder (SPEC §12): nothing
+is built without (a) the hardware floor it stands on measured, and (b) a drift
+budget it must stay within. Each layer's benchmark is a tail-vs-offered-rate
+curve (open-loop, coordinated-omission-corrected); a run is diffed against the
+prior layer's baseline, and drift past budget (D4: p99.9 up >2x OR max throughput
+down >20%) is an automatic finding. Mechanical-sympathy designs (zero-alloc hot
+path, single-writer SPSC rings, split hot/management path) are carried from
+legacy as HYPOTHESES validated per layer by the gate — never assumed. D9: prefer
+a proven standard/library; hand-roll only when the gate measures it standing in
+the way, recorded in §8.
 
 ## Tech Stack
-Rust, pinned via rust-toolchain.toml (1.94.x). Native consensus
-(conclave-consensus, NOT openraft). Key libs: rkyv 0.8 (zero-copy serde;
-the `validation` feature is now `bytecheck`), ringbuf + memmap2 (mmap SPSC ring
-buffers), slab (O(1) sessions), bumpalo (per-batch arena), crossbeam-utils
-(CachePadded), mio (hot-path polling), quinn (QUIC, primary transport), tokio
-(management path ONLY), hdrhistogram (latency). Test runner: cargo-nextest.
+Rust, pinned via rust-toolchain.toml (1.94.1), edition 2024. Task runner: `just`.
+Tests: `cargo test` (nextest adopted only if a slice needs its grouping —
+D9/measured). Standards-first (D9), adopted per-slice ON MEASUREMENT not
+up-front: HdrHistogram or dependency-free sorted percentiles (harness);
+ringbuf/rtrb (SPSC rings); rkyv (zero-copy serde); quinn (QUIC); raft-rs/openraft
+(consensus, evaluated before any hand-roll); RustCrypto/ring (crypto). No crate
+or dependency exists before a slice needs it (YAGNI, SPEC §4).
 
 ## How to Run Tests (ALWAYS via `just`, never raw cargo)
-`just test`        — cargo nextest run --workspace (the inner loop).
-`just check`       — fmt + clippy + the five static gate scripts (seconds).
-`just ci`          — check + alloc_guard_ci + nextest --workspace (full DoD).
-`just verify`      — alias for `just ci`.
-Targeted:  cargo nextest run -p conclave-node --test e2e_smoke_test
-           cargo nextest run -p conclave-node --test wiring_verification
-           cargo nextest run -p conclave-core -- <test_name>
+`just check` — fmt + `clippy --all-targets -- -D warnings` (frequent; a dev
+crutch, NOT a commit gate). `just test` — check + `cargo test --all`
+(between-rounds). `just ci` — test + the drift gate (end-of-slice, pre-commit
+ONLY; the drift gate itself lands in F7). "Green" is defined ONLY by these recipes.
 
 ## Cheap Mechanical Gate (Step 3.5 — orchestrator-run, every round)
-Six fast checks the orchestrator runs ITSELF after Step 3, before spawning any
-reviewer (does NOT replace reviewers or the Step 5.5 wiring audit):
-`cargo fmt --all --check` (clean) ; `cargo build --workspace` (shipping binaries
-compile) ; `cargo clippy --workspace -- -D warnings` (zero warnings) ; the five
-static scripts (check-unwired-exports.sh, check-dead-fields.sh,
-check-no-ignored-tests.sh, check-no-unimplemented.sh, check-no-direct-sync-all.sh —
-i.e. everything `just check` runs) ; an INDEPENDENT re-run of the implementer's
-claimed-passing nextest command (fabricated-green guard) ; and a phantom-wiring
-grep (each new component is a field on ConclaveNode/a sub-struct, instantiated
-in new()/start(), and referenced from a non-#[cfg(test)] path). See Step 3.5.
+After Step 3, before spawning any reviewer (does NOT replace reviewers or the
+Step 5.5 wiring audit): `cargo fmt --all -- --check` (clean) ; `cargo build`
+(shipping build compiles) ; `cargo clippy --all-targets -- -D warnings` (zero
+warnings) ; a FABRICATED-GREEN GUARD — independently re-run the exact tests the
+implementer claimed green, from a clean tree ; from S0 on, a FABRICATED-DRIFT
+GUARD — independently re-run the slice's benchmark and confirm within budget vs
+the recorded baseline (never trust a claimed number) ; and a phantom grep — each
+new component is instantiated on a PRODUCTION path (not a #[cfg(test)] seam) and
+returns real values off the test path.
 
-## Full CI Command (definition of done)
-`just ci` (= `just verify`) is the END-OF-SLICE / pre-commit gate: `cargo fmt`,
-`cargo clippy --workspace -- -D warnings`, the five static gate scripts, the
-alloc_guard_ci allocation test, then `cargo nextest run --workspace`. Report
-success only when the FULL `just ci` is green at the final commit. Root-cause any
-failure by isolated re-run — a real defect reproduces isolated; a scheduling
-flake passes isolated. (e2e_admin_leadership_transfer is timing-sensitive and
-may need a re-run; that is documented, not license to ignore a reproducible
-failure.)
+## Full CI Command (end-of-slice / pre-commit gate)
+`just ci` is the pre-commit gate: fmt, `clippy -- -D warnings`, `cargo test
+--all`, then (from F7) the drift gate — benchmark the slice, diff the baseline,
+FAIL past the D4 budget naming the drifted metric. Report success only when the
+FULL `just ci` is green at the final commit. Root-cause any flake by isolated
+re-run; zero flaky tests is the standard.
 
-## Production Entry Points (the composition / assembly path)
-ConclaveNode::start::<Service>()  — crates/conclave-node/src/node/mod.rs:216
-  (the production duty-cycle wiring; the wiring auditor traces from HERE).
-ConclaveNode::new(config)         — crates/conclave-node/src/node/mod.rs:188.
-ConclaveClient::connect()         — crates/conclave-client/src/client.rs:472.
-"Wired" (Integration-First Rule) means ALL of: (1) stored as a field on
-ConclaveNode (or a sub-struct it owns); (2) instantiated in ::new() or ::start();
-(3) called from the duty cycle or a production code path; (4) asserted in
-crates/conclave-node/tests/wiring_verification.rs; (5) exercised by
-crates/conclave-node/tests/e2e_smoke_test.rs. 100% unit coverage with zero
-production callers = dead code, not done.
+## Production Entry Points (the composition path the wiring auditor traces from)
+EMERGING — the greenfield has no runtime yet. Current: the `conclave-bench`
+harness binaries/runner (bench/, slice S0). The runtime composition root (the
+single-writer duty loop / node assembly) appears at ladder L2+ and is recorded
+HERE the slice it is created. "Wired" (Integration-First) means: instantiated on
+a production path, called from it, and proven by a behavioral test through the
+same entry point a real caller uses — not merely exported or unit-tested.
 
-## Split-Path Architecture (which rules apply where)
-HOT PATH (message processing): synchronous polling loop, mio, dedicated OS
-thread, ZERO heap allocation during steady state, NO tokio / NO async-await,
-target <50µs p99. SPSC ring buffers only — exactly ONE writer per buffer,
-enforced by &mut ownership; no mutexes / no atomic CAS on the hot path.
-MANAGEMENT PATH (Raft, admin, egress bridges): tokio async, standard heap,
-best-effort latency. Per-service dedicated threads with optional CPU pinning
-and catch_unwind panic isolation (M5.T1).
+## Type, Allocation & Concurrency Conventions (bind as each layer arrives)
+On a MEASURED hot path: zero steady-state heap allocation (pre-allocate/reuse;
+arena/slab/ring), zero-copy views over copies, single-writer SPSC rings (exactly
+one writer, enforced by &mut — no mutex/CAS on the hot path). Overhead is a
+defect measured as drift, not a NOTE. These bind from the first hot-path slice;
+before it there is nothing to constrain — do not pre-impose them speculatively.
 
-## Type & Allocation Conventions
-Message encoding: rkyv zero-copy (deserialize-in-place, no per-message alloc).
-Buffers: ringbuf + memmap2. Sessions: slab, indexed O(1) by SessionId.
-Per-batch temps: bumpalo (bulk dealloc). Cache alignment: crossbeam-utils
-CachePadded to prevent false sharing. On the hot path, every Vec/String/Box/Arc/
-HashMap allocation must be justified or eliminated — look for a reusable
-pre-allocated buffer before claiming "allocates per call". The alloc_guard_ci
-test enforces zero steady-state allocation; do not regress it.
+## Time & ID Conventions (determinism; bind from the first apply-path slice)
+NO system-clock (SystemTime::now / Instant) or RNG reads on the apply/replay path
+— they break determinism (the SPEC §1 correctness spine). Time/sequence inputs
+are injected and logged, never ambient. Applies from ladder L2 (the first apply
+loop); the harness (S0) MAY read the clock — it is measurement, not the
+replicated state machine.
 
-## Time & ID Conventions
-NO system clock (SystemTime::now / Instant) reads on the apply/hot path — they
-break determinism. Timers fire LEADER-ONLY through the Raft log (AP1.T3), never
-from wall-clock on a follower. MiFID nanosecond timestamps (M10) are a
-management-path concern. SessionId is a slab index. Snapshot coordination uses
-the FRAME_TYPE_TAKE_SNAPSHOT sentinel through the SPSC ring buffer; service
-state travels as a "service-state-v1" frame.
-
-## Concurrency & Determinism Model
-Single-writer per ring buffer (compile-time via &mut). All state-affecting
-inputs are total-ordered through the Raft log. On the APPLY path there must be:
-no HashMap/HashSet iteration order dependence, no system-clock reads, no
-thread-scheduling dependence, no I/O. Three-layer idempotency (M1.T9) survives
-failover: (1) client time-windowed dedup of (session_id, correlation_id);
-(2) ingress per-session sequence-gap detection; (3) optional service-layer
-on_idempotent_message(). All three are snapshotable.
-
-## Forbidden Patterns
-1.  async/await, tokio, or `.await` on the service hot path (on_message /
-    on_timer_event are synchronous) — SPLIT-PATH violation.
-2.  Heap allocation on the hot path during steady state — pre-allocate; slab for
-    sessions, bumpalo for per-batch temps.
-3.  Any state-affecting operation bypassing the Raft log (a side channel). All
-    inputs are ClusterMessage log entries.
-4.  MPMC channels or mutexes between the adapter thread and a service thread —
-    SPSC ring buffers only, single writer.
-5.  Nondeterminism on the apply path: HashMap iteration, system-clock reads,
-    thread-scheduling dependence, or I/O.
-6.  Skipping catch_unwind panic isolation on a service thread (M5.T1).
-7.  Skipping any idempotency layer (M1.T9) — elections/failover cause duplicates.
-8.  New entries in .unwired-exports-allowed.toml / .dead-fields-allowed.toml /
-    ignored-tests-allowlist.txt without a tracking issue ID + expiry milestone.
-9.  Stubs on runtime paths: todo!(), unimplemented!(), bail!("not implemented"),
-    a trait default returning Err("not implemented"), hardcoded/fake returns.
-10. Speculative / future-milestone code: config fields not READ by production,
-    traits/errors/infra for features that do not exist yet.
-11. Phantom-in-production: a component that only produces real values through a
-    #[cfg(test)] / test-harness seam, while the production path gets a no-op /
-    empty / zero-value implementation. A field wired per the Integration-First
-    Rule but never READ from a production path is phantom-wired — a BLOCKER, not
-    a stub to fill in later.
-12. Docstring–code divergence on a load-bearing path: a `///` doc that claims
-    behavior the code does not implement. On a load-bearing path this is a
-    CORRECTNESS finding, not a style nit — the doc is the contract the next
-    reader trusts.
-13. No "legacy"/backward-compat naming; raw `cargo` in place of `just`; any
-    Cargo `#[cfg(feature)]` gate (everything compiles unconditionally).
+## Forbidden Patterns (automatic findings)
+1.  Unjustified heap allocation on a measured hot path (pre-allocate / reuse;
+    arena / slab / ring).
+2.  A syscall a batch or reuse avoids on the hot path (per-message sendto vs
+    sendmmsg; a read()/write() a mmap/ring avoids).
+3.  An extra thread-hop / task boundary / channel a single-writer ring avoids.
+4.  A lock or atomic CAS where single-writer &mut ownership suffices.
+5.  A copy a borrow / zero-copy view avoids on an audit or hot path.
+6.  Wall-clock or RNG read on the apply / replay path (determinism).
+7.  A layer landing without its drift baseline diffed and within budget (D4) —
+    building ahead of measurement (the definitional non-goal, SPEC §11).
+8.  A recorded latency/throughput figure without harness + environment + run
+    artifact named (a fabricated number).
+9.  Phantom-in-production: a value path that only materializes through a
+    #[cfg(test)] / test-harness seam while the shipping path is a no-op/zero.
+10. Docstring–code divergence on a load-bearing / hot path (the `///` is the
+    contract the next reader trusts) — a CORRECTNESS finding.
+11. Speculative generality / future-layer code ("might need it later" is banned;
+    no crate, config field, trait, or dep before a slice READS it).
+12. Reinventing what a proven standard/library already provides WITHOUT a
+    drift-gate-measured §8 justification (D9).
+13. Stubs on a runtime path: todo!(), unimplemented!(), bail!("not implemented"),
+    a trait default returning Err("not implemented"), fake returns. No
+    "legacy"/back-compat naming; raw `cargo` where a `just` recipe exists.
 
 ## Suppression Syntax (for sham-fix detection)
-Rust: `#[allow(...)]` (especially `#[allow(dead_code)]`, `#[allow(clippy::...)]`)
-added where a lint was flagged ; `#[ignore]` / `#[cfg_attr(_, ignore)]` on a
-failing test ; `#[should_panic]` slapped on to pass ; `#[cfg(test)]`-gating code
-to hide it from a static gate ; adding to .unwired-exports-allowed.toml /
-.dead-fields-allowed.toml / ignored-tests-allowlist.txt to silence a gate ;
-`unwrap_or_default()` / `.ok()` / `let _ = ...` to swallow a checked error ;
-weakening `assert_eq!(x, 5)` → `assert!(x.is_ok())` ; a `.clone()` to dodge a
-borrow error where restructuring is the correct fix ; a blanket
-`#![allow(warnings)]`. Treat any of these applied to a reviewer finding as
-SHAM_FIX, not a fix.
+Rust: `#[allow(...)]` (esp. `#[allow(dead_code)]`, `#[allow(clippy::...)]`) added
+where a lint was flagged ; `#[ignore]` / `#[cfg_attr(_, ignore)]` on a failing
+test ; `#[should_panic]` to pass ; `#[cfg(test)]`-gating code to hide it from a
+gate ; `unwrap_or_default()` / `.ok()` / `let _ = ...` to swallow a checked error
+; weakening `assert_eq!(x, 5)` → `assert!(x.is_ok())` ; a `.clone()` to dodge a
+borrow error where restructuring is correct ; a blanket `#![allow(warnings)]` ;
+AND — specific to this project — WEAKENING A DRIFT BUDGET (raising a threshold,
+widening a tolerance, or disabling/env-gating a drift assertion so a regressing
+layer passes). Any of these applied to a finding is a SHAM_FIX, not a fix.
 
 ## Standing Instructions (every spawned agent inherits these)
 - Read every file FULLY before modifying. Do not skim.
-- Run the COMPLETE suite via `just` before claiming done: `just check` and
-  `just test` (or `just ci`). Fix every failure at its ROOT CAUSE.
-- NEVER work around a bug (workaround = cheating): no adjusting a test assertion
-  to match wrong output, no unwrap_or_default() to silence an error, no disabling
-  a test, no #[allow] to dodge a lint, no cloning to dodge a borrow error when
-  restructuring is correct. If tempted to cut a corner: STOP and report it.
-- Zero clippy warnings before any commit. One logical task per commit.
+- Run the gate via `just` before claiming done (`just check` / `just test` /
+  `just ci`). Fix every failure at its ROOT CAUSE.
+- NEVER work around a bug (workaround = cheating): no adjusting an assertion to
+  match wrong output, no unwrap_or_default() to silence an error, no disabling a
+  test, no #[allow] to dodge a lint, no weakening a drift budget, no cloning to
+  dodge a borrow error when restructuring is correct. Tempted to cut a corner:
+  STOP and report it.
+- Zero clippy warnings before any commit. One logical task per commit. Commits
+  are GPG-SIGNED and trace to a SPEC AC / Dxx / PLAN task.
 - NEVER add Co-Authored-By or any AI-attribution trailer to a commit.
 - Destructive git (checkout --/restore/reset/clean/stash on shared uncommitted
-  work) is FORBIDDEN without explicit approval. "Out of scope" means STOP EDITING,
-  never REVERT.
+  work) is FORBIDDEN without explicit approval. "Out of scope" means STOP
+  EDITING, never REVERT.
 
 ## Required Test Init/Teardown
-Unit tests: `#[test]`, pure, no I/O. Integration/E2E: multi-node clusters via
-conclave-test-harness with real transport (QUIC/UDP/IPC). Wiring is CI-gated by
-wiring_verification.rs + e2e_smoke_test.rs. Test timing (flake prevention): NO
-fixed sleep(...) as synchronization — use deterministic condition waits
-(wait_until(...) + tokio::task::yield_now() with explicit deadlines), prefer
-controlled/paused test clocks over wall-clock; if a wall-clock sleep is truly
-required, document why in the test. Poll actual observable values (e.g. a
-counter), not internal proxies like last_applied.
+EMERGING with the code. Unit tests: `#[test]`, pure, no I/O. Benchmarks (the
+harness, S0): open-loop, coordinated-omission-corrected, tail-only; every run
+names harness + environment + artifact. Multi-node integration (from L4) uses
+real transport; wiring proven behaviorally, not by export. Test timing (flake
+prevention): NO fixed sleep(...) as synchronization — deterministic condition
+waits with explicit deadlines; controlled/paused clocks over wall-clock; poll
+actual observable values, not internal proxies.
 
 ## Test-discipline invariants (Step 1.5 conformance)
 The orchestrator checks the Step-2 tests against these in Step 1.5, BEFORE the
 implementer runs (coverage-complete is not enough):
-- BEHAVIORAL PROOF: a test asserts on externally observable behavior — client
-  receives a response, a counter increments, a message arrives at a destination,
-  a file is written. "Field is Some / vec non-empty / last_applied advanced" is
-  NOT behavioral proof.
-- MULTI-NODE / FAILOVER class: any test asserting convergence or replicated
-  state must poll the ACTUAL applied values across nodes with an explicit
-  deadline, never a single node's internal counter as a proxy.
-- LATENCY class: tail percentiles ONLY (p99 / p99.9 / p99.99 / p99.999) with a
-  hard, assertable threshold — never p50/p90/mean. Env-gate expensive tail
-  budgets so CI is not held hostage to host jitter, but keep the threshold real.
-- DETERMINISM class: a byte-identical-replay assertion must feed identical
-  inputs through identical ordering and assert byte equality of the serialized
+- BEHAVIORAL PROOF: assert on externally observable behavior (a response, a
+  counter, a written artifact, a measured RTT) — "field is Some / vec non-empty"
+  is not proof.
+- DRIFT as CO-EQUAL ORACLE: for any slice on a measured path, a drift-budget
+  assertion (this slice's benchmark vs the prior baseline, D4) is written
+  ALONGSIDE the behavioral test and is equally hard to fake; the implementer may
+  weaken NEITHER. A slice with no drift assertion on a measured path is a
+  Step-1.5 FAIL.
+- LATENCY / BENCHMARK class: tail percentiles ONLY (p99 / p99.9 / p99.99 /
+  p99.999), open-loop + CO-corrected, with a hard assertable budget — never
+  p50/p90/mean; env-gate the absolute number for host jitter but keep the
+  relative drift real.
+- DETERMINISM class (from L2): a byte-identical-replay assertion feeds identical
+  inputs through identical ordering and asserts byte equality of serialized
   state, with no wall-clock / HashMap-iteration input leaking in.
 ```
 
@@ -265,7 +239,7 @@ always — a review is judgment); and Step 5.5 (wiring audit). When in doubt, it
 NOT hygiene-only — use opus.
 ```
 
-**Step 4.5 (`rust-low-latency-expert`) is mandatory for any Tier-0 change** — consensus, replication, durability, the hot path, or determinism — and recommended for everything else (its domain lens is cheap and calibrates trust). **Step 4.6 (Security Auditor) is mandatory for any change touching authentication/authorization, transport security (PSK/TLS), multi-tenant or per-session isolation, the admin HTTP surface, input parsing/deserialization (rkyv/wire frames), secrets or key handling, the audit hash-chain (SEC Rule 613/CAT), or encryption-at-rest; recommended otherwise (a clean security pass on a non-security change is cheap and calibrates trust).** Step 4.6 is distinct from Step 4.5: the domain expert reviews correctness / invariants / performance; the security auditor reviews the *adversary's* view (threat model, exploitability, fail-open vs fail-closed). Step 5.5 is **mandatory** — it is the last line of defense against phantom wiring, Conclave's most-documented failure mode.
+**Step 4.5 (`rust-low-latency-expert`) is the GET-OUT-THE-WAY / drift reviewer — mandatory for any change on a MEASURED path** (the hot path, a transport, a ring, consensus, durability) or any determinism-affecting change; it owns the drift number and hunts the overhead forbidden-patterns even when the number happens to pass on a quiet box. Recommended for everything else (cheap, calibrates trust). **Step 4.6 (Security Auditor) is mandatory for any change touching input parsing / deserialization (wire frames, rkyv), transport security, secrets / key handling / crypto, or the process/network attack surface** — emerging as those layers arrive on the ladder; recommended otherwise. Step 4.6 is distinct from Step 4.5: the domain expert reviews correctness / invariants / overhead; the security auditor reviews the *adversary's* view (threat model, exploitability, fail-open vs fail-closed). Step 5.5 is **mandatory** — it is the last line of defense against phantom wiring, the legacy system's most-documented failure mode.
 
 ---
 
