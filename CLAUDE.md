@@ -1,0 +1,120 @@
+# Conclave — Constitution
+
+> The entry point a cold session reads **before anything else.** One line:
+> read this → **`PLAN.md` ▶ Status & Next** → resume. **`SPEC.md` wins** over
+> everything. **"Green" is defined ONLY by the `just` recipes.**
+
+## What Conclave is
+
+A **deterministic, replicated, low-latency state-machine runtime in Rust** — the
+Aeron-Cluster problem domain (clients submit commands to a replicated cluster;
+every replica applies the same totally-ordered log and produces byte-identical
+state) — **rebuilt ground-up under continuous measurement.** The legacy system
+is reference-only, outside this repo at `../conclave.legacy/`; its lessons are
+extracted, its code is not carried.
+
+## The two spine invariants (never break)
+
+1. **Performance — "get out the way."** No layer may add latency/throughput
+   overhead beyond its justified **drift budget** from the measured hardware
+   floor. **Overhead is a defect, not a tradeoff.**
+2. **Correctness — determinism.** Identical, totally-ordered inputs produce
+   byte-identical state on every replica, forever re-auditable. **No side
+   channels — if it affects state, it is a log entry.** No wall-clock/RNG on the
+   apply path.
+
+The discipline that enforces the performance spine: **measure the floor, then
+defend it.** Every layer is benchmarked against the prior layer's baseline and
+gated on drift.
+
+## Document hierarchy — if any two disagree, SPEC wins
+
+1. **`SPEC.md`** — the authoritative contract. **FROZEN, versioned** (currently
+   v1.1). Numbered sections; **§8 is the ADR log** (dated `Dxx` rows: rationale +
+   rejected alternatives). Scope/decision changes are a **versioned revision + a
+   new dated row**, never a silent mid-build patch.
+2. **`PLAN.md`** — task breakdown for the current milestone. Holds the **▶ Status
+   & Next** resume pointer (top) and the **`DEBT-N` ledger** (bottom). Later
+   milestones are demand-gated, not pre-committed.
+3. **`adversarial-development-workflow.md`** — the per-slice inner loop; Section A
+   is the filled `PROJECT_CONTEXT` / `AGENT_ASSIGNMENTS` every subagent receives.
+4. **`build-methodology.md`** — the outer-loop genesis & governance methodology.
+
+Every code change traces to a SPEC acceptance criterion / `Dxx`, or a PLAN task.
+No orphan work. Undefined behavior → **STOP and raise a §8 decision**, never a
+silent choice.
+
+## Resume protocol (fresh session: do this FIRST)
+
+Conversation memory is **not** the source of truth — the repo is.
+
+1. Read this file (`CLAUDE.md`).
+2. **`PLAN.md` → the ▶ Status & Next block** at the very top: current spec
+   version, what's Done, the **exact Next task**, and which loop applies. This is
+   the canonical resume pointer.
+3. **`SPEC.md`** status header + skim **§8** (the `Dxx` ADR log) for the *why*.
+   **Do not re-derive frozen decisions.**
+4. `git log --oneline -15`, then run the **frequent gate** (`just check`) — confirm
+   the baseline is clean. (The prior slice's end-of-slice gate already established
+   the heavier suites green; don't re-run them just to resume.)
+5. Execute the Next task via the per-task loop below; end by updating the ▶ block.
+
+## The gate ladder — green ONLY by these recipes
+
+Task runner is `just`. A passing functional gate that **regresses the drift
+budget is NOT green** (the drift gate wires into `just ci` at task F7).
+
+| Recipe | Tier | Does | Role |
+|---|---|---|---|
+| `just check` | **frequent** | `fmt --check` + `clippy --all-targets -D warnings` | dev crutch, seconds — **NOT a commit gate** |
+| `just test`  | **between-rounds** | `check` + `cargo test --all` | integration gate, between adversarial rounds |
+| `just ci`    | **end-of-slice** | `test` + the **drift gate** | **pre-commit ONLY** — the commit gate |
+
+**Commit rule:** green from **every** tier is required to commit. Commits are
+**atomic, signed, one logical task**, land on trunk, and **update the `PLAN.md` ▶
+block in the same commit.**
+
+**Flake triage:** **zero flaky tests** is the standard — flakes are blockers,
+root-caused by construction, never suppressed. Triage by **isolated re-run** (the
+suspect test alone, serially): a real defect reproduces an assertion/output diff
+*in isolation*; an environmental/parallel-starvation flake passes isolated.
+
+## Architecture invariants (the big picture — takes several files to see)
+
+- **Measure-first ladder.** Nothing is built without (a) the hardware floor it
+  stands on being measured and (b) a drift budget it must stay within. The
+  product grows **one measured layer at a time**; no crate exists before a slice
+  needs it (SPEC §4).
+- **The drift gate is a co-equal oracle** with the behavioral test. Each layer's
+  benchmark is a **tail-vs-offered-rate curve** (open-loop, coordinated-omission-
+  corrected); a run is diffed against the prior layer's baseline and drift past
+  budget (D4: p99.9 >2× **or** max throughput down >20%) is an automatic finding.
+- **Benchmarks are tail-only** (D3): p99 / p99.9 / p99.99 / p99.999 (+ min/max/n).
+  **Never p50/mean as a headline.** Every recorded number names its harness,
+  environment, and run artifact — **no fabricated figures.**
+- **Standards over reinvention (D9).** Where a hardened standard (algorithm,
+  format, library, methodology) meets a requirement, **use it.** Hand-roll ONLY
+  when the drift gate *measures* it standing in the way — recorded as its own §8
+  row with the numbers. The gate arbitrates, so D9 never conflicts with the spine.
+- **Split-path is a hypothesis, not an assumption.** The legacy zero-alloc
+  synchronous hot path (polling, single-writer SPSC rings) + async management
+  path is carried forward **only if the drift gate justifies it per layer.**
+
+## Hard, easy-to-violate invariants
+
+- Standard Rust, `rustfmt`, `clippy -D warnings`, **zero warnings — always.**
+- **Overhead forbidden-patterns on a measured hot path** (each an automatic
+  finding unless a §8 decision justifies it): no unjustified heap allocation; no
+  syscall a batch/reuse avoids; no extra thread-hop/task boundary; no lock/CAS
+  where single-writer ownership suffices; no copy a borrow avoids; **no
+  wall-clock/RNG on the apply path** (determinism).
+- **"Done" = works AND within drift budget.** Overhead is a defect, not a NOTE.
+- **Speculative generality is banned** — "might need it later" is not a reason.
+
+## Workflow (one line)
+
+Per task: **context → adversarial inner loop → full gate (`just ci`) green →
+atomic signed commit to trunk → update the `PLAN.md` ▶ block, same commit.**
+Foundation (`F*`) tasks run the *lightweight* inner loop (test writer →
+implementer → process reviewer + wiring audit); from slice `S0` on, the **full**
+adversarial loop applies (see `adversarial-development-workflow.md`).
