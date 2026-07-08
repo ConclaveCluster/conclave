@@ -1,0 +1,104 @@
+# Conclave — Specification
+
+> Status: **FROZEN v1.0** · D1–D8 · 2026-07-08 · operator sign-off recorded
+> Mantra: **get out the way.** The hardware's capability is the target; software's only job is to stay out of its way.
+
+---
+
+## 1. Objective
+
+Conclave is a **deterministic, replicated, low-latency state-machine runtime in Rust** — the Aeron-Cluster problem domain (clients submit commands to a replicated cluster; every replica applies the same totally-ordered log and produces identical state) — **rebuilt ground-up under continuous measurement.**
+
+**Spine invariants** (the two things that must never break):
+
+- **Performance — "get out the way."** No layer may add latency/throughput overhead beyond its justified **drift budget** from the measured hardware floor. Overhead is a *defect*, not a tradeoff.
+- **Correctness — determinism.** Identical, totally-ordered inputs produce byte-identical state on every replica, forever re-auditable. No side channels — if it affects state, it is a log entry.
+
+**The discipline that enforces the performance spine:** *measure the floor, then defend it.* Every layer is benchmarked against the previous layer's baseline and gated on drift.
+
+## 2. Architecture (the method, not the product)
+
+- **Measure-first ladder.** Nothing is built without (a) the hardware floor it stands on being measured, and (b) a drift budget it must stay within. The product grows one measured layer at a time.
+- **Mechanical sympathy, re-earned by measurement.** The split-path idea from the legacy system — a zero-allocation synchronous hot path (polling, single-writer SPSC rings) + an async management path — is carried forward as a **hypothesis validated per layer by the drift gate**, never as an assumption. A layer keeps a design only if the numbers justify it.
+- **The drift gate.** Each layer's benchmark is a **tail-vs-offered-rate curve** (open-loop, coordinated-omission-corrected). A run is diffed against the prior layer's baseline; drift beyond budget is an automatic finding — *"this layer failed to get out of the way."*
+
+## 3. Commands (the gate ladder)
+
+Three tiers (recipes pinned at Foundation):
+- **frequent** — build + unit/fast tests. Seconds. Dev crutch, **not** a commit gate.
+- **between-rounds** — fmt + `clippy -D warnings` + full test.
+- **end-of-slice** (pre-commit only) — between-rounds + the **drift gate** (benchmark the slice, diff the baseline, assert within budget). **Green from every tier is required to commit.**
+
+Task runner: `just` (legacy convention). Exact recipes are a Foundation task.
+
+## 4. Project structure
+
+Grows demand-gated. Foundation establishes only: a Rust workspace, a `bench/` harness crate (the ruler), and `docs/` (SPEC/PLAN/decisions). No crate exists before a slice needs it. `conclave.legacy/` is read-only reference.
+
+## 5. Code style — hard invariants
+
+- Standard Rust (`rustfmt`, `clippy -D warnings`), zero warnings — always.
+- **Overhead forbidden-patterns (get-out-the-way).** On a measured hot path: no unjustified heap allocation; no syscall a batch/reuse avoids; no extra thread-hop or task boundary; no lock/CAS where single-writer ownership suffices; no copy a borrow avoids; no wall-clock/RNG on the apply path (determinism). Each is an automatic finding unless a §8 decision justifies it.
+- **"Done" = works AND within drift budget.** Overhead is a defect, not a NOTE.
+
+## 6. Testing strategy
+
+- Every slice is built through the **adversarial inner loop** (test-writer → implementer → parallel reviewers → wiring audit), zero-tolerance exit.
+- **The drift gate is a co-equal oracle** with the behavioral test: the Step-2 author writes BOTH the hard-to-fake correctness test AND the slice's drift-budget assertion; the implementer may weaken neither.
+- **Benchmark contract (D3):** open-loop, CO-corrected, **tail percentiles only** — p99 / p99.9 / p99.99 / p99.999 (+ min/max/n). Never p50/mean as a headline. Every recorded number names its harness, environment, and run artifact — no fabricated figures.
+- The Step-4.5 **Performance-architect** reviewer enforces the overhead forbidden-patterns even when a number happens to pass on a quiet box.
+
+## 7. Boundaries
+
+- Trust boundaries: the **client↔node** edge and the **inter-node** channel.
+- Auth / encryption model: **OPEN** — raised as a §8 decision when the first transport slice arrives.
+- **Determinism-as-security:** nondeterminism on the apply path is both a correctness and an integrity defect.
+
+## 8. Decision log (the ADR record — never re-litigated)
+
+| # | Decision | Resolution — dated · rationale · rejected alternatives | Status |
+|---|---|---|---|
+| **D1** | **Language** | **Rust — RESOLVED 2026-07-08.** Mechanical sympathy without a GC (the legacy lesson: GC-pause tail is the enemy of the whole endeavor); deterministic destruction; memory safety. Rejected: Go/Java (GC tail — the reason to leave the JVM model), C/C++ (no memory safety), Zig (ecosystem too thin for this). | RESOLVED |
+| **D2** | **Measurement yardstick** | **Target-emergent drift budget — RESOLVED 2026-07-08.** The measured hardware floor + a per-layer drift budget is the ruler; no fixed external SLA. Rejected: a fixed µs/throughput SLA — it invites building to a fantasy floor, the exact failure the legacy system died of. | RESOLVED |
+| **D3** | **Benchmark methodology** | **Open-loop, CO-corrected, tail-only — RESOLVED 2026-07-08.** Fixed-rate generator, coordinated-omission correction, p99/p99.9/p99.99/p99.999. Rejected: closed-loop / no-CO — it under-reports the tail (the legacy harness's core dishonesty). | RESOLVED |
+| **D4** | **Drift-gate threshold (initial default)** | **p99.9 up >2× OR max sustainable throughput down >20% vs the prior layer's baseline = automatic finding — RESOLVED-as-default 2026-07-08, revisable pre-release.** Rejected: single-point (non-curve) comparison — hides queueing. | RESOLVED |
+| **D5** | **Same-host transport** | **OPEN.** The floor probes measure in-process ring / IPC / UDP-loopback / fsync; which the product uses is decided BY those measurements, not before. | OPEN — first transport slice |
+| **D6** | **Command / state-machine API shape** | **OPEN.** | OPEN — first single-node-log slice |
+| **D7** | **Durability / fsync policy** | **OPEN.** | OPEN — durability slice |
+| **D8** | **Consensus protocol** | **OPEN.** Raft is the presumptive default (legacy-proven), re-confirmed against measurement at the consensus slice — not assumed. | OPEN — consensus slice |
+
+## 9. Domain model (the destination, resolved incrementally)
+
+The eventual core: a replicated log in total order; each node runs a single-threaded apply loop over the log producing identical state; all inputs (commands, timers, session lifecycle) are log entries. This is the **destination** — only the current slice's slice of it is built and specced at a time. Early slices (single-node log, no consensus) are honest way-stations, not the model yet.
+
+## 10. Scope — current thin vertical slice
+
+**Slice 0 — the ruler + the speed of light.** The drift-gated benchmark harness, proven against a trivial in-process echo, plus the hardware-floor probes.
+
+Acceptance criteria:
+- **AC1** — an open-loop, CO-corrected, tail-only benchmark harness emitting `{p99, p99.9, p99.99, p99.999, min, max, n}` + a machine-readable line + a `RUN VALID`/`RUN INVALID` validity gate.
+- **AC2** — floor probe: **in-process SPSC ring** round-trip (latency tail + max throughput).
+- **AC3** — floor probe: **UDP loopback** round-trip (latency tail + max pps).
+- **AC4** — floor probe: **fsync + page-cache write** latency.
+- **AC5** — floor probe: **same-host IPC / shared-memory** round-trip.
+- **AC6** — the floors recorded as the committed **baseline artifact** the drift gate diffs against, each naming harness + environment + run.
+- **AC7** — negative/validity test: a run that loses a sample or can't sustain the offered rate emits `RUN INVALID` and is unusable as a baseline.
+
+## 11. Permanent non-goals (definitional — true NEVER)
+
+- **Being "the fastest in the world" / sub-µs.** Conclave's lane is *within a small measured factor of the hardware floor, in pure GC-free Rust* — not beating a tuned C media driver.
+- **Feature-completeness / an Aeron feature clone.**
+- **Any layer built ahead of its measured floor + drift budget.** This is the definitional non-goal — it is what killed the legacy system.
+- **Speculative generality** — "might need it later" is banned.
+
+## 12. Milestone roadmap (ORDER, demand-gated — not commitment)
+
+`L0` hardware floors (Slice 0) → `L1` framing/encode through one ring → `L2` single-node log append+apply+respond → `L3` client↔node over the chosen same-host transport → `L4` log replication to one follower (no election) → `L5` majority-commit consensus → `L6` durability/fsync policy.
+
+Each rung: measured, drift-gated, and built **only when the prior rung is green.** Numbering is order, not commitment.
+
+## 13. Cross-cutting / operational
+
+- Institutional memory: §8 (the *why*), the `DEBT-N` ledger (deferrals), file-based memory (preferences/lessons).
+- Every recorded latency figure names harness + environment + artifact (no fabricated numbers — D3 corollary).
+- `conclave.legacy/` is reference-only: its lessons are extracted, its code is not carried.

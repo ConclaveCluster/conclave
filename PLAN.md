@@ -1,0 +1,40 @@
+# Conclave — Plan
+
+## ▶ Status & Next
+
+- **Spec:** FROZEN v1.0 (D1–D8; spine = get-out-the-way drift budget + determinism).
+- **Done:** SPEC frozen. Phase-0 bootstrap in progress.
+- **Next:** `F1` — Workspace & toolchain.
+- **Loop:** Foundation tasks (`F*`) run the **lightweight** inner loop (Test Writer → Implementer → Process Reviewer + wiring audit) — the full crew doesn't exist until `F5`. From `S0` on, the **full** adversarial loop applies. Every task: build → gate green → atomic **signed** commit → update this block in the same commit.
+
+---
+
+## Milestone M0 — Foundation (the governing scaffold)
+
+Built lightweight; each an atomic signed commit leaving the gate green. `F3`/`F5`/`F6` complete the Phase-0 bootstrap (methodology Steps 0.6–0.7).
+
+- **F1 — Workspace & toolchain.** Cargo workspace skeleton; `rust-toolchain.toml` pinned (local ≡ CI); `rustfmt.toml`; clippy `-D warnings`; `.gitignore`. **AC:** `cargo build` + `cargo fmt --check` + `cargo clippy` clean on the empty workspace.
+- **F2 — Gate ladder (`just`).** The three tiers (SPEC §3): `just check` (frequent), `just test` (between-rounds), `just ci` (end-of-slice, invokes the drift gate). **AC:** each recipe runs; `just ci` is the pre-commit gate.
+- **F3 — Workflow template + PROJECT_CONTEXT.** Obtain the clean `adversarial-development-workflow-template.md` (lift from a sibling project or strip the legacy copy); run its Step-0 self-bootstrap to fill PROJECT_CONTEXT / AGENT_ASSIGNMENTS for the greenfield — composition root, the **overhead forbidden-patterns**, the gate ladder, the **drift oracle**. Confirm nuanced fields with the operator. **AC:** filled `adversarial-development-workflow.md` exists; PROJECT_CONTEXT names the greenfield entry points + the get-out-the-way patterns.
+- **F4 — `CLAUDE.md` constitution.** Cold-start entry point: what Conclave is; document hierarchy + "SPEC wins"; resume protocol; gate ladder + "green only by recipe"; the two spine invariants; one-line workflow summary. **AC:** a cold session can resume from it alone.
+- **F5 — Agent crew (adapt, don't rebuild).** The legacy `.claude/agents/` defs returned with the move; **re-point them off the old ConclaveNode surface** and seed get-out-the-way standing standards. Bind: test writer (Step 2), implementer (Step 3), and **`rust-low-latency-expert` as the Step-4.5 get-out-the-way / drift reviewer**; process reviewer (Step 4), security auditor (Step 4.6), wiring auditor (Step 5.5). Pin model + memory dir each. **AC:** each bound agent has a greenfield-correct definition + a first standing standard.
+- **F6 — `/next` command.** `.claude/commands/next.md` — resume protocol → next task → adversarial loop. **AC:** `/next` runs the resume protocol and picks up this ▶ block.
+- **F7 — Drift-gate tooling.** The baseline-diff check `just ci` runs: compare a slice's bench JSON to the recorded baseline, apply the **D4** thresholds (p99.9 >2× OR max-throughput >20% drop = fail), name the drifted metric. Trivial until `S0` produces the first baseline; wired now so the gate is real from `S0`. **AC:** given two run artifacts it flags a regression past budget and passes within it.
+
+---
+
+## Milestone M1 — The ruler & the floors
+
+- **S0 — Slice 0: the ruler + the speed of light.** SPEC §10, AC1–AC7 — the open-loop, CO-corrected, tail-only harness + the four hardware-floor probes (in-process ring, UDP-loopback, fsync, IPC) + the committed baseline artifact. **First slice through the FULL adversarial loop.**
+
+---
+
+## Ladder (demand-gated ORDER — not broken down until reached)
+
+`L1` framing/encode through one ring → `L2` single-node log append+apply+respond → `L3` client↔node transport → `L4` replication to one follower → `L5` majority-commit consensus → `L6` durability. Each built **only** when the prior is green + drift-gated (SPEC §12). Numbering is order, not commitment.
+
+---
+
+## Carried debt ledger
+
+*(empty — a `DEBT-N` handle is assigned on the first deferral; cite it by handle in commits / audits / decisions, never in prose.)*

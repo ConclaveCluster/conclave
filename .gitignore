@@ -1,0 +1,74 @@
+# Build artifacts
+/target
+**/*.rs.bk
+*.pdb
+*.d
+*.o
+*.so
+*.dylib
+
+# Profiling & benchmarks
+perf.data
+perf.data.old
+flamegraph.svg
+*.profraw
+*.profdata
+
+# Coverage
+lcov.info
+tarpaulin-report.*
+coverage/
+conclave.legacy/
+
+# Environment & secrets
+.env
+.env.*
+.envrc
+
+# Logs
+*.log
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.#*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Core dumps
+core
+
+# Test artifacts (WAL, snapshots, mmap temp files)
+*.mmap
+*.wal
+*.snap
+
+# Cargo doc output (if generated outside target/)
+/doc/
+
+# Reference code (local only)
+references/
+
+# Fuzzing outputs
+fuzz/target/
+fuzz/artifacts/
+fuzz/corpus/
+
+
+.claude/worktrees/
+
+# Infra — secrets and state
+infra/conclave-bench
+infra/conclave-bench.pub
+infra/.terraform/
+infra/.terraform.lock.hcl
+infra/terraform.tfstate
+infra/terraform.tfstate.backup
+
+# Session runtime lock (transient)
+.claude/scheduled_tasks.lock
