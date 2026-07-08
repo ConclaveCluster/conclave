@@ -55,8 +55,9 @@ Conversation memory is **not** the source of truth — the repo is.
 3. **`SPEC.md`** status header + skim **§8** (the `Dxx` ADR log) for the *why*.
    **Do not re-derive frozen decisions.**
 4. `git log --oneline -15`, then run the **frequent gate** (`just check`) — confirm
-   the baseline is clean. (The prior slice's end-of-slice gate already established
-   the heavier suites green; don't re-run them just to resume.)
+   the clean baseline matches "Done". **If it is not green, STOP and report — never
+   start new work on a red baseline.** (The prior slice's end-of-slice gate already
+   established the heavier suites green; don't re-run them just to resume.)
 5. Execute the Next task via the per-task loop below; end by updating the ▶ block.
 
 ## The gate ladder — green ONLY by these recipes
