@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "metric": "udp-loopback-rt",
+  "unit": "ns",
+  "valid": false,
+  "provenance": {
+    "harness": "conclave-bench open-loop CO-corrected probe",
+    "environment": "c5.9xlarge / Linux 6.1 / isolcpus 4-8",
+    "run": "F7-fixture-cand-invalid-0001"
+  },
+  "max_throughput_hz": 408000,
+  "curve": [
+    {
+      "offered_rate_hz": 100000,
+      "n": 524288,
+      "min": 900,
+      "p99": 4000,
+      "p99_9": 9690,
+      "p99_99": 12000,
+      "p99_999": 18000,
+      "max": 48000
+    },
+    {
+      "offered_rate_hz": 300000,
+      "n": 1048576,
+      "min": 1100,
+      "p99": 7000,
+      "p99_9": 17100,
+      "p99_99": 20000,
+      "p99_999": 30000,
+      "max": 70000
+    }
+  ]
+}

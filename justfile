@@ -16,5 +16,11 @@ test: check
     cargo test --all
 
 # end-of-slice (pre-commit ONLY): tests + the drift gate.
+# The gate runs for real: it builds and invokes `drift-gate` on a committed
+# artifact. Pre-S0 no baseline is recorded, so the gate takes the NoBaseline
+# path and exits 0 — a legitimate "nothing to diff" pass, NOT a skipped check
+# (deleting the D4 comparisons still fails the drift tests). From S0, add
+# `--baseline <committed baseline>` here to enforce the D4 budget.
 ci: test
-    @echo "[ci] drift gate is wired in F7 — until a baseline exists there is nothing to diff."
+    cargo run --quiet -p conclave-bench --bin drift-gate -- \
+        --candidate bench/tests/fixtures/baseline.json
