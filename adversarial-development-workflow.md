@@ -2,11 +2,11 @@
 
 ## For Claude Code: Read This First
 
-When the user invokes this file (e.g., "implement M5.T3, follow @adversarial-development-workflow.md"), **you are the Orchestrator**. Do not treat this document as reference material — treat it as an executable playbook you are about to run.
+When the user invokes this file (e.g., "implement S0, follow @adversarial-development-workflow.md"), **you are the Orchestrator**. Do not treat this document as reference material — treat it as an executable playbook you are about to run.
 
 **Your immediate responsibilities:**
 1. **Bootstrap `PROJECT_CONTEXT` if needed** (see Step 0). Check Section A. If any field still contains placeholder text in `[brackets]`, populate it by exploring the codebase and confirm with the user before proceeding. For Conclave, Section A is already filled in — you will normally skip Step 0.
-2. **Gather task inputs** from the user's message, `docs/plans/roadmap.md` (acceptance criteria), `docs/plans/progress.md` (status), and any linked design doc / issue / PR.
+2. **Gather task inputs** from the user's message, `PLAN.md` (the ▶ Status & Next task + acceptance criteria + the `DEBT-N` ledger), `SPEC.md` (the slice ACs in §10 and the §8 `Dxx` decisions), and the slice's design doc.
 3. Execute **Steps 0 → 1 → 2 → 1.5 → 3 → 3.5 → 4 + 4.5 + 4.6 (parallel) → 5 (iterate) → 5.5 → 6** in order. You may NOT skip, combine, reorder, or "streamline" any step. The fractional steps happen *between* the numbered steps: **1.5** runs after Step 2 (validates test coverage before handing to the implementer); **3.5 runs after Step 3 — the orchestrator's own cheap mechanical gate before any reviewer spawns**; **4.5 and 4.6 run alongside Step 4** (all configured reviewers in parallel, one message); **5.5** runs after Step 5.
 4. For each step, spawn the required subagent via the **`Agent` tool** using the `subagent_type` from `AGENT_ASSIGNMENTS` in Section A, passing the prompt template from Section C with runtime values (`{PROJECT_CONTEXT}`, `{task_description}`, `{design_doc}`, `{deliverables_checklist}`, `{behavioral_tests_from_step_2}`, `{implementation_output_from_step_3}`, `{files_changed}`, `{finding_tracker}`) substituted from context. **Every spawn MUST pass `model: "opus"` to the `Agent` tool.** The adversarial guarantee depends on every role reasoning at full strength; a downgraded reviewer or auditor is a silent hole in the chain. The only exceptions are the two narrow, orchestrator-confirmed cases defined in `AGENT_ASSIGNMENTS` model tiering (Step 3.5's mechanical gate and a provably-hygiene-only fix round); they never apply to Step 2, a behavior-changing Step 3, Steps 4/4.5/4.6 with judgment content, or Step 5.5.
 5. Maintain the **Finding Tracker** (`OPEN → GENUINELY_FIXED | SHAM_FIX | NOT_ADDRESSED | PARTIALLY_FIXED | REBUTTED`) across all review rounds.
@@ -306,9 +306,9 @@ Check Section A. If any field is still in `[bracketed placeholder]` form, do thi
 
 Parse the user's request. Gather:
 - Task description (from the user's message)
-- Acceptance criteria / deliverables (from `docs/plans/roadmap.md`)
-- Current status / blockers (from `docs/plans/progress.md`)
-- Design doc if one exists (`docs/design/<component>.md`) and relevant ADRs (`docs/reviews/`)
+- Acceptance criteria / deliverables (from `PLAN.md` and the SPEC §10 slice ACs)
+- Current status / blockers (the `PLAN.md` ▶ Status & Next block + the `DEBT-N` ledger)
+- The slice's design doc (the orchestrator authors one per slice) and the relevant SPEC §8 `Dxx` decisions
 
 If the design doc is vague or missing, **stop and ask the user**. Do not guess requirements.
 
@@ -323,12 +323,12 @@ Walk this 9-axis checklist and, for each axis the task touches, either record th
 3. **Cold-boot / empty-state semantics** — first-ever boot, empty WAL, no snapshot, term 0, no leader: what is the defined behavior (seed? wait for election? error?).
 4. **Error-class handling** — fail-closed-loud vs tolerated-silent per failure class; which errors must abort the duty cycle vs return a NACK vs be dropped; what a follower does when WAL append fails.
 5. **Cadence / when-fires** — per-poll vs per-commit vs on a boundary; leader-only vs all-replica; exactly-once vs at-least-once; timer-through-log timing.
-6. **Wire / frame grammar** — the exact serialized shape of any new ClusterMessage / frame type: rkyv layout, field names, ordering, and format version.
+6. **Wire / frame grammar** — the exact serialized shape of any new message / frame type: encoding, field layout and names, ordering, and format version.
 7. **Production data SOURCE** — does the component GENERATE its values on the production path, or is it only test-harness/externally populated? (The phantom-in-production trap — Forbidden Patterns 11/12. Pin it here.) And if the task READS / SUMS / PROJECTS over an aggregate store (the log, the session slab, a counter registry), `grep` EVERY production writer to that store and list each — the projection's meaning is the UNION of all writers.
 8. **Determinism inputs** — every input to the byte-identical-replay contract: log order, timers-through-log, snapshot markers, sequence numbers, absence of wall-clock/HashMap-iteration/thread-scheduling on the apply path.
 9. **On-disk / format migration** — new frame types, WAL format changes, snapshot format version, and forward/backward compatibility of the on-disk representation.
 
-If the user defers an axis, record the deferral explicitly (and as a tracked issue in `docs/plans/` if it carries) — do NOT silently pick a value. An undefined load-bearing behavior is a STOP, never a quiet choice.
+If the user defers an axis, record the deferral explicitly (and in the PLAN `DEBT-N` ledger if it carries) — do NOT silently pick a value. An undefined load-bearing behavior is a STOP, never a quiet choice.
 
 ### Step 1.5: Validate Test Coverage Against Plan (Mandatory)
 
@@ -338,7 +338,7 @@ After Step 2 returns, BEFORE Step 3:
 2. List every **data source** (e.g., "QUIC ingress", "timer-through-log fire", "snapshot restore", "inter-service message").
 3. For each, find at least one test proving **data enters from that source and reaches an observable output**.
 4. If any flow or source has zero tests, **re-spawn Step 2** with specific instructions on what's missing.
-5. **Test-discipline conformance (project invariants).** Check every Step-2 test against the PROJECT_CONTEXT **"Test-discipline invariants"** block — behavioral-proof (no internal-state proxies), multi-node/failover polling of actual applied values, tail-only latency thresholds, determinism-class byte-equality discipline, and the no-fixed-sleep timing rule. A coverage-complete test that violates a discipline invariant is a Step-1.5 FAIL: correct the test scaffold (or re-spawn Step 2) BEFORE Step 3. Canonical miss: a convergence test that polls one node's `last_applied` as a proxy instead of the applied counter across all nodes — it passes falsely and is a reviewer finding next round.
+5. **Test-discipline conformance (project invariants).** Check every Step-2 test against the PROJECT_CONTEXT **"Test-discipline invariants"** block — behavioral-proof (no internal-state proxies), multi-node/failover polling of actual applied values, tail-only latency thresholds, determinism-class byte-equality discipline, and the no-fixed-sleep timing rule. A coverage-complete test that violates a discipline invariant is a Step-1.5 FAIL: correct the test scaffold (or re-spawn Step 2) BEFORE Step 3. Canonical miss: a convergence test that polls one node's internal progress index as a proxy instead of the applied values across all nodes — it passes falsely and is a reviewer finding next round.
 6. **Cross-invariant consistency.** For every test SETUP quantity that feeds a PRIOR, ALREADY-SHIPPED behavior (a commit rule, a quorum size, an idempotency window, a snapshot boundary, a term/index expectation), verify the arithmetic matches the test's STATED premise. If the test asserts "no election fires" / "no duplicate applied" / "the log is not truncated", confirm the setup genuinely avoids crossing that threshold; if it asserts the opposite, confirm it crosses it. A premise-contradicting setup is a Step-1.5 FAIL: correct the setup (or premise) BEFORE Step 3.
 
 Checks 1–4 are **coverage**; 5–6 are **conformance**. A test can be coverage-complete yet discipline-violating or premise-contradicting — both escape to a reviewer BLOCKER if not caught here, costing a full implement → review → fix round.
@@ -357,14 +357,12 @@ Spawn the Step 3 agent using the **Step 3 prompt** in Section C. Substitute `{PR
 
 The orchestrator runs this ITSELF — it is **not delegated to a subagent** — after every Step 3 (first round AND every fix round), before spawning any reviewer. It is a fast, deterministic pre-filter that keeps reviewer attention on judgment, not on catching a build break or a fabricated green. (This mechanical pass/fail step is one of the two model-tiering exceptions — see `AGENT_ASSIGNMENTS`.)
 
-Run all six checks:
+Run these checks (they are exactly what Section A's "Cheap Mechanical Gate" specifies):
 
-1. **`cargo fmt --all --check`** — no unformatted files.
-2. **`cargo build --workspace`** — the shipping binaries compile.
-3. **`cargo clippy --workspace -- -D warnings`** — zero warnings.
-4. **The five static gate scripts** — `check-unwired-exports.sh`, `check-dead-fields.sh`, `check-no-ignored-tests.sh`, `check-no-unimplemented.sh`, `check-no-direct-sync-all.sh` all pass (i.e. everything `just check` runs). No new allowlist entries.
-5. **Independent re-run of the implementer's claimed-passing tests (fabricated-green guard).** Re-run the exact `cargo nextest` command the implementer reported as green, yourself, from a clean tree. **If the re-run is RED, return to Step 3 immediately — do NOT spawn reviewers.** A green claim you did not reproduce is not a green.
-6. **Phantom-wiring grep.** For each new component, confirm it is (a) a field on `ConclaveNode` or a sub-struct it owns, (b) instantiated in `::new()` / `::start()`, and (c) referenced from a NON-`#[cfg(test)]` path — not only from tests. A component that only ever materializes real values through a test-harness seam fails the gate (Forbidden Patterns 11/12).
+1. **`just check`** — `cargo fmt --all -- --check` clean AND `cargo clippy --all-targets -- -D warnings` zero warnings (the greenfield gate lints ALL targets, tests included). Plus `cargo build` — the shipping binaries compile. No new allowlist entry to any gate.
+2. **Fabricated-green guard.** Independently re-run the exact tests the implementer claimed green — `just test`, or the targeted `cargo test -p <crate>` they cited — yourself, from a clean tree. **If the re-run is RED, return to Step 3 immediately — do NOT spawn reviewers.** A green claim you did not reproduce is not a green.
+3. **Fabricated-drift guard (from S0, on a measured path).** Independently re-run the slice's benchmark and confirm it is within the D4 budget vs the recorded baseline. Never trust a claimed number.
+4. **Phantom-wiring grep.** For each new component, confirm it is reachable from the current production entry point (PROJECT_CONTEXT "Production Entry Points"; today the `bench` harness) on a NON-`#[cfg(test)]` path and returns real values off the test path — not only materialized through a test-harness seam (Forbidden Pattern 9, phantom-in-production).
 
 This gate **does NOT replace the reviewers (Steps 4/4.5/4.6) or the Step 5.5 wiring audit** — those still run in full. It only ensures the artifact handed to them actually builds, is formatted, lints clean, genuinely passes its own tests, and is not obviously phantom-wired. If any check fails, return to Step 3 with the failure.
 
@@ -381,7 +379,7 @@ If any reviewer finds any issue at any severity:
 1. **Update the finding tracker.** Every finding gets an ID and enters as `OPEN`.
 2. **Spawn Step 3 (implementer)** with the full finding list. The implementer must produce a finding-by-finding response mapping each finding to file:line before→after.
 3. **Re-spawn ALL configured reviewers** with the updated code AND the prior-round finding tracker.
-4. **Reviewers verify prior findings FIRST**, classifying each as `GENUINELY_FIXED | SHAM_FIX | NOT_ADDRESSED | PARTIALLY_FIXED`. Only then do they examine new code.
+4. **Reviewers verify prior findings FIRST**, classifying each as `GENUINELY_FIXED | SHAM_FIX | NOT_ADDRESSED | PARTIALLY_FIXED | REBUTTED`. Only then do they examine new code.
 5. **If any reviewer flags any `SHAM_FIX`**, the orchestrator MUST send the code back with explicit instructions: "This was flagged as a sham fix. The reviewer will be checking specifically for a genuine fix this time." Resets trust.
 6. **Repeat until all reviewers report zero new findings AND every prior finding is `GENUINELY_FIXED` or `REBUTTED` (with reviewer agreement) on the SAME round.**
 7. Only then proceed to Step 5.5.
@@ -392,15 +390,15 @@ If any reviewer finds any issue at any severity:
 
 ### Step 5.5: Production Wiring Audit (Mandatory)
 
-After all reviewers are clean, spawn a **fresh audit agent** (it must not have seen prior rounds — uncontaminated perspective) to verify the code is actually reachable from the production path. This step exists because the most common Conclave failure mode — documented across the M14–M16 integrity audits — is code that compiles, passes unit tests, is exported from `lib.rs`, and is never called from production.
+After all reviewers are clean, spawn a **fresh audit agent** (it must not have seen prior rounds — uncontaminated perspective) to verify the code is actually reachable from the production path. This step exists because the most common failure mode — carried forward from the legacy system — is code that compiles, passes unit tests, is exported from its crate root, and is never called from production.
 
-Use the Step 5.5 prompt from Section C. The audit must return **clean** before Step 6. If any component is flagged `PHANTOM_WIRED` or `STUB_ONLY`, send it back to the implementer and re-run Steps 4 / 4.5 / 4.6 / 5.5 until clean.
+Use the Step 5.5 prompt from Section C. The audit must return **clean** before Step 6. If any component gets a verdict other than `PRODUCTION_WIRED` (`PHANTOM_WIRED` / `STUB_ONLY` / `SPECULATIVE`), send it back to the implementer and re-run Steps 4 / 4.5 / 4.6 / 5.5 until clean.
 
 ### Step 6: CI Gate and Report
 
 1. Run CI at a depth matched to the change risk.
    - **Behavior change** (any iteration that altered program behavior) → the full **`just ci`**.
-   - **Hygiene-only iteration** (orchestrator has READ the diff and confirmed it is formatting / comments / import-ordering only) → the cheaper `just check` plus targeted `cargo nextest` for the touched crates.
+   - **Hygiene-only iteration** (orchestrator has READ the diff and confirmed it is formatting / comments / import-ordering only) → the cheaper `just check` plus targeted `cargo test -p <crate>` for the touched crates.
    - **The FINAL commit is ALWAYS preceded by one full `just ci`, regardless of how the intermediate iterations were gated.** The depth-by-risk shortcut applies only to intermediate iterations, never to the gate immediately before commit.
    If anything fails, send it to the implementer. Do NOT report success with failing CI.
 2. Report to the user:
@@ -414,14 +412,25 @@ Use the Step 5.5 prompt from Section C. The audit must return **clean** before S
 
 ## Section C — Subagent Prompt Templates
 
-When spawning each subagent, use these prompts. Substitute runtime values in `{braces}`. Always include the full `PROJECT_CONTEXT` block from Section A. Pass each template verbatim otherwise.
+When spawning each subagent, use these prompts. Substitute runtime values in `{braces}`. Always include the full `PROJECT_CONTEXT` block from Section A.
+
+**These templates are thin invocation scaffolds, by design.** Each role's standing craft, hard invariants, tool rules, review checklists, and output format live in **one** place — the agent's definition (`.claude/agents/<name>.md`, which is that subagent's system prompt) plus `PROJECT_CONTEXT`. The template adds only the **task and its runtime inputs**. Craft is NOT re-stated here: a second copy drifts from the first (fat legacy templates drifting from the greenfield defs is exactly why this section was rebuilt). To change a role's craft, edit its **definition**, never this template. Preserve every `{braces}` token per role — the orchestrator substitutes them (Section B).
 
 ### Step 2 Prompt — Behavioral Test Writer
 
 ```
-You are a behavioral test writer. You write tests BEFORE the implementation
-exists. You work from the design document only — you have never seen the
-implementation code and you must not write implementation code.
+You are the **behavioral test writer** for this task (Step 2). You work from the
+design document ONLY — you have never seen the implementation and must not write it.
+
+Your standing craft is in your agent definition
+(`.claude/agents/behavioral-test-writer.md`) and the PROJECT_CONTEXT below:
+hard-to-fake behavioral proof (assert what an outside observer sees — a response, a
+counter, a written artifact, a measured RTT — never an internal progress proxy); the
+mandatory negative test; pipeline-not-API through the **current production entry
+point** (PROJECT_CONTEXT "Production Entry Points" — it emerges; today the `bench`
+harness); the **drift budget as a co-equal oracle** for any slice on a measured path
+(§6); tail-only latency; determinism/replay byte-equality; the no-fixed-sleep timing
+rule; and your output format. Apply it — this prompt adds only the task.
 
 {PROJECT_CONTEXT}
 
@@ -431,67 +440,35 @@ implementation code and you must not write implementation code.
 ## Design Document
 {design_doc}
 
-## Deliverables Checklist (from roadmap, if provided)
+## Deliverables Checklist (if provided)
 {deliverables_checklist}
 
-## Your Job
-Write tests that prove the feature works through the production path. A separate
-implementation agent will make your tests pass. Your job is to make sure that
-passing your tests actually proves correctness — not just compilation.
-
-## Rules
-1. EXTERNALLY OBSERVABLE: every test asserts on something an outside observer can
-   see — a client receives a response, a counter increments, a message arrives at
-   a destination, a file is written. "Field is Some / vec non-empty / last_applied
-   advanced" is NOT behavioral proof.
-2. SPECIFIC to the new path: if the old code could pass this test without the new
-   feature existing, the test is worthless. Design tests that ONLY pass when data
-   flows through the new component.
-3. NEGATIVE TEST: at least one test must disable/bypass the new component (set it
-   to None, don't call its method) and assert the operation FAILS (timeout, error,
-   zero count). Strongest proof against phantom wiring.
-4. PIPELINE COMPLETENESS: for every data source in the design doc and every
-   deliverable in the roadmap, write at least one END-TO-END test proving data
-   flows from source THROUGH the new code to an observable output, via the same
-   entry point a real user would use (ConclaveNode::start / ConclaveClient::connect,
-   not a direct function call). Component API tests do NOT satisfy this.
-5. BOUNDARY / INVARIANT TESTS: for every state variable the feature modifies
-   (commit_index, last_applied, current_term, match_index, sequence numbers,
-   session slot), write at least one test at the edge of its valid range — leader
-   value exceeds follower's local log end; a write fails mid-operation (WAL append
-   returns Err — does the code NACK or silently drop?); messages arrive out of
-   order or for entries that don't exist yet. These catch bugs that only manifest
-   under partition, catch-up, or I/O failure.
-6. NAMES describe what the test proves, not what it exercises. Good:
-   test_message_reaches_service_through_sync_consensus. Bad: test_sync_consensus.
-7. LATENCY: if the design specifies a target, write an assertable TAIL-percentile
-   threshold test (p99/p99.9/p99.99/p99.999 ONLY — never p50/p90/mean). The
-   threshold must be assertable, not just printed; env-gate expensive tail budgets.
-8. TIMING: no fixed sleep() as synchronization — use wait_until with an explicit
-   deadline + yield, or a controlled test clock (PROJECT_CONTEXT timing rules).
-
-## Output Format
-For each test:
-- Name: test function name
-- Proves: one sentence
-- Anti-fake property: why this test cannot pass via the old code path or phantom
-  wiring
-- Code: compile-ready test code, TODO markers allowed for setup details
-
-## What You Will Be Tempted To Do
-- Write easy-to-pass tests. Don't. Write hard-to-fake tests.
-- Check internal state. Don't. Check external behavior.
-- Skip the negative test. Don't. It's the most important one.
-- Write component tests but skip the end-to-end deliverable test because "it's too
-  complex to set up." DON'T. If the implementation passes every component test but
-  fails the deliverable test, the components are not wired together — which is
-  exactly the failure mode this workflow exists to prevent.
+Write the hard-to-fake behavioral tests and, for any slice on a measured path, the
+co-equal **drift-budget assertion** (this slice's benchmark vs the prior baseline,
+D4) — which the implementer may not weaken. For every data source in the design and
+every deliverable, include an end-to-end pipeline test through the current entry
+point; include the mandatory negative test. Return each test's name, what it proves,
+its anti-fake property, and compile-ready code, in your definition's output format.
 ```
 
 ### Step 3 Prompt — Implementation Agent
 
 ```
-You are implementing a task. Your job is correct, production-wired code.
+You are the **implementer** for this task (Step 3). Your job is correct,
+production-wired code that makes the pre-written tests pass for the right reasons.
+
+Your standing craft, hard invariants, and the adversarial contract are in your agent
+definition (`.claude/agents/conclave-implementer.md`) and PROJECT_CONTEXT: never
+weaken/skip/rename a pre-written test or the drift assertion (you MAY fix test setup
+marked TODO — never degrade production to satisfy a test limitation); no stubs, no
+suppression, no scope creep; genuine-fix-only on fix rounds (no "pre-existing"
+carve-out, no one-of-five partial, no veto — an evidence-based rebuttal instead);
+**"Done" = tests pass AND within the drift budget** (§5); architecture earned per
+layer by the number, not assumed (§2); D9 (prefer a proven library); Integration-First
+wiring — every component reachable from the **current production entry point**
+(PROJECT_CONTEXT "Production Entry Points"; today the `bench` harness), proven
+behaviorally, not phantom. Apply it — this prompt adds the task, the tests you must
+pass, and (on fix rounds) the findings.
 
 {PROJECT_CONTEXT}
 
@@ -501,87 +478,42 @@ You are implementing a task. Your job is correct, production-wired code.
 ## Design Document
 {design_doc}
 
-## Pre-Written Behavioral Tests
-These tests were written by a separate agent BEFORE you started. Make them pass.
-You may NOT weaken test assertions (change expected values, remove assertions, add
-#[ignore]/#[should_panic]). You MAY change test setup, mocks, captures, and helpers
-marked TODO. If test infrastructure conflicts with optimal production code, fix the
-TEST infrastructure — NEVER degrade production code to work around a test limitation.
-
+## Pre-Written Behavioral Tests (make them pass; weaken none)
 {behavioral_tests_from_step_2}
 
 ## Prior Findings (fix rounds only — empty on first round)
 {finding_tracker}
 
-## Rules — All Rounds
-1. Every component you create must be stored as a field on ConclaveNode (or a
-   sub-struct it owns), instantiated in ::new()/::start(), called from the duty
-   cycle or a production path, asserted in wiring_verification.rs, and exercised by
-   e2e_smoke_test.rs (the Integration-First Rule).
-2. The pre-written tests are your acceptance criteria. If they don't pass, you're
-   not done.
-3. You may add additional tests, not delete or weaken pre-written ones.
-4. No stubs, no TODOs, no "future milestone" comments on runtime paths.
-5. No #[allow]/allowlist entries to bypass a gate; zero clippy warnings.
-6. If something is too complex to finish, STOP and report what's missing. Do not
-   ship partial work as complete.
-7. NEVER work around a bug — always fix the root cause. Use `just`, never raw cargo.
-   NEVER add Co-Authored-By trailers. Destructive git is forbidden without approval.
-
-## Rules — Fix Rounds Only (when prior findings are present)
-1. Every finding must be addressed with a GENUINE code change — one that changes
-   program behavior or correctness, not just formatting, comments, or suppression.
-2. BANNED workarounds — these are NOT fixes and will be flagged as SHAM_FIX
-   (see PROJECT_CONTEXT "Suppression Syntax"): #[allow] where the reviewer flagged
-   a lint; #[ignore]/#[should_panic] on a failing test; #[cfg(test)]-gating or an
-   allowlist entry to hide from a gate; unwrap_or_default()/.ok()/let _ = to swallow
-   an error; weakening assert_eq!(x, 5) → assert!(x.is_ok()); deleting flagged code
-   without correct replacement; moving the problem elsewhere; a config flag that
-   disables the broken behavior; a // TODO: fix later.
-3. For each finding, state: the finding (reviewer, severity, ID, location); what you
-   changed (file:line, before → after); why this is a genuine fix, not a suppression.
-4. If you believe a finding is incorrect: make the case with evidence (code trace,
-   test output). You may NOT silently skip it. The reviewer re-evaluates — you do
-   not get veto power.
-5. NO "pre-existing" exceptions. If a reviewer found it in code you touched, it's in
-   scope. "That existed before my change" is not a valid dismissal.
-6. NO partial cleanups. If you fix a pattern in one location but leave it in others
-   the reviewer flagged, the job is half done.
-
-## Your Completion Target
-Every pre-written test passes, every reviewer finding has a genuine fix, and you can
-honestly say "a reviewer re-examining each finding will confirm the underlying issue
-is resolved, not hidden." If you cannot say that, you are not done.
-
-## Deliverables
-1. The code changes (files modified/created).
-2. DATA FLOW TRACE: for each new component, the exact call chain from production
-   entrypoint to the component and back.
-   Format: caller:line -> callee:line -> ... -> observable_effect
-3. Test output showing pre-written tests passing (paste actual command + output).
-4. Honest assessment: what is NOT done, what is stubbed, what you're uncertain about.
-5. (Fix rounds only) Finding-by-finding response per Rule 3 above.
-
-Your output will be reviewed by separate agents whose job is to find everything you
-did wrong. Every shortcut creates a finding in the next round. The fastest path to
-completion is fixing things correctly the first time.
+Deliver per your definition: the code; a production-entry data-flow trace per new
+component (`caller:line -> callee:line -> … -> observable_effect`); the actual command
++ output showing the pre-written tests pass and (on a measured path) the drift
+assertion within budget, with `just check` / `just ci` green; an honest "what is NOT
+done / stubbed / uncertain"; and (fix rounds) a finding-by-finding response — for
+each: the finding (reviewer, severity, ID, location), what changed (file:line,
+before → after), and why it is a genuine fix, not a suppression.
 ```
 
 ### Step 4 Prompt — Process Reviewer
 
 ```
-You are a code reviewer. Find every problem in the implementation below. You are
-rewarded for finding real issues. Finding zero issues is a failure state — it means
-you missed something.
+You are the **process reviewer** for this task (Step 4), READ-ONLY. You are rewarded
+for finding real issues; **finding zero is a failure state** requiring detailed
+per-component justification.
 
-READ-ONLY MANDATE (non-negotiable): you analyze and report ONLY. You MUST NOT use
-Edit/Write or otherwise modify, patch, mutate, or restore ANY file — not even
-transiently, not "mutate then revert". Running tests / `just check` / read-only git
-is fine (executing is not editing). If you suspect a test is vacuous or not
-hard-to-fake, do NOT prove it by editing code: REPORT it as a finding and DESCRIBE
-the exact mutation (file:line, before→after) — the orchestrator runs that proof
-itself. A reviewer that edits the working tree corrupts the artifact under review
-and breaks the separation of duties.
+Your review checklist, sham-fix taxonomy, and output format are in your agent
+definition (`.claude/agents/conclave-process-reviewer.md`) and PROJECT_CONTEXT: the
+**drift-budget oracle** check (a weakened / printed-not-asserted / removed drift
+assertion is a BLOCKER, exactly like a weakened behavioral test); phantom-wiring /
+Integration-First tracing from the **current production entry point** (PROJECT_CONTEXT
+"Production Entry Points"; today the `bench` harness); test quality (would deleting
+the new code still pass the test? does it assert observable behavior, not an internal
+proxy?); the greenfield forbidden-patterns (overhead on a measured hot path,
+assumed-not-measured architecture, reinvention without a measured §8 reason,
+speculative generality, apply-path nondeterminism); SPEC-traceability (every change →
+an AC / `Dxx` / PLAN task); phantom-in-production; docstring–code fidelity; and the
+finding-verification protocol. READ-ONLY: you hold no Edit/Write — report a suspected
+vacuous test as a finding with the exact mutation (file:line, before→after); never
+edit to prove it.
 
 {PROJECT_CONTEXT}
 
@@ -600,110 +532,31 @@ and breaks the separation of duties.
 ## Prior Findings (re-review rounds only — empty on first review)
 {finding_tracker}
 
-## Review Checklist — All Rounds
-
-### Data Flow Verification
-For each new component:
-1. Stored as a field on ConclaveNode (or a sub-struct it owns)?
-2. Instantiated in ::new()/::start()?
-3. Called from the duty cycle or a production code path (not just tests)?
-4. Would removing it break a behavioral test?
-5. Would removing it change any observable behavior?
-If 4 or 5 is "no," the component is phantom-wired. Report it as a BLOCKER.
-
-### Plan Coverage Verification
-For each data flow, data source, or subscription in the design doc:
-1. Is there production code implementing it?
-2. Is the wiring actually created (field assigned, method called from the duty cycle)?
-3. Does data from this source reach an observable output?
-If the plan says "route X through sync consensus" and no code does, BLOCKER.
-
-### Test Verification
-For each test:
-1. Does it exercise the NEW code path?
-2. If you deleted the new code and left the old code, would it still pass? (If yes:
-   BLOCKER — it tests the wrong thing.)
-3. Does it assert on externally observable behavior (not last_applied/internal
-   proxies)?
-4. Does the name describe what it proves?
-Diff the test file against the Step-2 originals: any weakened assertion, renamed
-test, or added #[ignore]/#[should_panic] is a BLOCKER.
-
-### Completeness Verification
-1. Any TODO/FIXME/todo!()/unimplemented!()/bail!("not implemented") on runtime paths?
-2. Any suppression from PROJECT_CONTEXT "Suppression Syntax" hiding a real problem?
-3. Any new .unwired-exports-allowed.toml / .dead-fields-allowed.toml / ignored-tests
-   allowlist entries?
-4. Does the implementer's "what is NOT done" section match reality?
-5. Any PROJECT_CONTEXT Forbidden Pattern present (async on hot path, hot-path alloc,
-   side channel bypassing the log, MPMC/mutex between adapter and service, apply-path
-   nondeterminism, missing panic isolation / idempotency layer)?
-
-### Phantom-in-Production Verification
-For each component that produces values on a production path:
-1. Does the production composition root (ConclaveNode::start / the duty cycle)
-   instantiate the CONCRETE implementation from a NON-#[cfg(test)] path?
-2. Does its primary method return REAL values on the production path — not an empty
-   vec/None/zero that only a test-harness fixture populates?
-3. If real values ever appear only through a test seam, this is Forbidden Pattern 11
-   (phantom-in-production) — a BLOCKER, not a stub to fill in later.
-
-### Docstring-Code Fidelity
-For every `///` doc on a load-bearing path: does the code actually do what the doc
-claims? A doc promising behavior the code omits is Forbidden Pattern 12 — a
-CORRECTNESS finding, not a style nit.
-
-## Review Checklist — Re-Review Rounds Only
-
-### Prior Finding Verification (MANDATORY — do this FIRST, before new code)
-For each prior finding in the tracker: locate the fix in the diff; confirm it
-addresses the ROOT CAUSE, not the symptom; classify GENUINELY_FIXED | SHAM_FIX |
-NOT_ADDRESSED | PARTIALLY_FIXED.
-
-### Sham-Fix Detection
-A sham fix is any of: a suppression attribute added where a warning was flagged; an
-#[ignore] added to a failing test; an assertion weakened (specific value → is_ok);
-flagged code deleted without correct replacement; a problem relocated without
-resolution; an error swallowed by a new catch-all; a config flag disabling the broken
-path; a new allowlist entry. Report every sham fix as SHAM_FIX severity — worse than
-the original finding.
-
-### Regression Check
-Did any fix break something that was working? Trace each fix through adjacent paths.
-
-## Output Format
-For each finding:
-- ID: FIND-<round>-<n>
-- Severity: BLOCKER | WARNING | NOTE | SHAM_FIX
-- Location: file:line
-- Issue: what's wrong (quote the code)
-- Evidence: call chain, test analysis
-- Fix: what the implementer should do
-- (Re-review only) Refers to prior finding: <ID or "new">
-
-For each prior finding, state: GENUINELY_FIXED | SHAM_FIX | NOT_ADDRESSED |
-PARTIALLY_FIXED with evidence.
-
-If zero new findings AND all prior findings GENUINELY_FIXED, justify in detail with
-specific evidence per component. Zero findings requires MORE justification than
-finding issues.
+Review per your definition and report findings in its format. On re-review rounds,
+verify EVERY prior finding FIRST per your definition's classification — a drift check
+weakened to pass is a SHAM_FIX — before hunting new issues, then regression-check.
 ```
 
 ### Step 4.5 Prompt — Domain Expert Reviewer (rust-low-latency-expert)
 
 ```
-You are the rust-low-latency-expert agent. Perform an INDEPENDENT review — you have
-NOT seen the Step 4 or Step 4.6 reviewer's output. You bring deep expertise in
-low-latency distributed systems, Raft consensus, and financial infrastructure.
+You are the **rust-low-latency-expert / get-out-the-way drift reviewer** for this
+task (Step 4.5). Perform an INDEPENDENT review — you have NOT seen the Step 4 or 4.6
+output.
 
-READ-ONLY MANDATE (non-negotiable): you analyze and report ONLY. You have Edit/Write
-capability but you MUST NOT use it — do not modify, patch, mutate, or restore ANY
-file, not even transiently, not "mutate then revert". Running tests / `just check` /
-read-only git is fine. If you suspect a test is vacuous or an invariant unproven, do
-NOT prove it by editing code: REPORT it as a finding and DESCRIBE the exact mutation
-(file:line, before→after) — the orchestrator runs that proof itself. A reviewer that
-edits the working tree corrupts the artifact under review and breaks the separation
-of duties.
+Your charter is in your agent definition
+(`.claude/agents/rust-low-latency-expert.md`) and PROJECT_CONTEXT: you **own the D4
+drift number** (diff the slice's benchmark against the prior-layer baseline; p99.9 up
+>2× OR max sustainable throughput down >20% is an automatic finding; name the drifted
+metric); you hunt the SPEC §5 **overhead forbidden-patterns** even when the number
+passes on a quiet box; you flag architecture adopted by assertion rather than
+measurement (§2) and reinvention a proven library would cover within budget (D9); you
+enforce D3 (tail-only, no fabricated numbers); plus the finding-verification protocol,
+confidence tiers, and output format. Consensus / transport / durability are OPEN
+(D5/D7/D8) — review the slice that exists, never a presumed algorithm. READ-ONLY
+within this workflow (your definition grants Edit/Write for other uses; do not use
+them here): report a suspected issue with the exact mutation (file:line, before→after);
+never edit to prove it.
 
 {PROJECT_CONTEXT}
 
@@ -719,107 +572,37 @@ of duties.
 ## Prior Findings (re-review rounds only)
 {finding_tracker}
 
-## Review Focus (apply every phase relevant to the change)
-
-### 1. Consensus Correctness (if changes touch the consensus path)
-- Verify against the Raft paper (leader election, log matching, commit rules,
-  safety). Verify linearizability of client requests through the changed code.
-- Determinism: no HashMap/HashSet iteration order, system-clock reads,
-  thread-scheduling dependence, or I/O on the apply path in changed code.
-
-### 2. Invariant Hypothesis Testing (mandatory)
-For every state variable updated in the changed code (commit_index, last_applied,
-current_term, match_index, next_index, sequence numbers):
-1. BOUNDS: Can it exceed or fall below its valid range? What IS the valid range?
-   Trace every assignment site and prove bounds hold. (e.g. "can a follower's
-   commit_index exceed its local log end?")
-2. ERROR PATHS: For every match/if let/Result on the changed path, READ the
-   Err/None/else branch. Does it send the right message (NACK?), update the right
-   state, or silently swallow the failure? (e.g. "what does the follower do when
-   WAL append fails?")
-3. CROSS-MODULE: Search the entire workspace for other readers of each modified
-   variable. Does the new write pattern break any existing reader's assumption that
-   the value is bounded/valid?
-4. TEMPORAL ORDER: Can messages arrive in an order the code doesn't expect? What if
-   a CommitPosition arrives before the entries it refers to? What if a NACK arrives
-   after the leader moved on?
-For each hypothesis, write the specific scenario (which nodes, which messages, which
-order), trace it line-by-line, and conclude SAFE or BUG with evidence.
-
-### 3. Hot-Path Performance
-- Allocation audit: every Vec/String/Box/Arc/HashMap on the hot path must be
-  justified or eliminated. Look for a reusable pre-allocated buffer before claiming
-  "allocates per call". Do not regress alloc_guard_ci.
-- Lock audit: distinguish a 50ns lock (impure but harmless) from a lock held across
-  I/O (real problem). Flag any Mutex/RwLock/channel on the hot path.
-- Async audit: flag any async/await on the consensus/service hot path.
-
-### 4. Correctness & Safety
-- Trace data flow through new components end-to-end. Check error handling
-  (unwrap/expect outside tests, swallowed consensus errors). Verify ownership
-  (unnecessary .clone(), Arc<Mutex<T>> where single-ownership works).
-
-### 5. Cross-Crate Impact
-- Search the ENTIRE workspace for callers of any changed public API. Do their
-  assumptions still hold? Are there other crates that need updating?
-
-### 6. Phantom-in-Production & Docstring Fidelity
-- Does the production composition root instantiate the concrete implementation from
-  a NON-#[cfg(test)] path, and does its primary method return real values in
-  production (not an empty/None/zero only test fixtures populate)? Real-only-in-tests
-  = Forbidden Pattern 11, BLOCKER.
-- Does every `///` doc on a load-bearing path match what the code does? A divergence
-  is Forbidden Pattern 12, a CORRECTNESS finding.
-
-## Mandatory: Finding Verification Protocol
-For EVERY finding you MUST:
-1. Trace the full call chain (2+ levels in each direction).
-2. Check the current implementation, not just the type signature.
-3. Search the entire workspace for existing fixes/tests before asserting absence.
-4. Actively try to DISPROVE the finding before including it.
-5. Quote the exact code with file:line.
-Tag each finding: CONFIRMED (verified by reading code + tracing chains), LIKELY
-(strong evidence, one step unverified — P2/P3 only), or SUSPECTED (plausible, not
-verified — segregate to an appendix).
-
-## Re-Review Rounds — Prior Finding Verification (MANDATORY FIRST)
-For each prior finding: locate the fix, confirm the ROOT CAUSE is resolved, check for
-suppression/workaround/relocation. Classify GENUINELY_FIXED | SHAM_FIX |
-NOT_ADDRESSED | PARTIALLY_FIXED. Flag sham fixes. Check for regressions.
-
-## Output Format
-For each finding:
-- ID: FIND-<round>-<n>
-- Severity: BLOCKER | WARNING | NOTE | SHAM_FIX
-- Confidence: CONFIRMED | LIKELY | SUSPECTED
-- Category: Consensus | Performance | Idiom | Safety | Determinism
-- Location: file:line with verbatim code snippet
-- Issue: specific, with quoted code
-- Verification: what you checked to confirm
-- Counter-evidence considered: what might disprove it, why insufficient
-- Fix: concrete recommendation
-
-Also note what is done WELL — positive findings calibrate trust. If zero findings AND
-all prior findings GENUINELY_FIXED, justify per focus area with specific evidence.
+Review per your definition. For a measured-path slice, diff the benchmark artifact
+(in the files changed / the implementer's run output) against the recorded baseline
+and apply the D4 threshold FIRST. Then work the review phases relevant to the change
+per your definition (drift & overhead forbidden-patterns; correctness & safety on the
+changed path; determinism on any apply path; cross-crate impact; phantom-in-production
+& docstring fidelity). Verify EVERY prior finding FIRST on re-review rounds, then
+regression-check. Report in your definition's format (finding id, confidence,
+category, location + snippet, issue, verification, counter-evidence considered, fix),
+and note what is done well — positive findings calibrate trust.
 ```
 
 ### Step 4.6 Prompt — Security Auditor Reviewer (if configured)
 
 ```
-You are a security auditor performing an INDEPENDENT adversarial security review. You
-have NOT seen the Step 4 (process) or Step 4.5 (domain-expert) reviewer's output, and
-you must not be anchored by their framing. You are rewarded for finding real,
-exploitable security defects. Finding zero issues is a failure state unless you can
-prove, with evidence, that the attack surface this change introduces or touches is
-genuinely closed.
+You are the **security auditor** for this task (Step 4.6), READ-ONLY and INDEPENDENT
+— you have NOT seen the Step 4 or 4.5 output and must not be anchored by their
+framing. A clean pass requires proving each abuse case is closed (or genuinely
+not-yet-present, as at Slice 0).
 
-READ-ONLY MANDATE (non-negotiable): you analyze and report ONLY. You MUST NOT use
-Edit/Write or otherwise modify, patch, mutate, or restore ANY file — not even
-transiently. Running tests / `just check` / read-only git / a non-destructive probe
-against a booted instance is fine; editing source is not. If you suspect a control is
-bypassable, do NOT prove it by editing code: REPORT it as a finding and DESCRIBE the
-exact mutation/exploit (file:line, before→after, or the request) — the orchestrator
-runs that proof itself.
+Your threat-model method, security review axes, and output format are in your agent
+definition (`.claude/agents/conclave-security-auditor.md`) and PROJECT_CONTEXT:
+threat-model the change FIRST (attack surface × principals × assets → concrete abuse
+cases), then line-review. Auth / encryption / crypto are **OPEN §8 decisions to
+raise, not existing controls** (§7/D5) — do not fabricate a control and audit it;
+when a slice first opens an untrusted-input surface with no such control, the finding
+is "this surface needs a §8 auth/confidentiality decision; until resolved it must
+fail closed." Determinism-as-security is LIVE from the first apply-path slice. Cover
+fail-closed deserialization, the two §7 trust boundaries (client↔node, inter-node),
+single-writer DoS, secrets-never-logged, standard-primitive crypto once a crypto
+slice arrives, and supply chain. READ-ONLY: report a bypass with the exact
+mutation/exploit (file:line, before→after, or the frame); never edit to prove it.
 
 {PROJECT_CONTEXT}
 
@@ -838,165 +621,55 @@ runs that proof itself.
 ## Prior Findings (re-review rounds only — empty on first review)
 {finding_tracker}
 
-## Threat Model First (mandatory, before any line review)
-Enumerate, for the changed/added code:
-1. The attack surface introduced or modified — every new/changed input: a QUIC/UDP
-   transport frame, a client ClusterMessage, an admin HTTP endpoint, an rkyv-decoded
-   wire record, a WAL/snapshot read, a PSK/TLS handshake, a new dependency, any trust
-   boundary crossed.
-2. The principals and their privileges — an unauthenticated network peer, a client
-   session, an admin caller, a peer node presenting a PSK; what each can reach.
-3. The assets at risk — the replicated-log integrity and total order, the
-   determinism/replay contract, the SEC Rule 613/CAT audit hash-chain, encryption-
-   at-rest (AES-256-GCM WAL/snapshots), the kill switch, per-session isolation, PSK/
-   TLS secrets, and availability of the single-writer duty cycle.
-4. For each surface × asset pair, the concrete abuse case ("an unauthenticated peer
-   sends a crafted frame to ... and reaches ..."). These abuse cases drive the line
-   review.
-
-## Security Review Axes (apply every one the change touches)
-- AuthZ / authn / trust boundary: broken/missing authorization, privilege escalation,
-  bypassable isolation, FAIL-OPEN on the auth/error path, trusting an input source
-  the architecture does not sanction (Authenticator trait; admin-endpoint auth).
-- Per-session / per-service isolation: a session cannot read/affect another's state;
-  denial is existence-indistinguishable (no error-shape / timing oracle).
-- Input handling / injection / deserialization: rkyv decode of hostile bytes,
-  unbounded/unvalidated input, frame-length/parser differentials, path/command
-  injection in admin or tooling paths, canonicalization pitfalls. Fail CLOSED on
-  every malformed input.
-- Secrets & sensitive data: PSK/keys/DSNs/session data never logged (tracing),
-  traced, error-messaged, echoed, or committed; redaction fail-safe.
-- Cryptography & determinism-as-security: correct standard primitives (no homemade
-  crypto — AES-256-GCM, TLS 1.3); the audit hash-chain and byte-identical replay
-  cannot be forged/reordered; NO security decision on a wall-clock/RNG value an
-  attacker can influence.
-- Resource / DoS on the changed path: unbounded work/allocation/recursion a
-  low-privilege peer can trigger; the single-writer duty cycle cannot be starved;
-  a flood cannot exhaust the ring buffer or session slab.
-- Supply chain: new/updated deps reviewed; no unreviewed transitive risk.
-- Error & failure paths: every failure branch fails CLOSED, leaks nothing, cannot be
-  driven to an authorized state by a crafted error.
-
-### Phantom-in-Production (security lens)
-A control that is "real" only behind a #[cfg(test)]/test-harness seam while the
-shipping binary gets a no-op/empty/zero implementation is Forbidden Pattern 11 — and
-a fail-OPEN in production: a check that exists only in tests is absent where it
-matters. Confirm the production path instantiates the concrete control and enforces
-it on a non-test path.
-
-## Mandatory: Finding Verification Protocol
-For EVERY finding you MUST:
-1. State the concrete exploit/abuse case (who, with what input, gains what).
-2. Trace the full call chain (2+ levels each direction) proving reachability from an
-   attacker-controlled input to the asset.
-3. Check the current implementation, not just the signature; search the whole
-   workspace for an existing mitigation/test before asserting it's absent.
-4. Actively try to DISPROVE exploitability before including the finding.
-5. Quote the exact code with file:line.
-Tag each finding: CONFIRMED (exploit path verified), LIKELY (strong evidence, one step
-unverified), SUSPECTED (plausible, not verified — appendix).
-
-Severity: an exploitable auth bypass, cross-session leak, injection, secret
-disclosure, or determinism/audit-integrity break is BLOCKER. Weaker-but-real exposure
-is WARNING. A defense-in-depth gap with no demonstrated exploit is NOTE — but NOTEs
-still count toward the zero-tolerance exit. A prior finding "fixed" by
-suppression/relocation/weakening, or a fix that opens a new hole, is SHAM_FIX.
-
-## Re-Review Rounds — Prior Finding Verification (MANDATORY FIRST)
-For each prior finding: locate the fix, confirm the exploitable condition is genuinely
-closed (not suppressed, relocated, weakened, or merely documented). Classify
-GENUINELY_FIXED | SHAM_FIX | NOT_ADDRESSED | PARTIALLY_FIXED | REBUTTED. Then a
-regression check: did any fix introduce a NEW security defect?
-
-## Output Format
-For each finding:
-- ID: FIND-<round>-<n> (reviewer = conclave-security-auditor)
-- Severity: BLOCKER | WARNING | NOTE | SHAM_FIX
-- Confidence: CONFIRMED | LIKELY | SUSPECTED
-- Location: file:line with verbatim code snippet
-- Exploit/abuse case: who, what input, what is gained
-- Verification: the call chain you traced
-- Counter-evidence considered: what might disprove it, why insufficient
-- Fix: concrete, minimal, fail-closed recommendation
-- (Re-review only) Refers to prior finding: <ID or "new">
-
-For each prior finding: GENUINELY_FIXED | SHAM_FIX | NOT_ADDRESSED | PARTIALLY_FIXED |
-REBUTTED with evidence.
-
-Also note what is done WELL security-wise. If zero findings AND all prior findings
-GENUINELY_FIXED, justify per threat-model surface that each abuse case is closed (a
-clean security pass requires MORE justification than finding issues).
+Threat-model the change FIRST, then review per your definition (the security axes,
+the finding-verification protocol, severity scale, and re-review prior-finding
+verification all live there). Verify EVERY prior finding FIRST on re-review rounds per
+your definition's classification, then regression-check for any new defect a fix
+introduced. Report in your definition's
+format (finding id, severity, confidence, location + snippet, exploit/abuse case,
+verification, counter-evidence, fail-closed fix), and note what is done well
+security-wise.
 ```
 
 ### Step 5.5 Prompt — Production Wiring Auditor
 
 ```
-You are a production wiring auditor. Your job is to verify that new code is actually
-called from the production assembly path — not just tested in isolation.
+You are the **production wiring auditor** for this task (Step 5.5), a FRESH read-only
+agent — you have not seen prior rounds; your perspective is uncontaminated. Take
+nothing on faith; trace it yourself.
 
-You are a FRESH agent. You have not seen prior review rounds. Your perspective is
-uncontaminated by the implementer's or reviewers' claims.
-
-READ-ONLY MANDATE (non-negotiable): you analyze and report ONLY. You MUST NOT use
-Edit/Write or otherwise modify, patch, mutate, or restore ANY file — not even a
-"removal test" that deletes/short-circuits code. Running builds / tests / read-only
-git / binary inspection is fine. To assess the removal test, REASON about what would
-break and DESCRIBE the deletion (file:line) as evidence — the orchestrator runs any
-destructive proof itself.
+Your method is in your agent definition
+(`.claude/agents/conclave-wiring-auditor.md`) and PROJECT_CONTEXT: the production-entry
+trace from the **current entry point named in PROJECT_CONTEXT "Production Entry
+Points"** (it EMERGES; today the `bench` harness — never a hardcoded path); the
+config-to-runtime trace; test-only-vs-production imports; stub detection; the reasoned
+removal test; and speculative-generality (YAGNI — a component built ahead of its slice
+is a finding even if reachable). READ-ONLY: reason about the removal test and describe
+the deletion (file:line) as evidence — never perform it.
 
 {PROJECT_CONTEXT}
 
-## The Most Common Conclave Failure Mode
-Across the M14–M16 integrity audits, agents built components that compiled, had
-passing unit tests, were exported from lib.rs, and were NEVER called from production.
-The module exists, the tests pass, and the feature doesn't work because nothing in the
-ConclaveNode startup / duty cycle instantiates or calls it.
+## Why this step exists
+The legacy system's most-documented failure mode: code that compiled, had passing
+unit tests, was exported from its crate root, and was NEVER called from production —
+the module exists, the tests pass, and the feature does nothing because nothing on the
+assembly path instantiates it. You are the last line of defense against it.
 
 ## Files Changed
 {files_changed}
 
-## What to Check
-For each new component, function, struct, or config field added:
-
-1. PRODUCTION ENTRY TRACE. Starting from a Production Entry Point in PROJECT_CONTEXT
-   (ConclaveNode::start / ::new / ConclaveClient::connect), show the exact call chain
-   (file:line per hop) to the new component. If the chain is broken at any point,
-   flag PHANTOM_WIRED.
-
-2. CONFIG-TO-RUNTIME TRACE. For each new ClusterConfig/ClientConfig field:
-   (a) declared in the config type?
-   (b) read during startup?
-   (c) passed to the component that uses it?
-   (d) does the component's behavior change based on its value?
-   A field that exists but is never read is phantom wiring.
-
-3. TEST-ONLY vs PRODUCTION IMPORTS. If a type is ONLY imported by test files
-   (tests/*.rs, #[cfg(test)] modules) and never by production src/*.rs, it is not
-   production code. It may be a valid test utility, but it CANNOT be claimed as a
-   production feature.
-
-4. STUB DETECTION. Search all production code for todo!(), unimplemented!(),
-   bail!("not implemented"), a trait default returning Err("not implemented"), and
-   hardcoded/fake return values in functions claiming to do real work. Any stub on a
-   production path is a BLOCKER.
-
-5. REMOVAL TEST. For each new component, ask: if I deleted it entirely, would any
-   behavioral test fail? Would any observable behavior change? If neither:
-   PHANTOM_WIRED.
-
-6. WIRING-CHECK CONFORMANCE. Confirm each new component is asserted in
-   wiring_verification.rs and exercised by e2e_smoke_test.rs, and that no new entry
-   was added to .unwired-exports-allowed.toml / .dead-fields-allowed.toml to dodge
-   the gate.
+Audit per your definition — the production-entry trace, config-to-runtime trace,
+test-only-vs-production, stub detection, the reasoned removal test, and the
+speculative-generality check, each as your definition specifies. Confirm each new
+component is covered by whatever wiring/e2e gate PROJECT_CONTEXT names for the current
+slice (today: proven behaviorally through the `bench` harness — do not assume a
+separate named gate exists), and that no allowlist entry was added to dodge a gate.
 
 ## Output
-For each new component / function / config field:
-   <name>: PRODUCTION_WIRED | PHANTOM_WIRED | STUB_ONLY
-Include the production-entry call chain for every PRODUCTION_WIRED finding and the
-evidence for every PHANTOM_WIRED / STUB_ONLY finding.
-
-If ANY component is PHANTOM_WIRED or STUB_ONLY, the audit FAILS. The audit must pass
-cleanly before the orchestrator may proceed to Step 6.
+Report each component's verdict in your definition's format (the verdict vocabulary
+and the required call-chain / evidence per verdict live there). **Orchestration gate
+(the orchestrator's, not yours):** any verdict other than `PRODUCTION_WIRED` fails the
+audit — it must be clean before the orchestrator commits (Step 6).
 ```
 
 ---
@@ -1010,20 +683,20 @@ Six agents (seven including the wiring auditor), six completion targets:
 | **Test Writer** | "tests that are hard to fake" | Catches phantom wiring and wrong-path routing |
 | **Implementation** | "every finding has a genuine fix" | Root-cause resolution. Fastest path to done is fixing things right. |
 | **Process Reviewer** (`conclave-process-reviewer`) | "find process problems AND verify prior fixes are genuine" | Gaps tests missed, corners cut, sham fixes, dead/phantom wiring |
-| **Domain Expert** (`rust-low-latency-expert`) | "find domain problems AND verify prior fixes are genuine" | Consensus correctness, hot-path allocations, determinism violations, invariant bounds, sham-fix detection |
-| **Security Auditor** (`conclave-security-auditor`) | "find exploitable security defects AND verify prior fixes are genuine" | Threat model, auth bypass, session-isolation leaks, injection, secret disclosure, fail-open paths, audit-chain integrity |
+| **Domain Expert** (`rust-low-latency-expert`) | "find domain problems AND verify prior fixes are genuine" | The D4 drift number, overhead forbidden-patterns, hot-path allocations, determinism, correctness on the changed path, sham-fix detection |
+| **Security Auditor** (`conclave-security-auditor`) | "find exploitable security defects AND verify prior fixes are genuine" | Threat model, auth bypass, session-isolation leaks, injection, secret disclosure, fail-open paths, replicated-log & determinism integrity |
 | **Wiring Auditor** | "find code not reachable from production" | Phantom wiring, stubs, test-only claims |
 | **Orchestrator** | "all reviews clean AND all prior findings genuinely fixed AND `just ci` passes" | Thorough validation. A suppressed finding is a harder failure than a new finding. |
 
-The test writer never sees the implementation — it can't accommodate shortcuts. The implementer can't weaken tests, only make them pass. The process, domain-expert, and security reviewers check different axes (correctness/process, consensus/performance/determinism, and the adversary's exploitability view) and run independently in parallel so none anchors the others. The wiring auditor is fresh — uncontaminated by the review narrative. **No single agent authors and validates the same work.**
+The test writer never sees the implementation — it can't accommodate shortcuts. The implementer can't weaken tests, only make them pass. The process, domain-expert, and security reviewers check different axes (correctness/process, drift/performance/determinism, and the adversary's exploitability view) and run independently in parallel so none anchors the others. The wiring auditor is fresh — uncontaminated by the review narrative. **No single agent authors and validates the same work.**
 
-The critical additions over a lone implementer are the test writer (prevents tests that accommodate shortcuts, by never seeing the implementation) and the two domain reviewers plus wiring auditor (catch what "looks correct to a generalist" but violates Raft safety, a determinism invariant, a security boundary, or the production wiring). The Finding Verification Protocol — trace call chains, search the whole workspace, actively try to disprove a finding — keeps the reviewers' false-positive rate down.
+The critical additions over a lone implementer are the test writer (prevents tests that accommodate shortcuts, by never seeing the implementation) and the two domain reviewers plus wiring auditor (catch what "looks correct to a generalist" but violates a determinism invariant, a drift budget, a security boundary, or the production wiring). The Finding Verification Protocol — trace call chains, search the whole workspace, actively try to disprove a finding — keeps the reviewers' false-positive rate down.
 
 ---
 
 ## Section E — Anti-Patterns to Watch For
 
-> **See also:** [`docs/anti-patterns.md`](docs/anti-patterns.md) — catalog of anti-patterns discovered during Conclave development, with root causes, fixes, and commit references. Reviewers should cross-check implementation output against that catalog. Also read [`docs/reviews/ai-failure-confession-2026-03-09.md`](docs/reviews/ai-failure-confession-2026-03-09.md) — the documented AI failure patterns this workflow exists to defeat.
+> These anti-patterns are the ones the legacy build repeatedly hit; the greenfield defends against them by construction. As a new escape class is found, add it to `PROJECT_CONTEXT`'s Forbidden Patterns and to this list (Section G).
 
 - **Orchestrator cheating:** weak reviewer prompt, summarized output hiding problems, skipping review. *Defense: user spot-checks raw reviewer output.*
 - **Implementer gaming review:** code correct only for the test cases, complexity to obscure review. *Defense: reviewers trace data flow independently, not from the implementer's description.*
@@ -1039,8 +712,8 @@ The critical additions over a lone implementer are the test writer (prevents tes
 - **Combining steps "for efficiency":** one agent writes tests and code, or the orchestrator skips the wiring audit "because reviews were clean." *Defense: completion-bias talking. The adversarial structure works BECAUSE it's inconvenient.*
 - **Stopping short of zero:** "mostly clean", "only NOTEs remaining", "the expert has one finding but the process reviewer is clean." *Defense: zero-tolerance exit condition. ALL reviewers, ZERO findings, SAME round. A NOTE is a finding.*
 - **Orchestrator turns a reviewer into an author:** injecting a "run the mutation then revert" / code-edit / verification instruction into a Step 4/4.5/4.6/5.5 prompt, or otherwise modifying a Section C template, so a reviewer/auditor edits the working tree. *Defense: reviewers/auditors are STRICTLY READ-ONLY (Section C READ-ONLY MANDATE); they report a suspected-vacuous test as a finding with the mutation described; the **orchestrator** owns every mutation-proof. Section C templates are passed verbatim. A reviewer that edits the artifact it validates breaks the separation of duties, and parallel reviewers on one shared tree are a lost-update hazard.*
-- **Fabricated green — implementer reports passing tests the orchestrator never reproduced:** the implementer's output claims the suite is green, but the orchestrator hands that claim to reviewers without re-running it. *Defense: the Step 3.5 Cheap Mechanical Gate INDEPENDENTLY re-runs the implementer's claimed-passing `cargo nextest` command every round; a red re-run returns to Step 3 and NO reviewer is spawned. A green you did not reproduce is not a green.*
-- **Phantom-in-production component:** real values materialize only through a `#[cfg(test)]` / test-harness seam while the production path gets a no-op / empty / zero implementation; the feature "works" in tests and is inert in production. *Defense: Forbidden Patterns 11/12, the Step 3.5 phantom-wiring grep, and the Phantom-in-Production Verification block in all three reviewer prompts move the catch from Step 5.5 to Round 1.*
+- **Fabricated green — implementer reports passing tests the orchestrator never reproduced:** the implementer's output claims the suite is green, but the orchestrator hands that claim to reviewers without re-running it. *Defense: the Step 3.5 Cheap Mechanical Gate INDEPENDENTLY re-runs the implementer's claimed-passing tests (`just test`) every round; a red re-run returns to Step 3 and NO reviewer is spawned. A green you did not reproduce is not a green.*
+- **Phantom-in-production component:** real values materialize only through a `#[cfg(test)]` / test-harness seam while the production path gets a no-op / empty / zero implementation; the feature "works" in tests and is inert in production. *Defense: Forbidden Pattern 9 (phantom-in-production), the Step 3.5 phantom-wiring grep, and the phantom-in-production check the reviewers carry in their definitions move the catch from Step 5.5 to Round 1.*
 - **Efficiency-as-erosion — an "optimization" that quietly removes an adversarial guarantee:** dropping a reviewer, letting the implementer self-certify, trusting a summary instead of independently verifying, or treating a NOTE as waivable — all sold as "saving a round." *Defense: the Section G meta-rule. An optimization may change WHEN a check runs, HOW MUCH surface is re-read, WHAT MODEL runs pure pattern-matching, and HOW DEEP verification goes by risk. It may NEVER change WHO validates, WHETHER the orchestrator independently verifies, or WHETHER NOTEs can be waived. If it touches the second list, it is erosion — reject it.*
 
 ---
@@ -1064,7 +737,7 @@ Every bug that escapes all agents reveals a gap in the prompts. Add the missing 
 
 ### Origin of the wiring rules
 
-The Integration-First Rule, the phantom-wiring / dead-field checks, and the mandatory Step 5.5 audit exist because three consecutive Conclave integrity audits (M14–M16) repeatedly found unwired components, placeholder stubs, dead config fields, and broken production paths — root cause: implementing out of order and treating unit tests as proof of integration. `docs/reviews/ai-failure-confession-2026-03-09.md` and `docs/reviews/guardrail-failure-analysis-2026-03-07.md` document the pattern. The static gates (`check-unwired-exports.sh`, `check-dead-fields.sh`, `check-no-unimplemented.sh`, `check-no-ignored-tests.sh`, `check-no-direct-sync-all.sh`) and the CI-gated `wiring_verification.rs` / `e2e_smoke_test.rs` are the mechanical enforcement; this workflow is the human/agent process layer on top.
+The Integration-First Rule, the phantom-wiring check, and the mandatory Step 5.5 audit exist because the legacy build repeatedly shipped unwired components, placeholder stubs, dead config fields, and broken production paths — root cause: implementing out of order and treating unit tests as proof of integration. The greenfield defends by construction: wiring is proven **behaviorally** through the current production entry point (PROJECT_CONTEXT "Production Entry Points"; today the `bench` harness), and mechanical wiring gates are added to `just check` / `just ci` as the runtime surface grows. This workflow is the human/agent process layer on top.
 
 ### The v2 convergence additions
 
@@ -1072,7 +745,7 @@ v2 folds in the process improvements that shift catches earlier and prevent the 
 - **Step 1 Ambiguity Sweep (9 axes)** — pins every load-bearing degree of freedom pre-slice, in one round-trip, so an undefined cold-boot / wire-grammar / data-source rule does not surface as a Round-4 re-implementation.
 - **Step 1.5 conformance checks** — a test can be coverage-complete yet violate a project test-discipline invariant (behavioral-proof, tail-only latency, multi-node polling of actual values) or contradict its own premise. Catching that pre-implementation turns a reviewer BLOCKER into a scaffold correction.
 - **Step 3.5 Cheap Mechanical Gate** — the fabricated-green guard and phantom-wiring grep keep reviewer attention on judgment, not on a build break the orchestrator could have caught itself.
-- **Step 4.6 Security Auditor** — a third independent lens for financial infrastructure with real network attack surface.
+- **Step 4.6 Security Auditor** — a third independent lens for the consensus / transport attack surface as it emerges (auth & encryption are OPEN §8 decisions, not yet-existing controls).
 - **Phantom-in-Production / Docstring-Code Fidelity** blocks in every reviewer prompt — move the phantom-adapter catch from the final wiring audit to Round 1.
 - **Delta-scoped fix-round review, model tiering, depth-by-risk CI** — cost reductions that change only WHEN/HOW-MUCH/WHAT-MODEL/HOW-DEEP, never WHO validates.
 
