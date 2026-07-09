@@ -2,7 +2,7 @@
 
 ## ▶ Status & Next
 
-- **Spec:** FROZEN v1.2 (D1–D10; spine = get-out-the-way drift budget + determinism; D9 = standards over reinvention; **D10 = authoritative measurement on an ephemeral pinned ARM Graviton, median-of-N**).
+- **Spec:** FROZEN v1.3 (D1–D10; spine = get-out-the-way drift budget + determinism; D9 = standards over reinvention; **D10 = authoritative measurement on an ephemeral pinned ARM Graviton, two-stage N×M median-of-medians**).
 - **Done:** SPEC v1.2 · genesis `baa9e2c` · **M0 Foundation** (F1–F8) complete · toolchain→1.96.1 · **S0.1** — the ruler engine + the in-process ring floor: AC1 (open-loop/CO-corrected/tail-only engine + `RUN VALID/INVALID` gate + machine line, `hdrhistogram`) · AC2 (`rtrb` SPSC ring round-trip probe) · AC7 (validity gate) · AC6 (committed ring baseline, **median-of-10** on the **D10** cloud env); carried F7 items **a** (`just ci`→committed baseline) + **b** (`DisjointGrid` fail-closed) closed; **D10** + the `measure-cloud`/`record-baseline`/`assemble-baseline` tooling; rate fields `*_ops_per_sec`. First slice through the FULL adversarial loop.
 - **Next:** `S0.2` — the **UDP-loopback floor probe** (SPEC §10 **AC3**): a second `floor` probe (round-trip latency tail + max pps) recorded on the D10 environment as its own metric+baseline. (S0 was split into an incremental series — S0.3 fsync/AC4, S0.4 IPC/AC5 follow.)
 - **Loop:** Foundation tasks (`F*`) run the **lightweight** inner loop (Test Writer → Implementer → Process Reviewer + wiring audit) — the full crew doesn't exist until `F5`. From `S0` on, the **full** adversarial loop applies. Every task: build → gate green → atomic **signed** commit → update this block in the same commit.

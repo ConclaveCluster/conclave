@@ -255,19 +255,30 @@ fn floor_output_is_a_valid_baseline_the_drift_gate_accepts() {
     );
 }
 
-/// PROVES (AC6 + carried item (a)): the COMMITTED ring baseline exists on the
-/// non-test path `bench/baselines/inproc-ring-rt.json` and is STRUCTURALLY a valid,
-/// diffable baseline — right metric/unit, valid:true, a non-empty ascending
+/// PROVES (AC6 + carried item (a) + D10 authenticity): the COMMITTED ring baseline
+/// exists on the non-test path `bench/baselines/inproc-ring-rt.json`, is STRUCTURALLY
+/// a valid, diffable baseline — right metric/unit, valid:true, a non-empty ascending
 /// tail-ordered curve, throughput tied to the top rate, and non-empty provenance
-/// (harness + environment + run).
+/// (harness + environment + run) — is accepted by `drift-gate` (item (a): the file
+/// `just ci` diffs must be a valid candidate), AND was recorded on the D10-authoritative
+/// ARM-Linux Graviton (linux/aarch64), not a dev box.
 ///
-/// SCOPE: these assertions enforce STRUCTURAL validity and the PRESENCE of
-/// provenance — they do NOT (and cannot) prove the numbers came from a real run; a
-/// hand-authored JSON of the same shape would pass them. Authenticity is guaranteed
-/// out of band by the measure-cloud process that regenerates this file on the pinned
-/// D10 environment (SPEC §8 D10), not by this test. What this test DOES guarantee: a
-/// missing file, a `valid:false` file, a wrong-metric file, an empty/un-ordered
-/// curve, or anonymous provenance all fail — and it enforces item (a), that the file
+/// SCOPE + TEETH: the structural assertions enforce validity + the PRESENCE of
+/// provenance. Authenticity is now enforced IN-BAND (no longer left to the out-of-band
+/// honor system, and symmetric with the UDP committed-baseline test): the environment
+/// must carry the POSITIVE `linux` AND `aarch64` markers that `floor` stamps from
+/// `std::env::consts::{OS,ARCH}` on the Graviton, and must NOT carry the loud
+/// dev-scaffold markers. This moves the "no fabricated numbers" spine (SPEC §8 D3/D10)
+/// onto the gate ladder: an accidental scaffold-overwrite of the committed ring baseline
+/// (the same accident the UDP test already catches) fails `just test`/`just ci`, not
+/// merely review. (A deliberately hand-forged linux/aarch64-labeled JSON could still
+/// pass — the teeth defend against the ACCIDENTAL dev-box overwrite, the real risk.)
+///
+/// STAYS GREEN: unlike the UDP committed-baseline test (intended-RED on the darwin
+/// scaffold), the committed ring baseline IS a genuine D10 linux/aarch64 recording, so
+/// these teeth PASS. What this test DOES guarantee: a missing file, a `valid:false`
+/// file, a wrong-metric file, an empty/un-ordered curve, anonymous provenance, or a
+/// dev-box/scaffold environment all fail — and it enforces item (a), that the file
 /// `just ci` diffs against parses and is an accepted, valid baseline.
 #[test]
 fn committed_ring_baseline_is_a_real_valid_usable_artifact() {
@@ -276,7 +287,7 @@ fn committed_ring_baseline_is_a_real_valid_usable_artifact() {
     let artifact: RunArtifact = drift::load(&baseline_path).unwrap_or_else(|e| {
         panic!(
             "the committed AC6 baseline {} must exist and load (produce it with \
-             `just record-baseline`, the median-of-N cloud recording): {e:?}",
+             `just record-baseline`, the two-stage median-of-medians cloud recording): {e:?}",
             baseline_path.display()
         )
     });
@@ -314,6 +325,28 @@ fn committed_ring_baseline_is_a_real_valid_usable_artifact() {
         !artifact.provenance.environment.is_empty(),
         "committed baseline must name its environment (the D10 cloud baseline box)"
     );
+
+    // D10 authenticity (in-band teeth): the committed baseline must be the real recording
+    // on the authoritative ARM-Linux Graviton (linux AND aarch64 — the conjunction names
+    // the Graviton class; aarch64 alone would also match an Apple-Silicon dev box, linux
+    // alone a linux dev box), NOT a dev-box scaffold. `floor` stamps std::env::consts::{OS,
+    // ARCH} into the environment. This puts the "no fabricated numbers" spine (SPEC §8
+    // D3/D10) on the gate ladder: an accidental scaffold-overwrite fails `just test`/`just
+    // ci`, not merely review. (A deliberately hand-forged linux/aarch64-labeled JSON could
+    // still pass — the teeth defend against the ACCIDENTAL dev-box overwrite, the real risk.)
+    assert!(
+        artifact.provenance.environment.contains("linux") && artifact.provenance.environment.contains("aarch64"),
+        "the committed AC6 baseline must be recorded on the D10 authoritative ARM-Linux \
+         Graviton (linux/aarch64), not a dev box; got environment: {}",
+        artifact.provenance.environment
+    );
+    assert!(
+        !artifact.provenance.environment.contains("DEV-SCAFFOLD")
+            && !artifact.provenance.environment.contains("NOT-D10-AUTHORITATIVE"),
+        "the committed baseline must be the real D10 recording, not a dev scaffold; got: {}",
+        artifact.provenance.environment
+    );
+
     assert!(
         !artifact.provenance.run.is_empty(),
         "committed baseline must name its run id"

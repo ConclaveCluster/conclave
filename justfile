@@ -16,12 +16,12 @@ test: check
     cargo test --all
 
 # end-of-slice (pre-commit ONLY): tests + the drift gate.
-# The gate runs for real: it builds and invokes `drift-gate` on the committed S0.1
-# ring baseline (a real `floor --probe ring` run, not a test fixture). With no
-# `--baseline` it takes the NoBaseline path and exits 0 — a legitimate "nothing to
-# diff yet" pass that still proves the committed baseline loads and is valid, NOT a
-# skipped check (deleting the D4 comparisons still fails the drift tests). When a
-# prior-layer baseline exists to diff against, add `--baseline <path>` here.
+# The gate runs for real: it builds and invokes `drift-gate` on the committed ring
+# baseline (a real `floor --probe ring` run, not a test fixture). With no `--baseline`
+# it takes the NoBaseline path and exits 0 — a legitimate "nothing to diff yet" pass
+# that still proves the committed baseline loads and is valid, NOT a skipped check
+# (deleting the D4 comparisons still fails the drift tests). When a prior-layer
+# baseline exists to diff against, add `--baseline <path>` here.
 ci: test
     cargo run --quiet -p conclave-bench --bin drift-gate -- \
         --candidate bench/baselines/inproc-ring-rt.json
@@ -34,30 +34,76 @@ ci: test
 measure-cloud out probe="ring" n="1000000":
     ./scripts/measure-cloud.sh --out {{out}} --probe {{probe}} --n {{n}}
 
-# Record the COMMITTED authoritative baseline (SPEC §8 D10, median-of-N): N independent
-# ephemeral c7g.xlarge boxes — each with its own full-size warmup + guaranteed teardown —
-# measured in PARALLEL (wall-clock ~= one boot, not N boots), then reduced to the per-rate
-# median-p99.9 point by `assemble-baseline`. Default N=10 (the drift review's median-of-10).
-record-baseline out="bench/baselines/inproc-ring-rt.json" n="10" samples="1000000":
+# Record the COMMITTED authoritative baseline for ONE floor probe (SPEC §8 D10, spec v1.3
+# TWO-STAGE median-of-medians): N independent ephemeral c7g.xlarge boxes — each with its
+# own full-size warmup + guaranteed teardown — measured in PARALLEL (wall-clock ~= one
+# boot, not N boots), each box recording M back-to-back runs. `assemble-baseline --box`
+# then reduces each box's M runs to a per-box median (stage 1) and the N per-box medians
+# to the committed median-of-medians (stage 2). Defaults N=7 boxes × M=3 runs.
+#
+# `probe` selects the floor and `out` MUST be that floor's baseline path — a mismatch is
+# refused by the clobber guard below rather than silently overwriting a DIFFERENT floor's
+# committed baseline (each floor is a distinct metric — SPEC §8 D10). Arguments are
+# POSITIONAL (just 1.55 has no `probe=udp` keyword args: that whole token is read as the
+# probe NAME and the guard rejects it), so record each floor with:
+#   ring floor (AC2):  just record-baseline           # defaults: probe=ring, ring path
+#   UDP  floor (AC3):  just record-baseline udp bench/baselines/udp-loopback-rt.json
+record-baseline $probe="ring" $out="bench/baselines/inproc-ring-rt.json" $n="7" $samples="1000000" $m="3":
     #!/usr/bin/env bash
     set -euo pipefail
+    # Injection-safe shape validation (defense-in-depth): the recipe parameters are declared
+    # `$`-prefixed, so just EXPORTS each as an environment VARIABLE and the body reads `$probe`
+    # / `$out` / `$n` / `$samples` / `$m` — shell-variable expansions, which bash performs
+    # NON-RECURSIVELY (a `$(…)` embedded in a value stays literal and never executes). This is
+    # the same injection-safe frontier scripts/measure-cloud.sh validates its `$N`/`$PROBE` at,
+    # so the regex allowlists below genuinely gate the value rather than re-parsing textually
+    # spliced source. No current exploit (operator-supplied, no trust boundary); this keeps the
+    # discipline uniform.
+    [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo "record-baseline: n (boxes) must be a positive integer; got n=$n" >&2; exit 2; }
+    [[ "$samples" =~ ^[1-9][0-9]*$ ]] || { echo "record-baseline: samples must be a positive integer; got samples=$samples" >&2; exit 2; }
+    [[ "$m" =~ ^[1-9][0-9]*$ ]] || { echo "record-baseline: m (runs/box) must be a positive integer; got m=$m" >&2; exit 2; }
+    [[ "$out" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "record-baseline: --out has an unexpected shape; got out=$out" >&2; exit 2; }
+    # M>=2 guard: the amended D10 v1.3 two-stage method needs M>=2 runs/box (M=1 is the
+    # superseded pre-v1.3 N×1 method). With M=1, `measure-cloud --runs 1` writes `--out` as a
+    # FILE, not the DIRECTORY this recipe globs (`$workdir/box-$i/*.json`) — so an operator
+    # `m=1` override would fail later with a cryptic load error. Reject it here (M is
+    # known-numeric from the check above, so `-ge` is safe).
+    [ "$m" -ge 2 ] || { echo "record-baseline: m must be >= 2 (D10 v1.3 two-stage needs M>=2 runs/box); got m=$m" >&2; exit 2; }
+    # Clobber guard: pin each probe to its own baseline-path stem so a probe/out mismatch
+    # (or a mis-typed `probe=udp` keyword token) fails LOUDLY instead of silently
+    # overwriting another floor's committed baseline.
+    case "$probe" in
+      ring) metric_stem="inproc-ring-rt" ;;
+      udp)  metric_stem="udp-loopback-rt" ;;
+      *) echo "record-baseline: unknown probe $probe (ring|udp)" >&2; exit 2 ;;
+    esac
+    case "$out" in
+      *"$metric_stem"*) : ;;
+      *) echo "record-baseline: --probe $probe must write a *$metric_stem* path; got out=$out — refusing to clobber a different floor's baseline" >&2; exit 2 ;;
+    esac
     workdir="$(mktemp -d -t conclave-baseline.XXXXXX)"
     trap 'rm -rf "$workdir"' EXIT INT TERM
-    echo ">> pre-building the static floor once (shared by all {{n}} runs)"
+    echo ">> pre-building the static floor once (shared by all $n $probe boxes)"
     cargo zigbuild --release --target aarch64-unknown-linux-musl -p conclave-bench --bin floor >/dev/null
-    echo ">> launching {{n}} independent ephemeral runs in parallel -> $workdir"
+    echo ">> launching $n independent ephemeral $probe boxes x $m runs each in parallel -> $workdir"
     pids=()
-    for i in $(seq 1 {{n}}); do
-      ./scripts/measure-cloud.sh --out "$workdir/run-$i.json" --probe ring --n {{samples}} \
-        --run "median-src-$i" > "$workdir/run-$i.log" 2>&1 &
+    for i in $(seq 1 "$n"); do
+      ./scripts/measure-cloud.sh --out "$workdir/box-$i" --probe "$probe" --n "$samples" --runs "$m" \
+        --run "median-src-$i" > "$workdir/box-$i.log" 2>&1 &
       pids+=("$!")
     done
     fail=0
     for i in "${!pids[@]}"; do
       if ! wait "${pids[$i]}"; then
-        echo "!! run $((i + 1)) failed — log:" >&2; cat "$workdir/run-$((i + 1)).log" >&2; fail=1
+        echo "!! box $((i + 1)) failed — log:" >&2; cat "$workdir/box-$((i + 1)).log" >&2; fail=1
       fi
     done
-    [ "$fail" = 0 ] || { echo "one or more measurement runs failed — NOT assembling a baseline" >&2; exit 1; }
-    echo ">> assembling median-of-{{n}} baseline -> {{out}}"
-    cargo run --quiet -p conclave-bench --bin assemble-baseline -- --out {{out}} "$workdir"/run-*.json
+    [ "$fail" = 0 ] || { echo "one or more measurement boxes failed — NOT assembling a baseline" >&2; exit 1; }
+    echo ">> assembling two-stage median-of-medians ($n boxes x $m runs) baseline -> $out"
+    # One --box group per box (each box's M artifacts), so assemble-baseline runs both
+    # stages: per-box median (stage 1) then the median across the N per-box medians (stage 2).
+    box_args=()
+    for i in $(seq 1 "$n"); do
+      box_args+=(--box "$workdir/box-$i"/*.json)
+    done
+    cargo run --quiet -p conclave-bench --bin assemble-baseline -- --out "$out" "${box_args[@]}"

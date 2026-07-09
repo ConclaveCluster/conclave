@@ -24,11 +24,13 @@ const RING_METRIC: &str = "inproc-ring-rt";
 
 /// The fixed offered-rate grid (ops/sec) the ring floor is swept over, strictly
 /// ascending. Tuned by measurement on the AUTHORITATIVE baseline environment
-/// (SPEC §8 D10, spec v1.2): an ephemeral pinned `c7g.xlarge`, NOT the darwin dev
+/// (SPEC §8 D10, spec v1.3): an ephemeral pinned `c7g.xlarge`, NOT the darwin dev
 /// box (whose tails were not reproducible within D4's 2×). The committed baseline
 /// `bench/baselines/inproc-ring-rt.json` is recorded there via `just record-baseline`
-/// (the median-of-N reducer: `measure-cloud.sh` fanned out over N ephemeral boxes, then
-/// `assemble-baseline`), never a local run; `just measure-cloud` is a single ad-hoc run.
+/// (the TWO-STAGE median-of-medians reducer, N=7 boxes × M=3 runs: `measure-cloud.sh`
+/// fans out over N ephemeral boxes, each recording M runs, which `assemble-baseline --box`
+/// reduces per-box then across boxes), never a local run; `just measure-cloud` is a single
+/// ad-hoc run.
 ///
 /// - The sustained band (500k .. 2M ops/sec) reproduces within D4's 2× on the isolated
 ///   box: at 2M ops/sec the round-trip still leaves ~33% period headroom (drift review),

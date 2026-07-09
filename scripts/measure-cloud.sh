@@ -18,7 +18,14 @@
 # connect). With instance-initiated-shutdown-behavior=terminate the halt is a terminate.
 #
 # Usage:
-#   scripts/measure-cloud.sh --out <path> [--probe ring] [--n N] [--run ID] [--keep]
+#   scripts/measure-cloud.sh --out <path> [--probe ring] [--n N] [--run ID] [--runs M] [--keep]
+#
+# --runs M (default 1) records M back-to-back measured runs on the SAME box after one
+# shared full-size warmup — the M runs a box contributes to the D10 two-stage baseline
+# (spec v1.3: N boxes × M runs). With --runs 1 (the default), --out is the exact output
+# FILE and behaviour is unchanged. With --runs >1, --out is a DIRECTORY into which the M
+# artifacts land as run-1.json … run-M.json (run ids "${RUN}-r1" … "${RUN}-rM"), for
+# `record-baseline` to collect as one `assemble-baseline --box` group.
 # Env overrides (the frozen config — change deliberately, it moves the floor):
 #   CONCLAVE_BENCH_REGION (us-east-1)  CONCLAVE_BENCH_ITYPE (c7g.xlarge)
 #   CONCLAVE_BENCH_PIN (2,3)
@@ -32,13 +39,14 @@ ITYPE="${CONCLAVE_BENCH_ITYPE:-c7g.xlarge}"
 PIN="${CONCLAVE_BENCH_PIN:-2,3}"
 TARGET="aarch64-unknown-linux-musl"
 
-PROBE="ring"; OUT=""; N="1000000"; RUN="cloud-$(date +%Y%m%dT%H%M%S)"; KEEP=0
+PROBE="ring"; OUT=""; N="1000000"; RUN="cloud-$(date +%Y%m%dT%H%M%S)"; RUNS="1"; KEEP=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --probe) PROBE="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     --n) N="$2"; shift 2 ;;
     --run) RUN="$2"; shift 2 ;;
+    --runs) RUNS="$2"; shift 2 ;;
     --keep) KEEP=1; shift ;;
     --destroy) # fully remove a previously --kept instance and exit
       aws ec2 terminate-instances --instance-ids "$2" --region "$REGION" >/dev/null
@@ -52,6 +60,7 @@ done
 # of the printf %q quoting below): a strict allowlist for the structural args.
 [[ "$PROBE" =~ ^[a-z][a-z0-9-]*$ ]] || { echo "error: invalid --probe (allowlist [a-z0-9-])" >&2; exit 2; }
 [[ "$N" =~ ^[0-9]+$ ]]              || { echo "error: invalid --n (digits only)" >&2; exit 2; }
+[[ "$RUNS" =~ ^[1-9][0-9]*$ ]]     || { echo "error: invalid --runs (positive integer)" >&2; exit 2; }
 [[ "$PIN" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "error: invalid pin (comma-separated cpu ids)" >&2; exit 2; }
 
 # ---- guaranteed teardown (armed BEFORE any temp file or cloud resource exists) ----
@@ -82,7 +91,8 @@ trap cleanup EXIT INT TERM
 # every later call in THIS run, so a mid-run key swap is caught. Residual risk: a MITM
 # present from the very first connection cannot be detected by TOFU — accepted because
 # the box is freshly launched by us into an SSH SG scoped to this host's IP, and the
-# median-of-N cross-check (record-baseline) further dilutes any single poisoned run.
+# two-stage median-of-medians cross-check (record-baseline) further dilutes any single
+# poisoned run.
 KNOWN_HOSTS="$(mktemp -t conclave-bench-known.XXXXXX)"
 SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
           -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR)
@@ -151,20 +161,39 @@ ENVNOTE="$ITYPE/AL2023 $KREL/taskset$PIN"
 # dynamic value is passed as a positional arg, each printf %q-quoted into the command line
 # so a quote/space/metachar in a value (e.g. --run, or the box's uname) can never break out
 # of its argument. The warmup sweep uses the SAME --n as the record so the box fully settles.
+# ONE warmup then $RUNS measured runs on the SAME box: for --runs 1 the single run is written
+# to /tmp/measure.json with run id "$run" (unchanged); for --runs >1 each run j lands at
+# /tmp/measure-$j.json with run id "${run}-r$j".
 q_probe="$(printf %q "$PROBE")"; q_n="$(printf %q "$N")"; q_pin="$(printf %q "$PIN")"
-q_env="$(printf %q "$ENVNOTE")"; q_run="$(printf %q "$RUN")"
+q_env="$(printf %q "$ENVNOTE")"; q_run="$(printf %q "$RUN")"; q_runs="$(printf %q "$RUNS")"
 ssh -T "${SSH_OPTS[@]}" -i "$KEY_FILE" "ec2-user@$PUBDNS" \
-  "bash -s -- $q_probe $q_n $q_pin $q_env $q_run" <<'REMOTE'
+  "bash -s -- $q_probe $q_n $q_pin $q_env $q_run $q_runs" <<'REMOTE'
 set -euo pipefail
-probe="$1"; n="$2"; pin="$3"; envnote="$4"; run="$5"
+probe="$1"; n="$2"; pin="$3"; envnote="$4"; run="$5"; runs="$6"
 chmod +x floor
 cloud-init status --wait >/dev/null 2>&1 || true
 # Full discarded warmup sweep (same --n): drain boot noise, warm caches, settle frequency.
 taskset -c "$pin" ./floor --probe "$probe" --out /tmp/warmup.json --n "$n" --env-note warmup --run warmup >/dev/null 2>&1 || true
-# The recorded run.
-taskset -c "$pin" ./floor --probe "$probe" --out /tmp/measure.json --n "$n" --env-note "$envnote" --run "$run"
+if [ "$runs" -eq 1 ]; then
+  # Single recorded run — byte-identical to the pre-`--runs` behaviour.
+  taskset -c "$pin" ./floor --probe "$probe" --out /tmp/measure.json --n "$n" --env-note "$envnote" --run "$run"
+else
+  # $runs back-to-back recorded runs on the same settled box (distinct run ids).
+  for j in $(seq 1 "$runs"); do
+    taskset -c "$pin" ./floor --probe "$probe" --out "/tmp/measure-$j.json" --n "$n" --env-note "$envnote" --run "${run}-r$j"
+  done
+fi
 REMOTE
 
-echo ">> [6/6] pulling artifact -> $OUT"
-scp -q "${SSH_OPTS[@]}" -i "$KEY_FILE" "ec2-user@$PUBDNS:/tmp/measure.json" "$OUT"
-echo ">> measurement written to $OUT (env: $ENVNOTE, run: $RUN)"
+if [ "$RUNS" -eq 1 ]; then
+  echo ">> [6/6] pulling artifact -> $OUT"
+  scp -q "${SSH_OPTS[@]}" -i "$KEY_FILE" "ec2-user@$PUBDNS:/tmp/measure.json" "$OUT"
+  echo ">> measurement written to $OUT (env: $ENVNOTE, run: $RUN)"
+else
+  echo ">> [6/6] pulling $RUNS artifacts -> $OUT/"
+  mkdir -p "$OUT"
+  for j in $(seq 1 "$RUNS"); do
+    scp -q "${SSH_OPTS[@]}" -i "$KEY_FILE" "ec2-user@$PUBDNS:/tmp/measure-$j.json" "$OUT/run-$j.json"
+  done
+  echo ">> $RUNS measurements written to $OUT/ (env: $ENVNOTE, run: $RUN-r1..-r$RUNS)"
+fi
