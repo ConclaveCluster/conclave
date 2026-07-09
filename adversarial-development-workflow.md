@@ -66,7 +66,7 @@ a proven standard/library; hand-roll only when the gate measures it standing in
 the way, recorded in §8.
 
 ## Tech Stack
-Rust, pinned via rust-toolchain.toml (1.94.1), edition 2024. Task runner: `just`.
+Rust, pinned via rust-toolchain.toml (1.96.1), edition 2024. Task runner: `just`.
 Tests: `cargo test` (nextest adopted only if a slice needs its grouping —
 D9/measured). Standards-first (D9), adopted per-slice ON MEASUREMENT not
 up-front: HdrHistogram or dependency-free sorted percentiles (harness);
