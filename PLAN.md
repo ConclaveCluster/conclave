@@ -2,9 +2,9 @@
 
 ## ▶ Status & Next
 
-- **Spec:** FROZEN v1.1 (D1–D9; spine = get-out-the-way drift budget + determinism; D9 = standards over reinvention).
-- **Done:** SPEC v1.1 · genesis `baa9e2c` · **F1** (workspace+toolchain+skeleton) · **F2** (`just` gate) · **F3** (greenfield PROJECT_CONTEXT + AGENT_ASSIGNMENTS) · **F4** (`CLAUDE.md` constitution) · **F5** (agent crew re-pointed to the greenfield) · **F6** (`/next` resume-protocol command) · **F7** (drift-gate tooling) · **F8** (Section C spawn-templates → greenfield). **Foundation (M0) complete.**
-- **Next:** `S0` — Slice 0: the ruler + the speed of light (SPEC §10, AC1–AC7): the open-loop, CO-corrected, tail-only harness + the four hardware-floor probes + the committed baseline artifact. **The first slice through the FULL adversarial loop** — the crew, gate, `/next`, and constitution are now greenfield-ready end to end. (Close the two carried F7-review items on the S0 task, below, in this slice.)
+- **Spec:** FROZEN v1.2 (D1–D10; spine = get-out-the-way drift budget + determinism; D9 = standards over reinvention; **D10 = authoritative measurement on an ephemeral pinned ARM Graviton, median-of-N**).
+- **Done:** SPEC v1.2 · genesis `baa9e2c` · **M0 Foundation** (F1–F8) complete · toolchain→1.96.1 · **S0.1** — the ruler engine + the in-process ring floor: AC1 (open-loop/CO-corrected/tail-only engine + `RUN VALID/INVALID` gate + machine line, `hdrhistogram`) · AC2 (`rtrb` SPSC ring round-trip probe) · AC7 (validity gate) · AC6 (committed ring baseline, **median-of-10** on the **D10** cloud env); carried F7 items **a** (`just ci`→committed baseline) + **b** (`DisjointGrid` fail-closed) closed; **D10** + the `measure-cloud`/`record-baseline`/`assemble-baseline` tooling; rate fields `*_ops_per_sec`. First slice through the FULL adversarial loop.
+- **Next:** `S0.2` — the **UDP-loopback floor probe** (SPEC §10 **AC3**): a second `floor` probe (round-trip latency tail + max pps) recorded on the D10 environment as its own metric+baseline. (S0 was split into an incremental series — S0.3 fsync/AC4, S0.4 IPC/AC5 follow.)
 - **Loop:** Foundation tasks (`F*`) run the **lightweight** inner loop (Test Writer → Implementer → Process Reviewer + wiring audit) — the full crew doesn't exist until `F5`. From `S0` on, the **full** adversarial loop applies. Every task: build → gate green → atomic **signed** commit → update this block in the same commit.
 
 ---
@@ -26,7 +26,11 @@ Built lightweight; each an atomic signed commit leaving the gate green. `F3`/`F5
 
 ## Milestone M1 — The ruler & the floors
 
-- **S0 — Slice 0: the ruler + the speed of light.** SPEC §10, AC1–AC7 — the open-loop, CO-corrected, tail-only harness + the four hardware-floor probes (in-process ring, UDP-loopback, fsync, IPC) + the committed baseline artifact. **First slice through the FULL adversarial loop.** Carried from the F7 review (must be closed here): (a) repoint `just ci`'s drift step at a committed **non-test** baseline artifact (not the `bench/tests/fixtures/` file F7 smoke-tests against) once a real baseline exists — F7 FIND-1-2; (b) the harness must emit a **consistent offered-rate grid** across baseline/candidate, or `diff` must treat two same-metric curves that share zero offered rates as a fail — otherwise a disjoint grid is a silent tail pass — F7 FIND-1-3.
+- **S0 — Slice 0: the ruler + the speed of light.** SPEC §10, AC1–AC7. **Split into an incremental series** (operator decision): each sub-slice adds one floor probe through the FULL adversarial loop with its own committed baseline on the D10 environment.
+  - **S0.1 — the ruler engine + the in-process ring floor.** ✅ **Done.** AC1 (open-loop, CO-corrected, tail-only engine via `hdrhistogram`: `{p99,p99.9,p99.99,p99.999,min,max,n}` per offered rate + `RUN VALID/INVALID` validity gate + machine line), AC2 (`rtrb` SPSC ring round-trip probe, real cross-thread, anti-phantom echo seam), AC7 (lost-sample / unsustainable ⇒ `RUN INVALID`, excluded from the curve), AC6 (committed `bench/baselines/inproc-ring-rt.json`, **median-of-10** across ephemeral `c7g.xlarge` boxes on the **D10** env). Carried F7 items closed: **(a)** `just ci` drift step → the committed non-test baseline; **(b)** `diff` returns `DisjointGrid` (fail-closed) on same-metric curves sharing zero offered rates. Introduced **D10** (SPEC v1.2) + the `measure-cloud` / `record-baseline` / `assemble-baseline` (median-of-N) tooling; grid `[500k,1M,2M,4M,8M]` ops/sec; rate fields named `*_ops_per_sec`. Full adversarial loop (test-writer → implementer → process + drift + security reviewers in parallel → wiring audit), re-reviewed to zero.
+  - **S0.2 — UDP-loopback floor (AC3).** ⏳ **Next.** Round-trip latency tail + max pps; its own metric + committed baseline on the D10 env.
+  - **S0.3 — fsync + page-cache write floor (AC4).** ⏳ `write()`+`fsync()` latency (macOS `F_FULLFSYNC` caveat noted); adopts `libc`/`nix`.
+  - **S0.4 — same-host IPC / shared-memory floor (AC5).** ⏳ round-trip; adopts `libc`/`nix`.
 
 ---
 

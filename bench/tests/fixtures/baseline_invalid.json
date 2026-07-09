@@ -8,10 +8,10 @@
     "environment": "c5.9xlarge / Linux 6.1 / isolcpus 4-8",
     "run": "F7-fixture-baseline-invalid-0001"
   },
-  "max_throughput_hz": 480000,
+  "max_throughput_ops_per_sec": 480000,
   "curve": [
     {
-      "offered_rate_hz": 100000,
+      "offered_ops_per_sec": 100000,
       "n": 524288,
       "min": 900,
       "p99": 3200,
@@ -21,7 +21,7 @@
       "max": 42000
     },
     {
-      "offered_rate_hz": 300000,
+      "offered_ops_per_sec": 300000,
       "n": 1048576,
       "min": 1100,
       "p99": 5000,

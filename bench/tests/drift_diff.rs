@@ -223,7 +223,7 @@ fn schema_round_trips_without_losing_data_and_byte_stably() {
 ///
 /// ANTI-FAKE / BYPASS FOR THE WIRING AUDITOR: in `bench/src/drift.rs`, inside
 /// `diff`, there are two threshold comparisons that push regressions, roughly:
-///   `if 100 * candidate.max_throughput_hz < MIN_THROUGHPUT_PERCENT * baseline...hz { push Throughput }`
+///   `if 100 * candidate.max_throughput_ops_per_sec < MIN_THROUGHPUT_PERCENT * baseline...ops_per_sec { push Throughput }`
 ///   `if candidate.p99_9 > P99_9_REGRESSION_MULTIPLE * baseline.p99_9 { push TailP99_9 }`
 /// Bypass mutation to try: replace both conditions with `false` (before: the real
 /// comparison; after: `false`), or delete the two `regressions.push(...)` calls.

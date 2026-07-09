@@ -8,3 +8,9 @@ publish = false
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# D9 standards-over-reinvention: the tail-quantile histogram and the SPSC ring are
+# hardened libraries; the drift gate has not measured either standing in the way.
+# hdrhistogram: core Histogram API only — the serialization/sync features (and their
+# ~10 transitive crates) are unused by the engine, so they are turned off.
+hdrhistogram = { version = "7.5", default-features = false }
+rtrb = "0.3"

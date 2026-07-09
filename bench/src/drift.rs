@@ -40,8 +40,8 @@ pub struct RunArtifact {
     pub valid: bool,
     /// Where/how/which run produced this artifact (D3: no anonymous numbers).
     pub provenance: Provenance,
-    /// D4 throughput half: max sustainable offered rate, in Hz.
-    pub max_throughput_hz: u64,
+    /// D4 throughput half: max sustainable offered rate, in ops/sec.
+    pub max_throughput_ops_per_sec: u64,
     /// The tail-vs-offered-rate curve. Non-empty for a valid run.
     pub curve: Vec<CurvePoint>,
 }
@@ -63,8 +63,8 @@ pub struct Provenance {
 /// recorded (D3) but not gated.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CurvePoint {
-    /// The offered load, in Hz, at which this point was measured.
-    pub offered_rate_hz: u64,
+    /// The offered load, in ops/sec, at which this point was measured.
+    pub offered_ops_per_sec: u64,
     /// Number of samples behind this point.
     pub n: u64,
     /// Minimum observed latency.
@@ -107,6 +107,13 @@ pub enum DriftVerdict {
         /// The candidate's metric id.
         candidate: String,
     },
+    /// Baseline and candidate are both valid and describe the SAME metric, but their
+    /// curves share ZERO offered rates — nothing can be compared, so the tail half of
+    /// D4 would be a silent pass over an empty set (F7 FIND-1-3). Fail closed.
+    DisjointGrid {
+        /// The shared metric whose two curves have no offered rate in common.
+        metric: String,
+    },
 }
 
 /// A single budget breach, carrying the named metric and the two numbers so the
@@ -118,18 +125,18 @@ pub enum Regression {
     Throughput {
         /// The metric whose throughput regressed.
         metric: String,
-        /// The baseline max throughput, in Hz.
-        baseline_hz: u64,
-        /// The candidate max throughput, in Hz.
-        candidate_hz: u64,
+        /// The baseline max throughput, in ops/sec.
+        baseline_ops_per_sec: u64,
+        /// The candidate max throughput, in ops/sec.
+        candidate_ops_per_sec: u64,
     },
     /// The candidate's p99.9 exceeded the D4 multiple of the baseline's at a
     /// shared offered rate.
     TailP99_9 {
         /// The metric whose tail regressed.
         metric: String,
-        /// The offered rate (Hz) at which the tail regressed.
-        offered_rate_hz: u64,
+        /// The offered rate (ops/sec) at which the tail regressed.
+        offered_ops_per_sec: u64,
         /// The baseline p99.9 at that rate.
         baseline_ns: u64,
         /// The candidate p99.9 at that rate (the breaching value).
@@ -144,16 +151,18 @@ impl Regression {
         match self {
             Regression::Throughput {
                 metric,
-                baseline_hz,
-                candidate_hz,
-            } => format!("throughput metric={metric} baseline_hz={baseline_hz} candidate_hz={candidate_hz}"),
+                baseline_ops_per_sec,
+                candidate_ops_per_sec,
+            } => format!(
+                "throughput metric={metric} baseline_ops_per_sec={baseline_ops_per_sec} candidate_ops_per_sec={candidate_ops_per_sec}"
+            ),
             Regression::TailP99_9 {
                 metric,
-                offered_rate_hz,
+                offered_ops_per_sec,
                 baseline_ns,
                 candidate_ns,
             } => format!(
-                "p99_9 metric={metric} offered_rate_hz={offered_rate_hz} \
+                "p99_9 metric={metric} offered_ops_per_sec={offered_ops_per_sec} \
                  baseline_ns={baseline_ns} candidate_ns={candidate_ns}"
             ),
         }
@@ -184,6 +193,10 @@ impl DriftVerdict {
             DriftVerdict::MetricMismatch { baseline, candidate } => format!(
                 "FAIL MetricMismatch: baseline metric={baseline} candidate metric={candidate} \
                  — cannot compare unlike layers"
+            ),
+            DriftVerdict::DisjointGrid { metric } => format!(
+                "FAIL DisjointGrid: metric={metric} baseline and candidate share zero offered \
+                 rates — nothing to compare"
             ),
             DriftVerdict::Regressed(regressions) => {
                 let mut report = format!("FAIL Regressed: {} regression(s)", regressions.len());
@@ -257,8 +270,11 @@ pub fn load(path: &Path) -> Result<RunArtifact, DriftError> {
 /// Total (never panics, never errors): the invalid-baseline and metric-mismatch
 /// cases are explicit fail verdicts, not errors. Precedence, exactly:
 /// `InvalidBaseline` → `MetricMismatch` → `InvalidCandidate` → `NoBaseline` →
-/// the D4 throughput check → the D4 per-shared-rate p99.9 check → `WithinBudget`.
-/// Tails are compared only at offered rates present in BOTH curves.
+/// `DisjointGrid` → the D4 throughput check → the D4 per-shared-rate p99.9 check →
+/// `WithinBudget`. Tails are compared only at offered rates present in BOTH curves;
+/// two same-metric valid curves that share ZERO offered rates are a `DisjointGrid`
+/// fail (checked BEFORE D4, so a disjoint pair fails even within the throughput
+/// budget) rather than a silent pass over an empty tail set.
 pub fn diff(baseline: Option<&RunArtifact>, candidate: &RunArtifact) -> DriftVerdict {
     if let Some(base) = baseline {
         if !base.valid {
@@ -280,23 +296,8 @@ pub fn diff(baseline: Option<&RunArtifact>, candidate: &RunArtifact) -> DriftVer
         return DriftVerdict::NoBaseline;
     };
 
-    let mut regressions = Vec::new();
-
-    // D4 throughput half: max sustainable throughput must stay at or above
-    // MIN_THROUGHPUT_PERCENT of the baseline's. Exact integer form (candidate <
-    // p%·baseline ⟺ 100·candidate < p·baseline); u128 products can't overflow.
-    if (candidate.max_throughput_hz as u128) * 100 < (base.max_throughput_hz as u128) * (MIN_THROUGHPUT_PERCENT as u128)
-    {
-        regressions.push(Regression::Throughput {
-            metric: candidate.metric.clone(),
-            baseline_hz: base.max_throughput_hz,
-            candidate_hz: candidate.max_throughput_hz,
-        });
-    }
-
-    // D4 tail half: p99.9 must not exceed the P99_9_REGRESSION_MULTIPLE multiple of
-    // the baseline's at any offered rate present in BOTH curves. Ascending order for
-    // a deterministic report.
+    // The offered rates present in BOTH curves — the only rates at which the D4 tail
+    // can be compared. Ascending order for a deterministic report.
     let mut shared: Vec<(&CurvePoint, &CurvePoint)> = base
         .curve
         .iter()
@@ -304,17 +305,43 @@ pub fn diff(baseline: Option<&RunArtifact>, candidate: &RunArtifact) -> DriftVer
             candidate
                 .curve
                 .iter()
-                .find(|cand_point| cand_point.offered_rate_hz == base_point.offered_rate_hz)
+                .find(|cand_point| cand_point.offered_ops_per_sec == base_point.offered_ops_per_sec)
                 .map(|cand_point| (base_point, cand_point))
         })
         .collect();
-    shared.sort_by_key(|(base_point, _)| base_point.offered_rate_hz);
+    shared.sort_by_key(|(base_point, _)| base_point.offered_ops_per_sec);
 
+    // Fail closed on a disjoint grid (F7 FIND-1-3): two same-metric valid curves with
+    // no shared offered rate cannot be compared, so a "within budget" pass would be
+    // silent. Checked BEFORE D4 so it fires even when throughput is within budget.
+    if shared.is_empty() {
+        return DriftVerdict::DisjointGrid {
+            metric: candidate.metric.clone(),
+        };
+    }
+
+    let mut regressions = Vec::new();
+
+    // D4 throughput half: max sustainable throughput must stay at or above
+    // MIN_THROUGHPUT_PERCENT of the baseline's. Exact integer form (candidate <
+    // p%·baseline ⟺ 100·candidate < p·baseline); u128 products can't overflow.
+    if (candidate.max_throughput_ops_per_sec as u128) * 100
+        < (base.max_throughput_ops_per_sec as u128) * (MIN_THROUGHPUT_PERCENT as u128)
+    {
+        regressions.push(Regression::Throughput {
+            metric: candidate.metric.clone(),
+            baseline_ops_per_sec: base.max_throughput_ops_per_sec,
+            candidate_ops_per_sec: candidate.max_throughput_ops_per_sec,
+        });
+    }
+
+    // D4 tail half: p99.9 must not exceed the P99_9_REGRESSION_MULTIPLE multiple of
+    // the baseline's at any shared offered rate.
     for (base_point, cand_point) in shared {
         if (cand_point.p99_9 as u128) > (base_point.p99_9 as u128) * (P99_9_REGRESSION_MULTIPLE as u128) {
             regressions.push(Regression::TailP99_9 {
                 metric: candidate.metric.clone(),
-                offered_rate_hz: base_point.offered_rate_hz,
+                offered_ops_per_sec: base_point.offered_ops_per_sec,
                 baseline_ns: base_point.p99_9,
                 candidate_ns: cand_point.p99_9,
             });
@@ -325,5 +352,85 @@ pub fn diff(baseline: Option<&RunArtifact>, candidate: &RunArtifact) -> DriftVer
         DriftVerdict::WithinBudget
     } else {
         DriftVerdict::Regressed(regressions)
+    }
+}
+
+/// Reduce N independent runs to one committed baseline (SPEC §8 D10, the median-of-N
+/// reducer): for each offered rate SUSTAINED (present in the curve) by EVERY run, keep
+/// the whole `CurvePoint` from the run whose p99.9 at that rate is the upper-median
+/// across the N runs.
+///
+/// Choosing by the median p99.9 rejects a single lucky or unlucky box; using that
+/// run's WHOLE point keeps each baseline point internally consistent (its
+/// min/p99/…/max all come from one measurement, never a Frankenstein of different
+/// runs). The curve is ascending; `max_throughput_ops_per_sec` is the highest all-sustained
+/// rate; `valid = !curve.is_empty()`. The per-rate p99.9 spread (min..max across the
+/// runs) is recorded in `provenance.environment` so the operator sees the box-to-box
+/// flake margin. Deterministic: a stable sort on integer p99.9, then index N/2.
+///
+/// An empty `runs`, or runs that share no sustained rate, yields a `valid: false`
+/// artifact with an empty curve — the caller must not certify it.
+pub fn assemble_median(runs: &[RunArtifact]) -> RunArtifact {
+    let Some(first) = runs.first() else {
+        return RunArtifact {
+            schema_version: 1,
+            metric: String::new(),
+            unit: String::new(),
+            valid: false,
+            provenance: Provenance {
+                harness: "conclave-bench median-of-0 assembler".to_string(),
+                environment: "no input runs".to_string(),
+                run: "median-of-0".to_string(),
+            },
+            max_throughput_ops_per_sec: 0,
+            curve: Vec::new(),
+        };
+    };
+
+    // The offered rates sustained (present) by EVERY run, ascending and unique.
+    let mut shared_rates: Vec<u64> = first.curve.iter().map(|p| p.offered_ops_per_sec).collect();
+    shared_rates.retain(|&rate| {
+        runs.iter()
+            .all(|run| run.curve.iter().any(|p| p.offered_ops_per_sec == rate))
+    });
+    shared_rates.sort_unstable();
+    shared_rates.dedup();
+
+    let mut curve: Vec<CurvePoint> = Vec::with_capacity(shared_rates.len());
+    let mut spreads: Vec<String> = Vec::with_capacity(shared_rates.len());
+
+    for rate in shared_rates {
+        // Every run's point at this rate (present in all runs by construction).
+        let mut points: Vec<&CurvePoint> = runs
+            .iter()
+            .filter_map(|run| run.curve.iter().find(|p| p.offered_ops_per_sec == rate))
+            .collect();
+        // Upper-median by p99.9 (stable sort keeps ties in input order → deterministic).
+        points.sort_by_key(|p| p.p99_9);
+        let median = points[points.len() / 2];
+        // Observed p99.9 spread (min..max) across the runs at this rate.
+        spreads.push(format!("{rate}:{}-{}", points[0].p99_9, points[points.len() - 1].p99_9));
+        curve.push(median.clone());
+    }
+
+    let max_throughput_ops_per_sec = curve.last().map(|p| p.offered_ops_per_sec).unwrap_or(0);
+    let spread_note = if spreads.is_empty() {
+        "p99_9-spread[none: no shared sustained rate]".to_string()
+    } else {
+        format!("p99_9-spread[{}]", spreads.join(" "))
+    };
+
+    RunArtifact {
+        schema_version: first.schema_version,
+        metric: first.metric.clone(),
+        unit: first.unit.clone(),
+        valid: !curve.is_empty(),
+        provenance: Provenance {
+            harness: first.provenance.harness.clone(),
+            environment: format!("{} / {spread_note}", first.provenance.environment),
+            run: format!("median-of-{} / {}", runs.len(), first.provenance.run),
+        },
+        max_throughput_ops_per_sec,
+        curve,
     }
 }
