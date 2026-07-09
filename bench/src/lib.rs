@@ -9,5 +9,6 @@
 //! prior layer's baseline and fails on D4 drift — lives in [`drift`].
 
 pub mod drift;
+pub mod fmt;
 pub mod harness;
 pub mod probes;

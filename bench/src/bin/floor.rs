@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use conclave_bench::drift::{Provenance, RunArtifact};
+use conclave_bench::fmt::render_curve_table;
 use conclave_bench::harness::run_probe;
 use conclave_bench::probes::ring::{RING_OFFERED_RATES_OPS_PER_SEC, RingProbe};
 use conclave_bench::probes::udp::{UDP_OFFERED_RATES_OPS_PER_SEC, UdpProbe};
@@ -88,6 +89,12 @@ fn main() -> ExitCode {
         artifact.curve.len(),
         artifact.max_throughput_ops_per_sec
     );
+
+    // Additive operator display: the same recorded curve, auto-scaled through the tested
+    // `fmt_ns`. Strictly after the machine lines above — which stay the parsed contract.
+    for line in render_curve_table(&artifact.curve) {
+        println!("{line}");
+    }
 
     if let Err(message) = write_artifact(&cli.out, &artifact) {
         eprintln!("floor: failed to write artifact to {}: {message}", cli.out.display());

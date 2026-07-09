@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use conclave_bench::drift::{self, RunArtifact};
+use conclave_bench::fmt::render_curve_table;
 
 /// The parsed input runs: either a FLAT list (single-stage median) or `--box` GROUPS
 /// (two-stage median-of-medians). The mode is fixed at parse time by the presence of
@@ -99,6 +100,15 @@ fn main() -> ExitCode {
     // two-stage reduction this final line nests box-0's within-box spread then the
     // across-box spread.
     println!("SPREAD {}", baseline.provenance.environment);
+
+    // Additive operator display: the committed baseline's curve, auto-scaled through the same
+    // tested `fmt_ns` as `floor`, so both binaries render consistently. Printed STRICTLY AFTER
+    // the whole machine block (ASSEMBLED / BOX-SPREAD / SPREAD) above — mirroring floor's
+    // after-SUMMARY placement — so the parsed machine contract stays byte-identical and never
+    // interleaves with human output.
+    for line in render_curve_table(&baseline.curve) {
+        println!("{line}");
+    }
 
     if let Err(message) = write_artifact(&out, baseline) {
         eprintln!("assemble-baseline: failed to write {}: {message}", out.display());

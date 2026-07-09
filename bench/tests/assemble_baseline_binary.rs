@@ -13,6 +13,19 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use conclave_bench::drift::{self, CurvePoint, Provenance, RunArtifact};
+use conclave_bench::fmt::fmt_ns;
+
+/// The UTF-8 MICRO SIGN (U+00B5) the auto-scaled µs unit must carry — written as an
+/// explicit escape so the visually identical Greek small letter mu (U+03BC) cannot
+/// silently slip in via a copy-paste (mirrors `fmt_units.rs`).
+const MICRO: char = '\u{00B5}';
+
+/// True for the machine lines whose byte-shape is the downstream-parsed contract:
+/// `ASSEMBLED …`, `BOX-SPREAD box=i …`, and the final `SPREAD …`. The human table is
+/// every line that is NOT one of these.
+fn is_machine_line(line: &str) -> bool {
+    line.contains("ASSEMBLED") || line.contains("BOX-SPREAD") || line.contains("SPREAD")
+}
 
 /// A unique temp path keyed by test pid + tag so parallel tests never collide.
 fn tmp(tag: &str) -> PathBuf {
@@ -223,4 +236,127 @@ fn assemble_baseline_binary_exits_nonzero_on_bad_input_path() {
     );
 
     let _ = std::fs::remove_file(&out);
+}
+
+/// PROVES (PROC gap-fill): a real `assemble-baseline` run over a valid flat multi-run set
+/// prints BOTH its unchanged machine block (`ASSEMBLED …` and the final `SPREAD …`) AND a
+/// human-readable auto-scaled curve table that renders the REAL assembled curve through
+/// `fmt_ns`; and the human block is emitted STRICTLY AFTER the machine block (after the
+/// final `SPREAD` line), mirroring `floor`'s after-`SUMMARY` placement.
+///
+/// ANTI-FAKE (three independent teeth, all on the real binary's exit + stdout):
+///   * DELETION — the low/mid/high fixtures assemble to a median curve whose every tail
+///     value is >= 1000 ns (p99.9 = 3000 @100000 / 5000 @200000), so a correctly wired
+///     table MUST emit at least one `µs` row. Delete the table print loop and only the
+///     machine lines remain — no non-machine `µs`/`ns` row — so (b) goes red. That is
+///     exactly today's gap: without this test the suite stays green when the loop is cut.
+///   * PHANTOM ROW — a hard-coded/canned human row that ignores the curve is defeated by
+///     re-rendering the artifact `assemble-baseline` itself wrote (`--out`, loaded via the
+///     same `drift::load` the gate uses) through the same library `fmt_ns` and requiring a
+///     verbatim hit in the human section; only a table that truly formatted its own
+///     assembled percentiles can produce `3.00 µs` / `5.00 µs`.
+///   * PLACEMENT (guards the FIND-1-2 fix) — a table printed BEFORE `SPREAD` (the current
+///     interleaved placement) puts the first human row's index ahead of `SPREAD`'s and
+///     fails (c). This assertion is RED until the placement fix lands.
+///
+/// DRIFT ORACLE: `assemble-baseline` is off-hot-path baseline-assembly tooling (drift.rs:
+/// "the gate is not a measured layer … carries no drift budget"). This is a pure post-run
+/// display change that sits on no measured path, so there is NO tail-percentile budget to
+/// assert for this slice — fabricating one would itself violate SPEC §8 D3.
+#[test]
+fn assemble_baseline_prints_human_autoscaled_table_after_the_machine_block() {
+    let r1 = write_run("human-low", &low());
+    let r2 = write_run("human-mid", &mid());
+    let r3 = write_run("human-high", &high());
+    let out = tmp("out-human");
+
+    let output = assemble(&[
+        "--out",
+        out.to_str().unwrap(),
+        r1.to_str().unwrap(),
+        r2.to_str().unwrap(),
+        r3.to_str().unwrap(),
+    ]);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "assemble-baseline must exit 0 on a valid multi-run set; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    // (a) the unchanged machine block: the ASSEMBLED and final SPREAD lines are present.
+    assert!(
+        stdout.lines().any(|l| l.starts_with("ASSEMBLED ")),
+        "the machine `ASSEMBLED …` line must remain present; stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|l| l.starts_with("SPREAD ")),
+        "the machine `SPREAD …` line must remain present; stdout:\n{stdout}"
+    );
+
+    // (b) at least one human row — a non-machine line — carries an auto-scaled unit, and
+    // (since every assembled tail value is >= 1000 ns) at least one carries the NON-ns µs
+    // unit, proving real ns->µs auto-scaling rather than the bare-ns machine format.
+    let micro_unit = format!(" {MICRO}s");
+    let human_rows: Vec<&str> = stdout
+        .lines()
+        .filter(|l| !is_machine_line(l))
+        .filter(|l| l.contains(micro_unit.as_str()) || l.contains(" ns"))
+        .collect();
+    assert!(
+        !human_rows.is_empty(),
+        "assemble-baseline must additionally print a human-readable auto-scaled table \
+         (a non-machine ` µs`/` ns` row); deleting the table print loop removes it. \
+         stdout:\n{stdout}"
+    );
+    assert!(
+        human_rows.iter().any(|l| l.contains(micro_unit.as_str())),
+        "the assembled median curve is all >= 1000 ns, so the table MUST auto-scale to a \
+         `µs` row (real ns->µs scaling, not the bare-ns machine format); stdout:\n{stdout}"
+    );
+
+    // (b, pipeline) the human table renders the REAL assembled curve via `fmt_ns`: at
+    // least one measured tail value of the artifact the binary wrote appears verbatim in
+    // the human section. Robust to which columns the table shows (require one hit).
+    let assembled: RunArtifact =
+        drift::load(&out).unwrap_or_else(|e| panic!("--out artifact must load via drift::load: {e:?}"));
+    let human_text: String = stdout
+        .lines()
+        .filter(|l| !is_machine_line(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let matched = assembled.curve.iter().any(|p| {
+        [p.min, p.p99, p.p99_9, p.p99_99, p.p99_999, p.max]
+            .into_iter()
+            .any(|value| human_text.contains(fmt_ns(value).as_str()))
+    });
+    assert!(
+        matched,
+        "the human table must render at least one real assembled curve latency via fmt_ns \
+         (e.g. p99_9 renders as {:?}); a hard-coded human row that ignores the curve fails \
+         this. human section:\n{human_text}",
+        fmt_ns(assembled.curve[0].p99_9)
+    );
+
+    // (c) PLACEMENT (guards the FIND-1-2 fix): the first human row is emitted STRICTLY
+    // AFTER the final `SPREAD` machine line — machine block, then human block.
+    let lines: Vec<&str> = stdout.lines().collect();
+    let spread_idx = lines
+        .iter()
+        .position(|l| l.starts_with("SPREAD "))
+        .expect("stdout must contain the final SPREAD machine line");
+    let first_human_idx = lines
+        .iter()
+        .position(|l| !is_machine_line(l) && (l.contains(micro_unit.as_str()) || l.contains(" ns")))
+        .expect("stdout must contain at least one human auto-scaled row");
+    assert!(
+        first_human_idx > spread_idx,
+        "the human table must print STRICTLY AFTER the machine block: the first human row \
+         (line {first_human_idx}) must come after the SPREAD line (line {spread_idx}). A \
+         table printed before SPREAD (the interleaved placement) fails here. stdout:\n{stdout}"
+    );
+
+    for path in [&r1, &r2, &r3, &out] {
+        let _ = std::fs::remove_file(path);
+    }
 }
