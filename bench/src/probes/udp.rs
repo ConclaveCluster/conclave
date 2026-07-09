@@ -47,20 +47,24 @@ use crate::harness::{Probe, ProbeError};
 pub const UDP_METRIC: &str = "udp-loopback-rt";
 
 /// The fixed offered-rate grid (round-trips/sec) the UDP-loopback floor is swept
-/// over, strictly ascending. The recorded numbers this grid produces are PENDING
-/// CLOUD VALIDATION: the committed baseline `bench/baselines/udp-loopback-rt.json` is
-/// recorded on the AUTHORITATIVE environment (SPEC §8 D10, spec v1.3) — an ephemeral
-/// pinned `c7g.xlarge`, NOT the darwin dev box (whose tails are not reproducible
-/// within D4's 2×) — via `just record-baseline udp bench/baselines/udp-loopback-rt.json`
-/// (the TWO-STAGE median-of-medians reducer, N=7 boxes × M=3 runs; positional args because
-/// just has no keyword args), never a local run.
+/// over, strictly ascending. VALIDATED by the first two-stage D10 recording on the
+/// AUTHORITATIVE environment (SPEC §8 D10, spec v1.3) — an ephemeral pinned
+/// `c7g.xlarge`, NOT the darwin dev box (whose tails are not reproducible within
+/// D4's 2×), N=7 boxes × M=3 runs. The committed baseline
+/// `bench/baselines/udp-loopback-rt.json` is recorded there via
+/// `just record-baseline udp bench/baselines/udp-loopback-rt.json` (the TWO-STAGE
+/// median-of-medians reducer, N=7 boxes × M=3 runs; positional args because just has
+/// no keyword args), never a local run.
 ///
 /// A same-host UDP-loopback round-trip is two syscalls through the kernel stack, so
 /// it costs several microseconds — an order of magnitude slower than the in-process
-/// ring — giving a sustainable ceiling on the order of tens-to-hundreds of thousands
-/// of round-trips/sec (hardware- and OS-dependent). The grid therefore lives an order
-/// of magnitude below the ring's and spans a wide 80× range so it brackets the ceiling
-/// on both the (slower) dev box and the (faster) authoritative box:
+/// ring. Its RAW hardware ceiling reaches into the hundreds of thousands of
+/// round-trips/sec (hardware- and OS-dependent), but that upper band is NOT reproducibly
+/// gate-able on this environment: above ~50k the tail spreads past D4's 2× box-to-box, so
+/// the REPRODUCIBLE (committable) band is only tens of thousands (≤50k). The grid
+/// therefore lives an order of magnitude below the ring's and spans a wide 80× range so it
+/// brackets BOTH that reproducible band and the (unsustainable) raw ceiling on both the
+/// (slower) dev box and the (faster) authoritative box:
 ///
 /// - The lowest rate (10k round-trips/sec) is deliberately set well below the dev-box
 ///   ceiling so it sustains RELIABLY under a parallel `just test` load — which the e2e
@@ -72,11 +76,22 @@ pub const UDP_METRIC: &str = "udp-loopback-rt";
 ///   tolerance, and flaked), so the lowest rate was lowered to 10k, which keeps ~2.5×
 ///   headroom over that loaded ceiling and held across a heavy 12× concurrent-suite
 ///   soak with zero misses.
-/// - The middle band (50k, 100k round-trips/sec) sustains on a fast isolated box; on
-///   the darwin dev box 50k sustains only when idle and 100k does not. Whichever rates
-///   reproducibly sustain across the two-stage median-of-medians Graviton runs form the committed curve
-///   (the assembler keeps only rates sustained by EVERY run), so a marginal rate is
-///   auto-excluded rather than committed.
+/// - The middle band (now just 50k round-trips/sec) sustains REPRODUCIBLY on the
+///   pinned `c7g.xlarge`: across the first two-stage recording its per-box medians
+///   span only ~1.3× over the N=7 boxes, well within D4's 2×, so it forms the
+///   committed curve's sustained edge. On the darwin dev box 50k sustains only when
+///   idle.
+/// - 100k round-trips/sec was DROPPED. The first two-stage D10 recording measured its
+///   per-box medians spanning 15× (12.9–193.7 µs across the 7 boxes) — far beyond D4's
+///   2× budget: at that rate the round-trip sits at the ragged sustain edge where
+///   placement/co-tenancy noise dominates rather than a stable floor, so it failed
+///   D10's own reproducibility bar. Gating a future candidate on it would fire on
+///   placement noise, not real drift. Per D3 (every recorded number names its run
+///   artifact): that 15× was measured in the PRE-DROP UDP baseline committed at
+///   `10c168b` (the S0.2 commit). Re-recording this 4-point grid erases 100k from the
+///   working-tree baseline, so retrieve the number from that artifact —
+///   `git show 10c168b:bench/baselines/udp-loopback-rt.json`, whose provenance carries
+///   `p99_9-spread[… 100000:12903-193663]` (12.9–193.7 µs).
 /// - The high band (400k, 800k round-trips/sec) is UNSUSTAINABLE on any same-host
 ///   loopback (800k is a 1.25µs period, far below a two-syscall round-trip), so it
 ///   brackets the sustained ceiling AND exercises the AC7 `RUN INVALID` validity gate
@@ -85,7 +100,7 @@ pub const UDP_METRIC: &str = "udp-loopback-rt";
 ///
 /// A fixed grid also guarantees the baseline and a future same-metric candidate share
 /// offered rates by construction (the emitter side of the disjoint-grid guard).
-pub const UDP_OFFERED_RATES_OPS_PER_SEC: &[u64] = &[10_000, 50_000, 100_000, 400_000, 800_000];
+pub const UDP_OFFERED_RATES_OPS_PER_SEC: &[u64] = &[10_000, 50_000, 400_000, 800_000];
 
 /// How long the echo thread blocks in one `recv_from` before waking to re-check the
 /// stop flag. Bounds `Drop` latency (the join waits at most this long for the echo to

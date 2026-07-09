@@ -5,40 +5,30 @@
   "valid": true,
   "provenance": {
     "harness": "conclave-bench floor open-loop CO-corrected probe",
-    "environment": "c7g.xlarge/AL2023 6.1.176-220.360.amzn2023.aarch64/taskset2,3 / linux aarch64 / p99_9-spread[10000:10671-13591 50000:10623-12567 100000:12399-13095] / p99_9-spread[10000:10775-14503 50000:10751-13679 100000:12903-193663]",
+    "environment": "c7g.xlarge/AL2023 6.1.176-220.360.amzn2023.aarch64/taskset2,3 / linux aarch64 / p99_9-spread[10000:10935-14871 50000:10767-13743] / p99_9-spread[10000:10839-15199 50000:12511-14991]",
     "run": "median-of-7 / median-of-3 / median-src-1-r1"
   },
-  "max_throughput_ops_per_sec": 100000,
+  "max_throughput_ops_per_sec": 50000,
   "curve": [
     {
       "offered_ops_per_sec": 10000,
       "n": 1000000,
-      "min": 5224,
-      "p99": 10631,
-      "p99_9": 11255,
-      "p99_99": 13743,
-      "p99_999": 31759,
-      "max": 229887
+      "min": 5212,
+      "p99": 10615,
+      "p99_9": 11191,
+      "p99_99": 89599,
+      "p99_999": 4030463,
+      "max": 4927487
     },
     {
       "offered_ops_per_sec": 50000,
       "n": 1000000,
-      "min": 5168,
-      "p99": 9831,
-      "p99_9": 12503,
-      "p99_99": 45695,
-      "p99_999": 274431,
-      "max": 347647
-    },
-    {
-      "offered_ops_per_sec": 100000,
-      "n": 1000000,
-      "min": 9200,
-      "p99": 13647,
-      "p99_9": 18751,
-      "p99_99": 38047,
-      "p99_999": 50143,
-      "max": 51263
+      "min": 7772,
+      "p99": 9871,
+      "p99_9": 13351,
+      "p99_99": 18079,
+      "p99_999": 115583,
+      "max": 217855
     }
   ]
 }
