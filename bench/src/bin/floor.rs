@@ -12,8 +12,11 @@
 //! writes the [`RunArtifact`] JSON to `--out`, and exits `0` iff the recorded run is
 //! valid (derived from `artifact.valid`, never hard-coded).
 //!
-//! S0.1 wires exactly one probe — the in-process SPSC ring (`--probe ring`, SPEC §10
-//! AC2). The UDP / fsync / IPC floors are demand-gated to later slices (YAGNI).
+//! Two peer floors are wired: the in-process SPSC ring (`--probe ring`, SPEC §10 AC2)
+//! and the UDP-loopback round-trip (`--probe udp`, SPEC §10 AC3). Each dispatches to
+//! its concrete probe type and grid — the generic [`run_probe`] is monomorphized per
+//! probe, no trait object. The fsync / IPC floors are demand-gated to later slices
+//! (YAGNI).
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -23,6 +26,7 @@ use std::process::ExitCode;
 use conclave_bench::drift::{Provenance, RunArtifact};
 use conclave_bench::harness::run_probe;
 use conclave_bench::probes::ring::{RING_OFFERED_RATES_OPS_PER_SEC, RingProbe};
+use conclave_bench::probes::udp::{UDP_OFFERED_RATES_OPS_PER_SEC, UdpProbe};
 
 /// Unrecorded round-trips fired before each rate is measured — warms caches and the
 /// echo peer so the recorded curve reflects steady state, not thread-startup cost.
@@ -39,17 +43,10 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(message) => {
             eprintln!("floor: {message}");
-            eprintln!("usage: floor --probe ring --out <path> --n <N> --env-note <s> --run <id>");
+            eprintln!("usage: floor --probe <ring|udp> --out <path> --n <N> --env-note <s> --run <id>");
             return ExitCode::FAILURE;
         }
     };
-
-    // S0.1 wires only the in-process ring floor. An unknown probe is a hard error,
-    // not a silent no-op.
-    if cli.probe != "ring" {
-        eprintln!("floor: unknown probe {:?} (S0.1 provides only `ring`)", cli.probe);
-        return ExitCode::FAILURE;
-    }
 
     let provenance = Provenance {
         harness: HARNESS_NAME.to_string(),
@@ -57,8 +54,29 @@ fn main() -> ExitCode {
         run: cli.run,
     };
 
-    let mut probe = RingProbe::new();
-    let (artifact, lines) = run_probe(&mut probe, RING_OFFERED_RATES_OPS_PER_SEC, cli.n, WARMUP, provenance);
+    // Dispatch to the requested floor probe with its concrete type and fixed grid.
+    // Each arm monomorphizes the generic `run_probe` for its probe — no trait object.
+    // An unknown probe is a hard error, not a silent no-op.
+    let (artifact, lines) = match cli.probe.as_str() {
+        "ring" => {
+            let mut probe = RingProbe::new();
+            run_probe(&mut probe, RING_OFFERED_RATES_OPS_PER_SEC, cli.n, WARMUP, provenance)
+        }
+        "udp" => {
+            let mut probe = match UdpProbe::new() {
+                Ok(probe) => probe,
+                Err(error) => {
+                    eprintln!("floor: failed to create the udp-loopback probe: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            run_probe(&mut probe, UDP_OFFERED_RATES_OPS_PER_SEC, cli.n, WARMUP, provenance)
+        }
+        other => {
+            eprintln!("floor: unknown probe {other:?} (floor provides `ring` and `udp`)");
+            return ExitCode::FAILURE;
+        }
+    };
 
     for line in &lines {
         println!("{line}");
