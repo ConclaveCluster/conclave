@@ -41,9 +41,21 @@ gated on drift.
    is the filled `PROJECT_CONTEXT` / `AGENT_ASSIGNMENTS` every subagent receives.
 4. **`build-methodology.md`** — the outer-loop genesis & governance methodology.
 
+**Reference (subordinate to SPEC — informs, never overrides):** `AERON_REFERENCE.md`
+(repo root) — the cited architectural study of Aeron (our problem domain's reference
+implementation) mapped onto Conclave's OPEN decisions (D5–D8) and rungs (L1–L10), with a
+**decision-point index** (open-at-these-anchors table). Consult it — or spawn the
+**`aeron-distributed-architect`** agent (Fable; a decision-point advisor, not a loop
+reviewer) — when raising or resolving a §8 decision in the Aeron-Cluster domain
+(framing/transport/consensus/durability/log). It brings the giant's lineage reconciled
+through D1 (Rust/no-GC) / D11 (cloud-native) / measure-first; **SPEC still wins, the gate
+still decides** — Aeron is the strongest prior, never an authority.
+
 Every code change traces to a SPEC acceptance criterion / `Dxx`, or a PLAN task.
 No orphan work. Undefined behavior → **STOP and raise a §8 decision**, never a
-silent choice.
+silent choice — and in the Aeron-Cluster domain, **consult `AERON_REFERENCE.md` /
+the `aeron-distributed-architect` FIRST** so the decision stands on the giant's
+shoulders (a borrowed pattern is a hypothesis the drift gate must re-earn, never assumed).
 
 ## Resume protocol (fresh session: do this FIRST)
 

@@ -36,7 +36,7 @@ Built lightweight; each an atomic signed commit leaving the gate green. `F3`/`F5
 
 ## Ladder (demand-gated ORDER — not broken down until reached)
 
-Each rung is built **only** when the prior is green + drift-gated (SPEC §12); numbering is order, not commitment. A rung's bold annotation is a **standing obligation** — it is part of the rung's task definition the moment the ▶ pointer reaches it (no forward obligation lives only in conversation).
+Each rung is built **only** when the prior is green + drift-gated (SPEC §12); numbering is order, not commitment. A rung's bold annotation is a **standing obligation** — it is part of the rung's task definition the moment the ▶ pointer reaches it (no forward obligation lives only in conversation). **Every rung with an Aeron analogue (all of L1–L10) consults `AERON_REFERENCE.md` / the `aeron-distributed-architect` at design time** (workflow Step 1) — the decision-point index maps each rung to its sections; the giant's patterns enter as drift-gate hypotheses, never assumptions.
 
 - **`L1` framing/encode through one ring** — **first real drift verdict**: the gate has only ever passed via the honest `NoBaseline` path; L1 must demonstrate it can adjudicate (signal above the D10-characterized noise — if it cannot, STOP → §8). **D12 cumulative disclosure begins** (first layer-vs-composed-L0-floor diff, disclosed).
 - **`L2` single-node log append+apply+respond** — **the D12 cumulative envelope starts GATING**: wire the composed-floor diff into `just ci` beside D4; update `ENVELOPE.md` (projected vs measured).

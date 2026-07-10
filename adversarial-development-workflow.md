@@ -311,6 +311,8 @@ Parse the user's request. Gather:
 - Current status / blockers (the `PLAN.md` ▶ Status & Next block + the `DEBT-N` ledger)
 - The slice's design doc (the orchestrator authors one per slice) and the relevant SPEC §8 `Dxx` decisions
 
+**Aeron-reference consultation (when the slice resolves or touches an OPEN §8 decision — D5 transport / D6 command API / D7 durability / D8 consensus — or builds a rung with an Aeron analogue, L1–L10):** before finalizing the design doc, read the mapped sections of `AERON_REFERENCE.md` (its decision-point index says which), or spawn the **`aeron-distributed-architect`** agent for ranked options. Fold the giant's lineage into the design as *hypotheses* (each with the measurement that would confirm/refute it), never as settled choices — SPEC wins, the drift gate decides. This is a design INPUT, not a review step; it does not replace any Step-4.x reviewer. Skip it for a pure hardware-floor or mechanical slice with no OPEN-decision surface.
+
 If the design doc is vague or missing, **stop and ask the user**. Do not guess requirements.
 
 #### Ambiguity Sweep (mandatory, before spawning the Step 2 test writer)
