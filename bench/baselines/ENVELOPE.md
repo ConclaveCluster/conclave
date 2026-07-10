@@ -1,0 +1,115 @@
+# ENVELOPE — the cumulative tail budget & back-of-envelope projection (D12)
+
+> **What this is.** The standing end-to-end projection the ladder is budgeted
+> against (SPEC §8 **D12**): the composed hardware floor per tail percentile,
+> the **≤3× / ≥½ cumulative envelope** on top of it, and the headline facts the
+> floors already prove. **Updated at every rung** (projected vs measured).
+> Every figure below traces to a committed baseline in this directory (D3 — no
+> fabricated numbers); cells that cannot yet be honest say so (**TBM** = to be
+> measured; **n-limited** = the sample count cannot support the percentile).
+>
+> Revision: v1 (S0.3 floors; 2026-07-10). Source baselines:
+> `inproc-ring-rt.json` · `udp-loopback-rt.json` · `fdatasync-page-write.json`
+> (all D10 two-stage N×M median-of-medians, c7g.xlarge, linux/aarch64).
+
+## 1. The committed floors (per-rate tail, D10 environment)
+
+**In-process SPSC ring round-trip** (`inproc-ring-rt`, n=10⁶/point, max sustainable **2M ops/s**):
+
+| offered ops/s | p99 | p99.9 | p99.99 | p99.999 |
+|---|---|---|---|---|
+| 500k | 425 ns | 911 ns | 3.49 µs | 12.3 µs |
+| 1M | 428 ns | 1.24 µs | 3.38 µs | 5.40 µs |
+| 2M | 476 ns | 2.29 µs | 4.24 µs | 7.38 µs |
+
+**UDP loopback round-trip** (`udp-loopback-rt`, n=10⁶/point, max sustainable **50k rt/s** per socket pair):
+
+| offered rt/s | p99 | p99.9 | p99.99 | p99.999 |
+|---|---|---|---|---|
+| 10k | 10.6 µs | 11.2 µs | 89.6 µs | **4.03 ms** |
+| 50k | 9.87 µs | 13.4 µs | 18.1 µs | 116 µs |
+
+**Durable page write, fdatasync on EBS** (`fdatasync-page-write`, `/var/tmp` xfs/nvme, n=5,000/point, max sustainable **100 barriers/s**):
+
+| offered/s | p99 | p99.9 | p99.99 | p99.999 |
+|---|---|---|---|---|
+| 25 | 1.04 ms | 1.42 ms | *n-limited (=max 4.28 ms)* | *n-limited* |
+| 100 | 1.06 ms | 1.58 ms | *n-limited (=max 4.58 ms)* | *n-limited* |
+
+*n-limited:* at n=5,000 the p99.99/p99.999 cells are literally the max sample —
+statistically unsupported. If D7 chooses a sync-barrier-on-ack policy, a
+longer-n recording is **required** before any p99.99 durability claim.
+
+## 2. The composition model (3-node leader-based replicated commit)
+
+Critical path of one client command → majority-committed → response:
+
+```
+T_client   client↔leader transport, one round trip     floor proxy: udp-loopback-rt (same-host; L3 measures the real edge)
+S_sw       leader software: decode → append → apply →  floor proxy: 2× inproc-ring-rt ROUND TRIPS (≈4 ring crossings —
+           respond enqueue                              deliberately generous until L1/L2 measure the real path)
+R_repl     replication majority: one cross-node RTT +  floor: **TBM-L4** — no committed cross-node floor exists;
+           follower software (≈ S_sw, folded into the   a TWO-BOX RTT floor probe is REQUIRED before L4 can be gated
+           TBM term until L4 measures the whole leg;
+           the leader's own fsync runs in parallel
+           with the send)
+F_dur      durability barrier before ack — D7 fork:    floor: fdatasync-page-write (Branch A only)
+           Branch A = fsync-before-ack (+1 barrier,
+           the follower's, in series after the RTT)
+           Branch B = replication-as-durability
+           (no barrier on the ack path)
+```
+
+Back-of-envelope rule: composed floor(percentile) ≈ Σ segment floors(percentile)
+— an engineering ceiling, typically conservative for stages shaped like these
+(not a theorem: quantiles are not subadditive in general). `RTT_x` = the
+R_repl leg's TBM term (the cross-node round trip, follower software folded in
+until L4 measures the whole leg), **deliberately left symbolic** until L4's
+two-box probe commits it (D3: we do not guess). *Context only, not citable by any gate: public same-AZ VPC round
+trips are typically O(100 µs); the committed value may differ.*
+
+## 3. The projection (composed floor + the ×3 envelope ceiling)
+
+Committed terms only; `+ RTT_x` marks the one TBM term.
+
+| percentile | composed floor — **Branch B** (replication-durable) | composed floor — **Branch A** (fsync-before-ack) | envelope ceiling (≤3× floor, gated) |
+|---|---|---|---|
+| p99 | ~11–12 µs + RTT_x | ~1.05–1.07 ms + RTT_x | 3× the composed floor |
+| p99.9 | ~13–18 µs + RTT_x | ~1.43–1.60 ms + RTT_x | 3× the composed floor |
+| p99.99 | ~25–98 µs + RTT_x | ≥4.3 ms + RTT_x *(n-limited)* | disclosed, not gated |
+| p99.999 | ~0.13–4 ms + RTT_x *(socket excursions)* | *n-unsupported* | disclosed, not gated |
+
+**Throughput:** end-to-end sustainable ≥ **½ the governing committed floor** on
+the path. Today's committed governors: ring 2M ops/s · UDP 50k rt/s per socket
+pair (a per-connection proxy, not a NIC/pps limit) · **fdatasync 100 barriers/s**
+(Branch A's per-command governor — see headline H1).
+
+## 4. Standing headlines (surprises pre-registered, not discovered)
+
+- **H1 — D7 is a ms-scale-vs-µs-scale latency fork AND a throughput cliff.**
+  Branch A pins the ack tail to the EBS barrier — ~1.4–1.6 ms p99.9, **~99% of
+  the composed committed floor** (still ≳90% even granting an O(100 µs) RTT_x)
+  — and caps un-batched commits at **100/s** ⇒ under Branch A, **group commit
+  is mandatory** (b commands/barrier ⇒ ~100·b cmds/s; ack latency still ≥ one
+  barrier). The p99.9 fork vs Branch B is **~100× on the composed same-host
+  floor, ~13× granting an O(100 µs) RTT_x — L4's probe decides the true
+  ratio.** Branch B keeps the ack path at tens of µs + RTT_x but makes
+  durability = replication (a real safety decision for D7, informed by the D10
+  escalation paths: c7gd instance-store / c7g.metal).
+- **H2 — p99.999 through kernel sockets is millisecond-scale.** The committed
+  loopback floor already shows a 4.03 ms excursion at p99.999 (10k rt/s), and
+  kernel-bypass is banned (D11). **No layer may promise a sub-ms p99.999**;
+  consistent with SPEC §11 (never "fastest in the world").
+- **H3 — cross-node RTT is the largest unmeasured term.** Every Branch B cell
+  is dominated by `RTT_x`. The **two-box RTT floor probe is a hard prerequisite
+  for gating L4** — same-host floors cannot gate a cross-host layer.
+- **H4 — the durability extreme tail is unknown.** p99.99+ at n=5,000 is the
+  max sample; longer-n recording required before Branch A p99.99 claims.
+
+## 5. Update protocol (per rung)
+
+At each ladder rung: re-emit this table with a **measured cumulative** column
+beside the projection (the layer's D12 cumulative diff vs the composed floor),
+fill TBM cells the moment their probe commits, and keep every superseded
+revision in git history. Projection drift (measured cumulative approaching the
+×3 ceiling) is raised at the rung it appears, not at release.

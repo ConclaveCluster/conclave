@@ -29,8 +29,9 @@ gated on drift.
 
 ## Document hierarchy — if any two disagree, SPEC wins
 
-1. **`SPEC.md`** — the authoritative contract. **FROZEN, versioned** (currently
-   v1.1). Numbered sections; **§8 is the ADR log** (dated `Dxx` rows: rationale +
+1. **`SPEC.md`** — the authoritative contract. **FROZEN, versioned** (the current
+   version + decision count live ONLY in its status header — never trust a copy
+   elsewhere). Numbered sections; **§8 is the ADR log** (dated `Dxx` rows: rationale +
    rejected alternatives). Scope/decision changes are a **versioned revision + a
    new dated row**, never a silent mid-build patch.
 2. **`PLAN.md`** — task breakdown for the current milestone. Holds the **▶ Status
@@ -90,6 +91,10 @@ suspect test alone, serially): a real defect reproduces an assertion/output diff
   benchmark is a **tail-vs-offered-rate curve** (open-loop, coordinated-omission-
   corrected); a run is diffed against the prior layer's baseline and drift past
   budget (D4: p99.9 >2× **or** max throughput down >20%) is an automatic finding.
+  From `L1` each run is **also diffed cumulatively against the composed L0 floor**
+  within the **D12 envelope** (≤3× gated tail, ≥½ throughput; disclosed at L1,
+  gating from L2; the standing projection is `bench/baselines/ENVELOPE.md`) —
+  per-layer budgets alone are compounding-blind.
 - **Benchmarks are tail-only** (D3): p99 / p99.9 / p99.99 / p99.999 (+ min/max/n).
   **Never p50/mean as a headline.** Every recorded number names its harness,
   environment, and run artifact — **no fabricated figures.**
@@ -111,6 +116,11 @@ suspect test alone, serially): a real defect reproduces an assertion/output diff
   wall-clock/RNG on the apply path** (determinism).
 - **"Done" = works AND within drift budget.** Overhead is a defect, not a NOTE.
 - **Speculative generality is banned** — "might need it later" is not a reason.
+- **No forward obligation lives only in conversation.** The moment a "must do X
+  at rung Y" is identified, it lands in the repo the same session: a §8 OPEN row
+  (decision), a `PLAN.md` ladder-rung annotation (task obligation), or a
+  `DEBT-N` entry (deferral). Unwritten obligations are invisible to the
+  adversarial review; written ones get every reviewer's eyes.
 
 ## Workflow (one line)
 
