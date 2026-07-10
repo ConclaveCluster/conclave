@@ -3,7 +3,7 @@
 //! Usage:
 //!
 //! ```text
-//! floor --probe ring --out <path> --n <N> --env-note <s> --run <id>
+//! floor --probe ring --out <path> --n <N> [--warmup <N>] [--scratch-dir <path>] --env-note <s> --run <id>
 //! ```
 //!
 //! It instantiates the requested floor probe, sweeps it over the probe's fixed
@@ -12,11 +12,11 @@
 //! writes the [`RunArtifact`] JSON to `--out`, and exits `0` iff the recorded run is
 //! valid (derived from `artifact.valid`, never hard-coded).
 //!
-//! Two peer floors are wired: the in-process SPSC ring (`--probe ring`, SPEC §10 AC2)
-//! and the UDP-loopback round-trip (`--probe udp`, SPEC §10 AC3). Each dispatches to
-//! its concrete probe type and grid — the generic [`run_probe`] is monomorphized per
-//! probe, no trait object. The fsync / IPC floors are demand-gated to later slices
-//! (YAGNI).
+//! Three peer floors are wired: the in-process SPSC ring (`--probe ring`, SPEC §10 AC2),
+//! the UDP-loopback round-trip (`--probe udp`, SPEC §10 AC3), and the durable page-cache
+//! write (`--probe fdatasync`, SPEC §10 AC4). Each dispatches to its concrete probe type
+//! and grid — the generic [`run_probe`] is monomorphized per probe, no trait object. The
+//! IPC floor (AC5) is demand-gated to a later slice (YAGNI).
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -26,11 +26,18 @@ use std::process::ExitCode;
 use conclave_bench::drift::{Provenance, RunArtifact};
 use conclave_bench::fmt::render_curve_table;
 use conclave_bench::harness::run_probe;
+use conclave_bench::probes::fdatasync::{FDATASYNC_OFFERED_RATES_OPS_PER_SEC, FdatasyncProbe};
 use conclave_bench::probes::ring::{RING_OFFERED_RATES_OPS_PER_SEC, RingProbe};
 use conclave_bench::probes::udp::{UDP_OFFERED_RATES_OPS_PER_SEC, UdpProbe};
 
-/// Unrecorded round-trips fired before each rate is measured — warms caches and the
-/// echo peer so the recorded curve reflects steady state, not thread-startup cost.
+/// DEFAULT unrecorded round-trips fired before each rate is measured — warms caches and
+/// the echo peer so the recorded curve reflects steady state, not thread-startup cost.
+/// Overridable via the optional `--warmup <N>` flag; absent it, this default holds, so
+/// ring/udp and the D10 baseline recording (which never pass `--warmup`) are byte-identical
+/// to before the flag existed. The flag exists for a MEASURED need (D9/measure-first, not
+/// speculative): on the dev box each fdatasync op is a ~5 ms `F_FULLFSYNC`, so an un-tuned
+/// 512-warmup × 4-rate sweep costs ≈10 s — the fdatasync e2e tests pass a small `--warmup`
+/// to keep their 4-way-parallel sweep to a few seconds.
 const WARMUP: u64 = 512;
 
 /// The harness identity stamped into every artifact's provenance (D3: no anonymous
@@ -44,7 +51,10 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(message) => {
             eprintln!("floor: {message}");
-            eprintln!("usage: floor --probe <ring|udp> --out <path> --n <N> --env-note <s> --run <id>");
+            eprintln!(
+                "usage: floor --probe <ring|udp|fdatasync> --out <path> --n <N> [--warmup <N>] \
+                 [--scratch-dir <path>] --env-note <s> --run <id>"
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -61,7 +71,13 @@ fn main() -> ExitCode {
     let (artifact, lines) = match cli.probe.as_str() {
         "ring" => {
             let mut probe = RingProbe::new();
-            run_probe(&mut probe, RING_OFFERED_RATES_OPS_PER_SEC, cli.n, WARMUP, provenance)
+            run_probe(
+                &mut probe,
+                RING_OFFERED_RATES_OPS_PER_SEC,
+                cli.n,
+                cli.warmup,
+                provenance,
+            )
         }
         "udp" => {
             let mut probe = match UdpProbe::new() {
@@ -71,10 +87,33 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            run_probe(&mut probe, UDP_OFFERED_RATES_OPS_PER_SEC, cli.n, WARMUP, provenance)
+            run_probe(&mut probe, UDP_OFFERED_RATES_OPS_PER_SEC, cli.n, cli.warmup, provenance)
+        }
+        "fdatasync" => {
+            // `--scratch-dir` overrides the probe's durable default (`/var/tmp`); absent it,
+            // `new()` uses that default (single source of truth in the probe, not duplicated
+            // here). The dir MUST be block-backed storage — a tmpfs makes fdatasync a no-op.
+            let created = match &cli.scratch_dir {
+                Some(dir) => FdatasyncProbe::new_in(dir),
+                None => FdatasyncProbe::new(),
+            };
+            let mut probe = match created {
+                Ok(probe) => probe,
+                Err(error) => {
+                    eprintln!("floor: failed to create the fdatasync durable-write probe: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            run_probe(
+                &mut probe,
+                FDATASYNC_OFFERED_RATES_OPS_PER_SEC,
+                cli.n,
+                cli.warmup,
+                provenance,
+            )
         }
         other => {
-            eprintln!("floor: unknown probe {other:?} (floor provides `ring` and `udp`)");
+            eprintln!("floor: unknown probe {other:?} (floor provides `ring`, `udp`, and `fdatasync`)");
             return ExitCode::FAILURE;
         }
     };
@@ -124,17 +163,30 @@ struct Cli {
     probe: String,
     out: PathBuf,
     n: u64,
+    /// Unrecorded warmup round-trips per rate. OPTIONAL on the command line; defaults to
+    /// [`WARMUP`] when `--warmup` is absent.
+    warmup: u64,
+    /// Scratch directory for the `fdatasync` probe. OPTIONAL; `None` ⇒ the probe's durable
+    /// default (`/var/tmp`). Read only by the fdatasync arm; ring/udp ignore it.
+    scratch_dir: Option<PathBuf>,
     env_note: String,
     run: String,
 }
 
 impl Cli {
-    /// Parse `--probe <s> --out <path> --n <N> --env-note <s> --run <id>`. Every flag
-    /// is required; a missing flag or value is a hard error (no defaults, no stubs).
+    /// Parse `--probe <s> --out <path> --n <N> [--warmup <N>] [--scratch-dir <path>]
+    /// --env-note <s> --run <id>`. Every flag except `--warmup`/`--scratch-dir` is
+    /// required; a missing required flag or any missing value is a hard error (no defaults,
+    /// no stubs). `--warmup` is OPTIONAL and defaults to [`WARMUP`] when absent, so callers
+    /// that never pass it (ring/udp, the D10 recording) are byte-identical to before the
+    /// flag existed. `--scratch-dir` is OPTIONAL and only meaningful for the fdatasync
+    /// probe (absent ⇒ its durable `/var/tmp` default).
     fn parse(args: &[String]) -> Result<Cli, String> {
         let mut probe = None;
         let mut out = None;
         let mut n = None;
+        let mut warmup = None;
+        let mut scratch_dir = None;
         let mut env_note = None;
         let mut run = None;
 
@@ -151,6 +203,14 @@ impl Cli {
                             .map_err(|e| format!("--n must be a non-negative integer: {e}"))?,
                     )
                 }
+                "--warmup" => {
+                    warmup = Some(
+                        take_value(args, index, flag)?
+                            .parse::<u64>()
+                            .map_err(|e| format!("--warmup must be a non-negative integer: {e}"))?,
+                    )
+                }
+                "--scratch-dir" => scratch_dir = Some(PathBuf::from(take_value(args, index, flag)?)),
                 "--env-note" => env_note = Some(take_value(args, index, flag)?),
                 "--run" => run = Some(take_value(args, index, flag)?),
                 other => return Err(format!("unexpected argument: {other}")),
@@ -162,6 +222,8 @@ impl Cli {
             probe: probe.ok_or("--probe <name> is required")?,
             out: out.ok_or("--out <path> is required")?,
             n: n.ok_or("--n <N> is required")?,
+            warmup: warmup.unwrap_or(WARMUP),
+            scratch_dir,
             env_note: env_note.ok_or("--env-note <s> is required")?,
             run: run.ok_or("--run <id> is required")?,
         })

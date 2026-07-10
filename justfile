@@ -17,19 +17,22 @@ test: check
 
 # end-of-slice (pre-commit ONLY): tests + the drift gate.
 # The gate runs for real: it builds and invokes `drift-gate` on each committed floor
-# baseline (a real `floor --probe <p>` run, not a test fixture). The ring (S0.1, AC2)
-# and the UDP-loopback (S0.2, AC3) are PEER floors — distinct metrics with no drift
-# relationship (the ring is not a layer "below" UDP) — so each is diffed on its own,
-# with no `--baseline`, taking the NoBaseline path and exiting 0. That is a legitimate
-# "nothing to diff yet" pass that still proves each committed baseline loads and is a
-# valid candidate, NOT a skipped check (deleting the D4 comparisons still fails the
-# drift tests). When a prior-layer baseline exists to diff a real candidate against,
-# add `--baseline <path>` to that layer's invocation.
+# baseline (a real `floor --probe <p>` run, not a test fixture). The ring (S0.1, AC2),
+# the UDP-loopback (S0.2, AC3), and the durable page-cache write (S0.3, AC4) are PEER
+# floors — distinct metrics with no drift relationship (the ring is not a layer "below"
+# UDP, storage is not "below" a socket) — so each is diffed on its own, with no
+# `--baseline`, taking the NoBaseline path and exiting 0. That is a legitimate "nothing
+# to diff yet" pass that still proves each committed baseline loads and is a valid
+# candidate, NOT a skipped check (deleting the D4 comparisons still fails the drift
+# tests). When a prior-layer baseline exists to diff a real candidate against, add
+# `--baseline <path>` to that layer's invocation.
 ci: test
     cargo run --quiet -p conclave-bench --bin drift-gate -- \
         --candidate bench/baselines/inproc-ring-rt.json
     cargo run --quiet -p conclave-bench --bin drift-gate -- \
         --candidate bench/baselines/udp-loopback-rt.json
+    cargo run --quiet -p conclave-bench --bin drift-gate -- \
+        --candidate bench/baselines/fdatasync-page-write.json
 
 # Record ONE authoritative floor measurement on an ephemeral, pinned ARM Graviton
 # box (SPEC §8 D10): the dev laptop's tail is not reproducible, so authoritative
@@ -51,8 +54,9 @@ measure-cloud out probe="ring" n="1000000":
 # committed baseline (each floor is a distinct metric — SPEC §8 D10). Arguments are
 # POSITIONAL (just 1.55 has no `probe=udp` keyword args: that whole token is read as the
 # probe NAME and the guard rejects it), so record each floor with:
-#   ring floor (AC2):  just record-baseline           # defaults: probe=ring, ring path
-#   UDP  floor (AC3):  just record-baseline udp bench/baselines/udp-loopback-rt.json
+#   ring  floor (AC2):  just record-baseline           # defaults: probe=ring, ring path
+#   UDP   floor (AC3):  just record-baseline udp bench/baselines/udp-loopback-rt.json
+#   fsync floor (AC4):  just record-baseline fdatasync bench/baselines/fdatasync-page-write.json
 record-baseline $probe="ring" $out="bench/baselines/inproc-ring-rt.json" $n="7" $samples="1000000" $m="3":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -78,9 +82,10 @@ record-baseline $probe="ring" $out="bench/baselines/inproc-ring-rt.json" $n="7" 
     # (or a mis-typed `probe=udp` keyword token) fails LOUDLY instead of silently
     # overwriting another floor's committed baseline.
     case "$probe" in
-      ring) metric_stem="inproc-ring-rt" ;;
-      udp)  metric_stem="udp-loopback-rt" ;;
-      *) echo "record-baseline: unknown probe $probe (ring|udp)" >&2; exit 2 ;;
+      ring)      metric_stem="inproc-ring-rt" ;;
+      udp)       metric_stem="udp-loopback-rt" ;;
+      fdatasync) metric_stem="fdatasync-page-write" ;;
+      *) echo "record-baseline: unknown probe $probe (ring|udp|fdatasync)" >&2; exit 2 ;;
     esac
     case "$out" in
       *"$metric_stem"*) : ;;

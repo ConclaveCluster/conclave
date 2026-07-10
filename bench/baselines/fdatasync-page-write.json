@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "metric": "fdatasync-page-write",
+  "unit": "ns",
+  "valid": true,
+  "provenance": {
+    "harness": "conclave-bench floor open-loop CO-corrected probe",
+    "environment": "c7g.xlarge/AL2023 6.1.176-220.360.amzn2023.aarch64/taskset2,3 scratch=/var/tmp[/dev/nvme0n1p1 xfs] / linux aarch64 / p99_9-spread[25:1428479-3913727 100:1568767-2267135] / p99_9-spread[25:1162239-3121151 100:970751-2334719]",
+    "run": "median-of-7 / median-of-3 / median-src-1-r1"
+  },
+  "max_throughput_ops_per_sec": 100,
+  "curve": [
+    {
+      "offered_ops_per_sec": 25,
+      "n": 5000,
+      "min": 285184,
+      "p99": 1037311,
+      "p99_9": 1416191,
+      "p99_99": 4280319,
+      "p99_999": 4280319,
+      "max": 4280319
+    },
+    {
+      "offered_ops_per_sec": 100,
+      "n": 5000,
+      "min": 455680,
+      "p99": 1059839,
+      "p99_9": 1579007,
+      "p99_99": 4575231,
+      "p99_999": 4575231,
+      "max": 4575231
+    }
+  ]
+}

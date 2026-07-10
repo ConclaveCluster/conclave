@@ -157,6 +157,29 @@ scp -q "${SSH_OPTS[@]}" -i "$KEY_FILE" "$BIN" "ec2-user@$PUBDNS:/home/ec2-user/f
 KREL="$(ssh "${SSH_OPTS[@]}" -i "$KEY_FILE" "ec2-user@$PUBDNS" 'uname -r')"
 ENVNOTE="$ITYPE/AL2023 $KREL/taskset$PIN"
 
+# fdatasync floor ONLY (ring/udp untouched): the scratch MUST live on durable block
+# storage, never tmpfs (RAM) — on tmpfs the kernel wires fdatasync to noop_fsync, so the
+# recorded number would be a RAM write mislabelled as an EBS durability floor (Round-2
+# FIND-1-1/1-3). Probe the backing mount of the fixed `/var/tmp` scratch dir on the remote
+# box, REFUSE tmpfs (fail-closed — a fabricated no-op number is worse than no number), and
+# record the backing device+fstype (the dominant durability variable) in provenance.
+SCRATCH_DIR=""
+case "$PROBE" in
+  fdatasync)
+    SCRATCH_DIR="/var/tmp"
+    # findmnt -T resolves the mount backing the target path; -no SOURCE,FSTYPE prints just
+    # "<device> <fstype>". SCRATCH_DIR is a fixed literal, printf %q-quoted defensively.
+    SCRATCH_MNT="$(ssh "${SSH_OPTS[@]}" -i "$KEY_FILE" "ec2-user@$PUBDNS" \
+      "findmnt -no SOURCE,FSTYPE -T $(printf %q "$SCRATCH_DIR")")"
+    SCRATCH_FSTYPE="$(echo "$SCRATCH_MNT" | awk '{print $NF}')"
+    [ "$SCRATCH_FSTYPE" != "tmpfs" ] || {
+      echo "error: fdatasync scratch dir $SCRATCH_DIR is tmpfs (RAM) on the remote box — fdatasync would be a no-op; refusing to record a fabricated durability floor" >&2
+      exit 1
+    }
+    ENVNOTE="$ENVNOTE scratch=$SCRATCH_DIR[$SCRATCH_MNT]"
+    ;;
+esac
+
 # Injection-safe remote execution: a FIXED script is fed over stdin (`bash -s`), and every
 # dynamic value is passed as a positional arg, each printf %q-quoted into the command line
 # so a quote/space/metachar in a value (e.g. --run, or the box's uname) can never break out
@@ -166,21 +189,29 @@ ENVNOTE="$ITYPE/AL2023 $KREL/taskset$PIN"
 # /tmp/measure-$j.json with run id "${run}-r$j".
 q_probe="$(printf %q "$PROBE")"; q_n="$(printf %q "$N")"; q_pin="$(printf %q "$PIN")"
 q_env="$(printf %q "$ENVNOTE")"; q_run="$(printf %q "$RUN")"; q_runs="$(printf %q "$RUNS")"
+# The scratch dir (empty for ring/udp, /var/tmp for fdatasync) is a 7th positional; the
+# remote script adds `--scratch-dir` to floor only when it is non-empty, so ring/udp
+# invocations stay byte-identical.
+q_scratch="$(printf %q "$SCRATCH_DIR")"
 ssh -T "${SSH_OPTS[@]}" -i "$KEY_FILE" "ec2-user@$PUBDNS" \
-  "bash -s -- $q_probe $q_n $q_pin $q_env $q_run $q_runs" <<'REMOTE'
+  "bash -s -- $q_probe $q_n $q_pin $q_env $q_run $q_runs $q_scratch" <<'REMOTE'
 set -euo pipefail
-probe="$1"; n="$2"; pin="$3"; envnote="$4"; run="$5"; runs="$6"
+probe="$1"; n="$2"; pin="$3"; envnote="$4"; run="$5"; runs="$6"; scratchdir="$7"
 chmod +x floor
 cloud-init status --wait >/dev/null 2>&1 || true
+# fdatasync passes --scratch-dir (durable block storage, verified non-tmpfs above); ring/udp
+# pass an empty scratchdir ⇒ no extra flag ⇒ byte-identical to before.
+scratch_args=()
+[ -n "$scratchdir" ] && scratch_args=(--scratch-dir "$scratchdir")
 # Full discarded warmup sweep (same --n): drain boot noise, warm caches, settle frequency.
-taskset -c "$pin" ./floor --probe "$probe" --out /tmp/warmup.json --n "$n" --env-note warmup --run warmup >/dev/null 2>&1 || true
+taskset -c "$pin" ./floor --probe "$probe" "${scratch_args[@]}" --out /tmp/warmup.json --n "$n" --env-note warmup --run warmup >/dev/null 2>&1 || true
 if [ "$runs" -eq 1 ]; then
   # Single recorded run — byte-identical to the pre-`--runs` behaviour.
-  taskset -c "$pin" ./floor --probe "$probe" --out /tmp/measure.json --n "$n" --env-note "$envnote" --run "$run"
+  taskset -c "$pin" ./floor --probe "$probe" "${scratch_args[@]}" --out /tmp/measure.json --n "$n" --env-note "$envnote" --run "$run"
 else
   # $runs back-to-back recorded runs on the same settled box (distinct run ids).
   for j in $(seq 1 "$runs"); do
-    taskset -c "$pin" ./floor --probe "$probe" --out "/tmp/measure-$j.json" --n "$n" --env-note "$envnote" --run "${run}-r$j"
+    taskset -c "$pin" ./floor --probe "$probe" "${scratch_args[@]}" --out "/tmp/measure-$j.json" --n "$n" --env-note "$envnote" --run "${run}-r$j"
   done
 fi
 REMOTE
