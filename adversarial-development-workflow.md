@@ -7,8 +7,8 @@ When the user invokes this file (e.g., "implement S0, follow @adversarial-develo
 **Your immediate responsibilities:**
 1. **Bootstrap `PROJECT_CONTEXT` if needed** (see Step 0). Check Section A. If any field still contains placeholder text in `[brackets]`, populate it by exploring the codebase and confirm with the user before proceeding. For Conclave, Section A is already filled in — you will normally skip Step 0.
 2. **Gather task inputs** from the user's message, `PLAN.md` (the ▶ Status & Next task + acceptance criteria + the `DEBT-N` ledger), `SPEC.md` (the slice ACs in §10 and the §8 `Dxx` decisions), and the slice's design doc.
-3. Execute **Steps 0 → 1 → 2 → 1.5 → 3 → 3.5 → 4 + 4.5 + 4.6 (parallel) → 5 (iterate) → 5.5 → 6** in order. You may NOT skip, combine, reorder, or "streamline" any step. The fractional steps happen *between* the numbered steps: **1.5** runs after Step 2 (validates test coverage before handing to the implementer); **3.5 runs after Step 3 — the orchestrator's own cheap mechanical gate before any reviewer spawns**; **4.5 and 4.6 run alongside Step 4** (all configured reviewers in parallel, one message); **5.5** runs after Step 5.
-4. For each step, spawn the required subagent via the **`Agent` tool** using the `subagent_type` from `AGENT_ASSIGNMENTS` in Section A, passing the prompt template from Section C with runtime values (`{PROJECT_CONTEXT}`, `{task_description}`, `{design_doc}`, `{deliverables_checklist}`, `{behavioral_tests_from_step_2}`, `{implementation_output_from_step_3}`, `{files_changed}`, `{finding_tracker}`) substituted from context. **Every spawn MUST pass `model: "opus"` to the `Agent` tool.** The adversarial guarantee depends on every role reasoning at full strength; a downgraded reviewer or auditor is a silent hole in the chain. The only exceptions are the two narrow, orchestrator-confirmed cases defined in `AGENT_ASSIGNMENTS` model tiering (Step 3.5's mechanical gate and a provably-hygiene-only fix round); they never apply to Step 2, a behavior-changing Step 3, Steps 4/4.5/4.6 with judgment content, or Step 5.5.
+3. Execute **Steps 0 → 1 → 2 → 1.5 → 3 → 3.5 → 4 + 4.5 + 4.6 + 4.7 (parallel) → 5 (iterate) → 5.5 → 6** in order. You may NOT skip, combine, reorder, or "streamline" any step. The fractional steps happen *between* the numbered steps: **1.5** runs after Step 2 (validates test coverage before handing to the implementer); **3.5 runs after Step 3 — the orchestrator's own cheap mechanical gate before any reviewer spawns**; **4.5, 4.6, and 4.7 run alongside Step 4** (all configured reviewers in parallel, one message); **5.5** runs after Step 5.
+4. For each step, spawn the required subagent via the **`Agent` tool** using the `subagent_type` from `AGENT_ASSIGNMENTS` in Section A, passing the prompt template from Section C with runtime values (`{PROJECT_CONTEXT}`, `{task_description}`, `{design_doc}`, `{deliverables_checklist}`, `{behavioral_tests_from_step_2}`, `{implementation_output_from_step_3}`, `{files_changed}`, `{finding_tracker}`) substituted from context. **Every spawn MUST pass `model: "opus"` to the `Agent` tool.** The adversarial guarantee depends on every role reasoning at full strength; a downgraded reviewer or auditor is a silent hole in the chain. The only exceptions are the two narrow, orchestrator-confirmed cases defined in `AGENT_ASSIGNMENTS` model tiering (Step 3.5's mechanical gate and a provably-hygiene-only fix round); they never apply to Step 2, a behavior-changing Step 3, Steps 4/4.5/4.6/4.7 with judgment content, or Step 5.5.
 5. Maintain the **Finding Tracker** (`OPEN → GENUINELY_FIXED | SHAM_FIX | NOT_ADDRESSED | PARTIALLY_FIXED | REBUTTED`) across all review rounds.
 6. Only report success when the zero-tolerance exit condition is met.
 
@@ -18,7 +18,7 @@ When the user invokes this file (e.g., "implement S0, follow @adversarial-develo
 
 **Do NOT summarize, filter, or "clean up" agent output before passing it to the next agent.** Reviewers need the raw output.
 
-**Do NOT modify the Section C templates, and do NOT inject mutation, code-editing, or "run-the-mutation-then-revert" verification work into a reviewer/auditor prompt.** Reviewers (Steps 4 / 4.5 / 4.6) and the wiring auditor (Step 5.5) are **strictly read-only**: they analyze and report findings; they NEVER author, edit, patch, or mutate code — not even transiently. Separation of duties (Section D — "No single agent authors and validates the same work") is the workflow's core invariant; a reviewer that edits the working tree is briefly an author of the artifact it is validating, and parallel reviewers mutating one shared tree is a lost-update hazard. If a reviewer suspects a test is vacuous / not hard-to-fake, it must REPORT that as a finding with the exact mutation described (file:line, before→after); **the orchestrator** (or a dedicated isolated-worktree agent) runs that mutation-proof and feeds the result into the tracker. Pass each Section C template verbatim with only the `{braces}` substituted.
+**Do NOT modify the Section C templates, and do NOT inject mutation, code-editing, or "run-the-mutation-then-revert" verification work into a reviewer/auditor prompt.** Reviewers (Steps 4 / 4.5 / 4.6 / 4.7) and the wiring auditor (Step 5.5) are **strictly read-only**: they analyze and report findings; they NEVER author, edit, patch, or mutate code — not even transiently. Separation of duties (Section D — "No single agent authors and validates the same work") is the workflow's core invariant; a reviewer that edits the working tree is briefly an author of the artifact it is validating, and parallel reviewers mutating one shared tree is a lost-update hazard. If a reviewer suspects a test is vacuous / not hard-to-fake, it must REPORT that as a finding with the exact mutation described (file:line, before→after); **the orchestrator** (or a dedicated isolated-worktree agent) runs that mutation-proof and feeds the result into the tracker. Pass each Section C template verbatim with only the `{braces}` substituted.
 
 ---
 
@@ -209,17 +209,18 @@ Step 3   — Implementation:            conclave-implementer       (model: opus)
 Step 4   — Process Reviewer:          conclave-process-reviewer  (model: opus)
 Step 4.5 — Domain Expert Reviewer:    rust-low-latency-expert    (model: opus)
 Step 4.6 — Security Auditor Reviewer: conclave-security-auditor  (model: opus)
+Step 4.7 — Cloud Low-Latency Reviewer: cloud-low-latency-expert  (model: opus)
 Step 5.5 — Production Wiring Auditor:  conclave-wiring-auditor   (model: opus)
 
-All six roles are purpose-built project agents under `.claude/agents/`, each
+All seven roles are purpose-built project agents under `.claude/agents/`, each
 pinning `model: opus` in its own frontmatter. The orchestrator SHOULD still pass
 `model: "opus"` to the `Agent` tool on every spawn as belt-and-suspenders.
 
-READ-ONLY is enforced STRUCTURALLY for the review/audit roles: the three new
+READ-ONLY is enforced STRUCTURALLY for the review/audit roles: the four new
 read-only agents (conclave-process-reviewer, conclave-security-auditor,
-conclave-wiring-auditor) are granted NO Edit/Write tools at all — they physically
-cannot mutate the working tree, so the READ-ONLY MANDATE is a capability boundary,
-not merely a prompt instruction. rust-low-latency-expert (Step 4.5) predates this
+conclave-wiring-auditor, cloud-low-latency-expert) are granted NO Edit/Write tools at
+all — they physically cannot mutate the working tree, so the READ-ONLY MANDATE is a
+capability boundary, not merely a prompt instruction. rust-low-latency-expert (Step 4.5) predates this
 workflow and DOES hold Edit/Write for its non-review uses; within this workflow the
 READ-ONLY MANDATE in its Section C prompt forbids using them. behavioral-test-writer
 and conclave-implementer hold Edit/Write because authoring is their job (the test
@@ -234,12 +235,12 @@ pattern-matching with no behavioral judgment:
     confirmed it is formatting / comment / import-ordering only, no behavior
     change.
 A smaller model is FORBIDDEN for: Step 2 (test design); ANY Step 3 that changes
-behavior; Steps 4 / 4.5 / 4.6 whenever there is judgment content (i.e. essentially
+behavior; Steps 4 / 4.5 / 4.6 / 4.7 whenever there is judgment content (i.e. essentially
 always — a review is judgment); and Step 5.5 (wiring audit). When in doubt, it is
 NOT hygiene-only — use opus.
 ```
 
-**Step 4.5 (`rust-low-latency-expert`) is the GET-OUT-THE-WAY / drift reviewer — mandatory for any change on a MEASURED path** (the hot path, a transport, a ring, consensus, durability) or any determinism-affecting change; it owns the drift number and hunts the overhead forbidden-patterns even when the number happens to pass on a quiet box. Recommended for everything else (cheap, calibrates trust). **Step 4.6 (Security Auditor) is mandatory for any change touching input parsing / deserialization (wire frames, rkyv), transport security, secrets / key handling / crypto, or the process/network attack surface** — emerging as those layers arrive on the ladder; recommended otherwise. Step 4.6 is distinct from Step 4.5: the domain expert reviews correctness / invariants / overhead; the security auditor reviews the *adversary's* view (threat model, exploitability, fail-open vs fail-closed). Step 5.5 is **mandatory** — it is the last line of defense against phantom wiring, the legacy system's most-documented failure mode.
+**Step 4.5 (`rust-low-latency-expert`) is the GET-OUT-THE-WAY / drift reviewer — mandatory for any change on a MEASURED path** (the hot path, a transport, a ring, consensus, durability) or any determinism-affecting change; it owns the drift number and hunts the overhead forbidden-patterns even when the number happens to pass on a quiet box. Recommended for everything else (cheap, calibrates trust). **Step 4.6 (Security Auditor) is mandatory for any change touching input parsing / deserialization (wire frames, rkyv), transport security, secrets / key handling / crypto, or the process/network attack surface** — emerging as those layers arrive on the ladder; recommended otherwise. Step 4.6 is distinct from Step 4.5: the domain expert reviews correctness / invariants / overhead; the security auditor reviews the *adversary's* view (threat model, exploitability, fail-open vs fail-closed). **Step 4.7 (`cloud-low-latency-expert`) is mandatory for any change touching IO/syscall selection (durability, transport), threading/scheduling assumptions, or any perf-relevant path whose tail behaves differently under cloud conditions (CFS-quota throttling, vCPU steal, EBS/network-storage latency, cgroup limits)** — it enforces the **D11 cloud/container-native** constraint (no io_uring / multicast / kernel-bypass / bare-metal-only or pinning-as-correctness deps on a product-runtime path) and reviews the cloud-realistic tail a quiet dedicated box hides; recommended otherwise. It is distinct from Step 4.5: the drift reviewer owns the number on a quiet box, the cloud reviewer owns whether it *runs and stays low-latency in a managed container* (and gives the D10 measurement rig latitude to pin/spin — that is the ruler, not the product). Step 5.5 is **mandatory** — it is the last line of defense against phantom wiring, the legacy system's most-documented failure mode.
 
 ---
 
@@ -262,8 +263,8 @@ User gives task to Orchestrator (you)
          v
   [Step 3.5] Orchestrator's Cheap Mechanical Gate (self-run; no reviewer yet)
          v
-  [Step 4] Process Reviewer  [Step 4.5] rust-low-latency-expert  [Step 4.6] Security Auditor
-         v                       v                                   v
+  [Step 4] Process Reviewer  [Step 4.5] rust-low-latency-expert  [Step 4.6] Security Auditor  [Step 4.7] cloud-low-latency-expert
+         v                       v                                   v                            v
   [Step 5]  Iterate if ANY configured reviewer finds ANY issue (inc. SHAM_FIX)
          v
   [Step 5.5] Production Wiring Audit (fresh agent, post-review)
@@ -364,13 +365,13 @@ Run these checks (they are exactly what Section A's "Cheap Mechanical Gate" spec
 3. **Fabricated-drift guard (from S0, on a measured path).** Independently re-run the slice's benchmark and confirm it is within the D4 budget vs the recorded baseline. Never trust a claimed number.
 4. **Phantom-wiring grep.** For each new component, confirm it is reachable from the current production entry point (PROJECT_CONTEXT "Production Entry Points"; today the `bench` harness) on a NON-`#[cfg(test)]` path and returns real values off the test path — not only materialized through a test-harness seam (Forbidden Pattern 9, phantom-in-production).
 
-This gate **does NOT replace the reviewers (Steps 4/4.5/4.6) or the Step 5.5 wiring audit** — those still run in full. It only ensures the artifact handed to them actually builds, is formatted, lints clean, genuinely passes its own tests, and is not obviously phantom-wired. If any check fails, return to Step 3 with the failure.
+This gate **does NOT replace the reviewers (Steps 4/4.5/4.6/4.7) or the Step 5.5 wiring audit** — those still run in full. It only ensures the artifact handed to them actually builds, is formatted, lints clean, genuinely passes its own tests, and is not obviously phantom-wired. If any check fails, return to Step 3 with the failure.
 
-### Step 4 + Step 4.5 + Step 4.6: Review (Run in Parallel)
+### Step 4 + Step 4.5 + Step 4.6 + Step 4.7: Review (Run in Parallel)
 
-Spawn Step 4 (Process Reviewer) AND Step 4.5 (`rust-low-latency-expert`) AND Step 4.6 (Security Auditor) — each **if configured** in `AGENT_ASSIGNMENTS` (skip a slot only when it is empty; Step 4.6 is **mandatory** for security-relevant changes per Section A) — **in parallel**: a single message with one `Agent` tool call per configured reviewer (two or three calls). They are independent and must not see each other's output — that's the entire point; the security auditor in particular must not be anchored by the other reviewers' framing.
+Spawn Step 4 (Process Reviewer) AND Step 4.5 (`rust-low-latency-expert`) AND Step 4.6 (Security Auditor) AND Step 4.7 (`cloud-low-latency-expert`) — each **if configured** in `AGENT_ASSIGNMENTS` (skip a slot only when it is empty; Step 4.6 is **mandatory** for security-relevant changes and Step 4.7 is **mandatory** for IO/syscall/scheduling/cloud-tail-relevant changes per Section A) — **in parallel**: a single message with one `Agent` tool call per configured reviewer (two to four calls). They are independent and must not see each other's output — that's the entire point; the security auditor and the cloud reviewer in particular must not be anchored by the other reviewers' framing.
 
-Use the **Step 4 prompt**, **Step 4.5 prompt**, and **Step 4.6 prompt** from Section C. Each reviewer returns findings; merge them into the finding tracker with distinct `FIND-<round>-<n>` IDs **and the reviewer's name** so provenance is preserved. The zero-tolerance exit condition applies to ALL configured reviewers jointly; an unconfigured slot is simply excluded (never a reason to lower the bar).
+Use the **Step 4 prompt**, **Step 4.5 prompt**, **Step 4.6 prompt**, and **Step 4.7 prompt** from Section C. Each reviewer returns findings; merge them into the finding tracker with distinct `FIND-<round>-<n>` IDs **and the reviewer's name** so provenance is preserved. The zero-tolerance exit condition applies to ALL configured reviewers jointly; an unconfigured slot is simply excluded (never a reason to lower the bar).
 
 ### Step 5: Iterate — Zero Tolerance, Zero Workarounds
 
@@ -392,7 +393,7 @@ If any reviewer finds any issue at any severity:
 
 After all reviewers are clean, spawn a **fresh audit agent** (it must not have seen prior rounds — uncontaminated perspective) to verify the code is actually reachable from the production path. This step exists because the most common failure mode — carried forward from the legacy system — is code that compiles, passes unit tests, is exported from its crate root, and is never called from production.
 
-Use the Step 5.5 prompt from Section C. The audit must return **clean** before Step 6. If any component gets a verdict other than `PRODUCTION_WIRED` (`PHANTOM_WIRED` / `STUB_ONLY` / `SPECULATIVE`), send it back to the implementer and re-run Steps 4 / 4.5 / 4.6 / 5.5 until clean.
+Use the Step 5.5 prompt from Section C. The audit must return **clean** before Step 6. If any component gets a verdict other than `PRODUCTION_WIRED` (`PHANTOM_WIRED` / `STUB_ONLY` / `SPECULATIVE`), send it back to the implementer and re-run Steps 4 / 4.5 / 4.6 / 4.7 / 5.5 until clean.
 
 ### Step 6: CI Gate and Report
 
@@ -541,8 +542,8 @@ weakened to pass is a SHAM_FIX — before hunting new issues, then regression-ch
 
 ```
 You are the **rust-low-latency-expert / get-out-the-way drift reviewer** for this
-task (Step 4.5). Perform an INDEPENDENT review — you have NOT seen the Step 4 or 4.6
-output.
+task (Step 4.5). Perform an INDEPENDENT review — you have NOT seen the Step 4, 4.6, or
+4.7 output.
 
 Your charter is in your agent definition
 (`.claude/agents/rust-low-latency-expert.md`) and PROJECT_CONTEXT: you **own the D4
@@ -587,7 +588,7 @@ and note what is done well — positive findings calibrate trust.
 
 ```
 You are the **security auditor** for this task (Step 4.6), READ-ONLY and INDEPENDENT
-— you have NOT seen the Step 4 or 4.5 output and must not be anchored by their
+— you have NOT seen the Step 4, 4.5, or 4.7 output and must not be anchored by their
 framing. A clean pass requires proving each abuse case is closed (or genuinely
 not-yet-present, as at Slice 0).
 
@@ -629,6 +630,60 @@ introduced. Report in your definition's
 format (finding id, severity, confidence, location + snippet, exploit/abuse case,
 verification, counter-evidence, fail-closed fix), and note what is done well
 security-wise.
+```
+
+### Step 4.7 Prompt — Cloud Low-Latency Expert Reviewer (if configured)
+
+```
+You are the **cloud/container-native low-latency reviewer** for this task (Step 4.7),
+READ-ONLY and INDEPENDENT — you have NOT seen the Step 4, 4.5, or 4.6 output and must
+not be anchored by their framing.
+
+Your charter is in your agent definition
+(`.claude/agents/cloud-low-latency-expert.md`) and PROJECT_CONTEXT: you defend the
+**D11 cloud/container-native** constraint (the product runtime must run unprivileged in
+a standard managed container — EKS / Cloud Run / GKE / Fargate, default seccomp,
+gVisor / Firecracker) and you review the **cloud-realistic tail** a tuned dedicated box
+hides. Two duties: (1) PORTABILITY — no io_uring or default-seccomp-blocked syscall, no
+kernel-bypass (DPDK / SPDK / AF_XDP), no UDP multicast / broadcast (AWS VPC has none),
+no bare-metal-only-as-correctness (mandatory hugepages, SCHED_FIFO, CAP_SYS_*, host
+netns, CPU pinning as correctness not tuning) on a PRODUCT-runtime path; (2) the CLOUD
+TAIL — CFS-quota throttling of a product busy-spin, vCPU steal, EBS vs instance-store
+NVMe vs cross-AZ latency, cgroup memory.max / OOM. Keep your lane DISTINCT from Step 4.5
+(which owns the drift number on a quiet box) — file only what a cloud lens sees, never
+re-file an allocation / drift finding. CRITICAL: the D10 measurement RIG may taskset-pin
+and busy-spin (it is the ruler on a dedicated box) — that is NOT a product violation;
+flag only bare-metal / spin assumptions that leak into the PRODUCT or a claim about it.
+Transport / durability / consensus specifics are OPEN §8 rows (D5 / D7 / D8) — review
+the slice that exists; Slice 0 (the ruler + floor PROBES) is measurement infrastructure,
+so a mostly-clean pass is correct (confirm only that the primitive a floor measures is
+itself cloud-compatible, measured on cloud-representative resources, and honestly
+labeled). READ-ONLY: report a suspected incompatibility with the exact evidence
+(file:line, the offending syscall / dep) and describe it; never edit to prove it.
+
+{PROJECT_CONTEXT}
+
+## Task
+{task_description}
+
+## Design Document
+{design_doc}
+
+## Files Changed (with diffs)
+{files_changed}
+
+## Prior Findings (re-review rounds only — empty on first review)
+{finding_tracker}
+
+Review per your definition (the two duties, the D11 portability checklist, the
+cloud-tail axes, the finding-verification protocol, confidence tiers, severity, and
+output format all live there). Verify EVERY prior finding FIRST on re-review rounds per
+your definition's classification, then regression-check for any new incompatibility or
+tail-inflator a fix introduced. Report in your definition's format (finding id,
+severity, confidence, category, location + snippet, the concrete failure — which
+platform / condition, verification, counter-evidence, cloud-portable fix), and note what
+is done well — a portable primitive chosen over a fast-but-unavailable one calibrates
+trust.
 ```
 
 ### Step 5.5 Prompt — Production Wiring Auditor
@@ -676,7 +731,7 @@ audit — it must be clean before the orchestrator commits (Step 6).
 
 ## Section D — Why This Works
 
-Six agents (seven including the wiring auditor), six completion targets:
+Seven agents (eight including the wiring auditor), seven completion targets:
 
 | Agent | Target | Optimizes For |
 |-------|--------|---------------|
@@ -685,12 +740,13 @@ Six agents (seven including the wiring auditor), six completion targets:
 | **Process Reviewer** (`conclave-process-reviewer`) | "find process problems AND verify prior fixes are genuine" | Gaps tests missed, corners cut, sham fixes, dead/phantom wiring |
 | **Domain Expert** (`rust-low-latency-expert`) | "find domain problems AND verify prior fixes are genuine" | The D4 drift number, overhead forbidden-patterns, hot-path allocations, determinism, correctness on the changed path, sham-fix detection |
 | **Security Auditor** (`conclave-security-auditor`) | "find exploitable security defects AND verify prior fixes are genuine" | Threat model, auth bypass, session-isolation leaks, injection, secret disclosure, fail-open paths, replicated-log & determinism integrity |
+| **Cloud Low-Latency Expert** (`cloud-low-latency-expert`) | "find cloud/container incompatibilities AND cloud-tail regressions AND verify prior fixes are genuine" | D11 portability (io_uring / multicast / kernel-bypass / privilege / pinning-as-correctness), the cloud-realistic tail (CFS throttle, vCPU steal, EBS/network latency, cgroup OOM), measurement-honesty vs the tuned box |
 | **Wiring Auditor** | "find code not reachable from production" | Phantom wiring, stubs, test-only claims |
 | **Orchestrator** | "all reviews clean AND all prior findings genuinely fixed AND `just ci` passes" | Thorough validation. A suppressed finding is a harder failure than a new finding. |
 
-The test writer never sees the implementation — it can't accommodate shortcuts. The implementer can't weaken tests, only make them pass. The process, domain-expert, and security reviewers check different axes (correctness/process, drift/performance/determinism, and the adversary's exploitability view) and run independently in parallel so none anchors the others. The wiring auditor is fresh — uncontaminated by the review narrative. **No single agent authors and validates the same work.**
+The test writer never sees the implementation — it can't accommodate shortcuts. The implementer can't weaken tests, only make them pass. The process, domain-expert, security, and cloud reviewers check different axes (correctness/process; drift/performance/determinism on a quiet box; the adversary's exploitability view; and cloud/container portability + the cloud-realistic tail) and run independently in parallel so none anchors the others. The wiring auditor is fresh — uncontaminated by the review narrative. **No single agent authors and validates the same work.**
 
-The critical additions over a lone implementer are the test writer (prevents tests that accommodate shortcuts, by never seeing the implementation) and the two domain reviewers plus wiring auditor (catch what "looks correct to a generalist" but violates a determinism invariant, a drift budget, a security boundary, or the production wiring). The Finding Verification Protocol — trace call chains, search the whole workspace, actively try to disprove a finding — keeps the reviewers' false-positive rate down.
+The critical additions over a lone implementer are the test writer (prevents tests that accommodate shortcuts, by never seeing the implementation) and the three domain reviewers plus wiring auditor (catch what "looks correct to a generalist" but violates a determinism invariant, a drift budget, a security boundary, a cloud/container incompatibility, or the production wiring). The Finding Verification Protocol — trace call chains, search the whole workspace, actively try to disprove a finding — keeps the reviewers' false-positive rate down.
 
 ---
 
@@ -711,7 +767,7 @@ The critical additions over a lone implementer are the test writer (prevents tes
 - **Production degraded for test infrastructure:** implementer keeps a bad allocation "because the test needs it." *Defense: **"Fix the tests, not the production code."** Orchestrator rejects the defense.*
 - **Combining steps "for efficiency":** one agent writes tests and code, or the orchestrator skips the wiring audit "because reviews were clean." *Defense: completion-bias talking. The adversarial structure works BECAUSE it's inconvenient.*
 - **Stopping short of zero:** "mostly clean", "only NOTEs remaining", "the expert has one finding but the process reviewer is clean." *Defense: zero-tolerance exit condition. ALL reviewers, ZERO findings, SAME round. A NOTE is a finding.*
-- **Orchestrator turns a reviewer into an author:** injecting a "run the mutation then revert" / code-edit / verification instruction into a Step 4/4.5/4.6/5.5 prompt, or otherwise modifying a Section C template, so a reviewer/auditor edits the working tree. *Defense: reviewers/auditors are STRICTLY READ-ONLY (Section C READ-ONLY MANDATE); they report a suspected-vacuous test as a finding with the mutation described; the **orchestrator** owns every mutation-proof. Section C templates are passed verbatim. A reviewer that edits the artifact it validates breaks the separation of duties, and parallel reviewers on one shared tree are a lost-update hazard.*
+- **Orchestrator turns a reviewer into an author:** injecting a "run the mutation then revert" / code-edit / verification instruction into a Step 4/4.5/4.6/4.7/5.5 prompt, or otherwise modifying a Section C template, so a reviewer/auditor edits the working tree. *Defense: reviewers/auditors are STRICTLY READ-ONLY (Section C READ-ONLY MANDATE); they report a suspected-vacuous test as a finding with the mutation described; the **orchestrator** owns every mutation-proof. Section C templates are passed verbatim. A reviewer that edits the artifact it validates breaks the separation of duties, and parallel reviewers on one shared tree are a lost-update hazard.*
 - **Fabricated green — implementer reports passing tests the orchestrator never reproduced:** the implementer's output claims the suite is green, but the orchestrator hands that claim to reviewers without re-running it. *Defense: the Step 3.5 Cheap Mechanical Gate INDEPENDENTLY re-runs the implementer's claimed-passing tests (`just test`) every round; a red re-run returns to Step 3 and NO reviewer is spawned. A green you did not reproduce is not a green.*
 - **Phantom-in-production component:** real values materialize only through a `#[cfg(test)]` / test-harness seam while the production path gets a no-op / empty / zero implementation; the feature "works" in tests and is inert in production. *Defense: Forbidden Pattern 9 (phantom-in-production), the Step 3.5 phantom-wiring grep, and the phantom-in-production check the reviewers carry in their definitions move the catch from Step 5.5 to Round 1.*
 - **Efficiency-as-erosion — an "optimization" that quietly removes an adversarial guarantee:** dropping a reviewer, letting the implementer self-certify, trusting a summary instead of independently verifying, or treating a NOTE as waivable — all sold as "saving a round." *Defense: the Section G meta-rule. An optimization may change WHEN a check runs, HOW MUCH surface is re-read, WHAT MODEL runs pure pattern-matching, and HOW DEEP verification goes by risk. It may NEVER change WHO validates, WHETHER the orchestrator independently verifies, or WHETHER NOTEs can be waived. If it touches the second list, it is erosion — reject it.*
@@ -725,7 +781,7 @@ The critical additions over a lone implementer are the test writer (prevents tes
 - Pure refactors with full existing test coverage (the existing tests are the adversary)
 - Changes too small to justify the full workflow (typos, renames, single-line fixes, doc-only edits)
 
-For small-but-non-trivial changes, run the minimal trio: **Test Writer → Implementer → Process Reviewer**. Still run the **Step 5.5 wiring audit** — it's cheap and catches Conclave's most common failure mode. Add **Step 4.5 (`rust-low-latency-expert`)** whenever the change touches consensus, replication, durability, the hot path, or determinism, and **Step 4.6 (Security Auditor)** whenever it touches auth, transport security, isolation, the admin surface, input parsing, secrets, or the audit chain.
+For small-but-non-trivial changes, run the minimal trio: **Test Writer → Implementer → Process Reviewer**. Still run the **Step 5.5 wiring audit** — it's cheap and catches Conclave's most common failure mode. Add **Step 4.5 (`rust-low-latency-expert`)** whenever the change touches consensus, replication, durability, the hot path, or determinism, **Step 4.6 (Security Auditor)** whenever it touches auth, transport security, isolation, the admin surface, input parsing, secrets, or the audit chain, and **Step 4.7 (`cloud-low-latency-expert`)** whenever it touches IO/syscall selection, transport, threading/scheduling, or a cloud-sensitive performance path (durability, networking) — it enforces D11 cloud/container-native and reviews the cloud-realistic tail.
 
 **For Tier-0 changes (consensus, replication, durability, hot path, determinism), the full workflow is mandatory.** Apply the full workflow wherever the cost of a production bug exceeds the cost of the process.
 
@@ -746,6 +802,7 @@ v2 folds in the process improvements that shift catches earlier and prevent the 
 - **Step 1.5 conformance checks** — a test can be coverage-complete yet violate a project test-discipline invariant (behavioral-proof, tail-only latency, multi-node polling of actual values) or contradict its own premise. Catching that pre-implementation turns a reviewer BLOCKER into a scaffold correction.
 - **Step 3.5 Cheap Mechanical Gate** — the fabricated-green guard and phantom-wiring grep keep reviewer attention on judgment, not on a build break the orchestrator could have caught itself.
 - **Step 4.6 Security Auditor** — a third independent lens for the consensus / transport attack surface as it emerges (auth & encryption are OPEN §8 decisions, not yet-existing controls).
+- **Step 4.7 Cloud Low-Latency Expert (post-v2, added at S0.3)** — a fourth parallel lens enforcing the **D11 cloud/container-native** constraint (no io_uring / multicast / kernel-bypass / bare-metal-only or pinning-as-correctness deps on a product-runtime path) and the cloud-realistic tail (CFS-quota throttle / vCPU steal / EBS / network-storage latency / cgroup OOM) that a tuned, single-tenant measurement box hides; added when cloud/container-compatibility became a first-class project objective. Distinct lane from Step 4.5 (the drift number on a quiet box).
 - **Phantom-in-Production / Docstring-Code Fidelity** blocks in every reviewer prompt — move the phantom-adapter catch from the final wiring audit to Round 1.
 - **Delta-scoped fix-round review, model tiering, depth-by-risk CI** — cost reductions that change only WHEN/HOW-MUCH/WHAT-MODEL/HOW-DEEP, never WHO validates.
 
