@@ -1,0 +1,9 @@
+S0.3 (2026-07-10) — the confused-deputy/symlink pattern for measurement probes that create a scratch file at a predictable path:
+
+A floor/measurement probe that creates a scratch file at a **pid-keyed predictable name** in a world-writable temp dir (`/tmp`, `/var/tmp`) MUST open it with **`OpenOptions::new()….create_new(true)`** (= `O_CREAT|O_EXCL`), NOT `.create(true).truncate(true)` and NOT `std::fs::write` (both `O_CREAT|O_TRUNC`, symlink-following). `O_EXCL` fails closed atomically on ANY pre-existing final component **including an attacker-planted symlink** (no TOCTOU window), so it can never become a confused deputy that truncates an arbitrary file the probe's uid can write on a shared host. This is CWE-59/CWE-377.
+
+Verification discipline: confirm `create_new` is the **SOLE open site** (grep `OpenOptions|File::create|File::open|.truncate(|.create(|create_new` across the crate) — a single leftover `O_TRUNC` open re-opens the hole. The `--out` artifact write (`File::create`, operator-named output) is a DIFFERENT, legitimate truncate (no privilege boundary) — don't confuse it with the scratch.
+
+Residual, ACCEPTED tradeoff: a `SIGKILL`-leftover scratch whose pid is later reused makes `create_new` return `EEXIST` → the probe errors → `floor` exits FAILURE → re-run. That is fail-CLOSED (a loud re-run, never a silent wrong measurement), strictly better than the symlink-follow the old `fs::write` carried.
+
+Also caught at S0.3: the SAME unsafe `fs::write`-at-a-predictable-temp-path pattern got copied into a TEST helper (the ENOTDIR-distinguisher blocker file); flag test-code instances too, so the unsafe pattern isn't sitting in the tree to be copied into a product path later. Threat context: this is Slice-0 measurement infra on a trusted single-tenant runner (no §7 trust boundary yet), so it was a WARNING/NOTE, not a BLOCKER — but the fix is free and mirrors production.

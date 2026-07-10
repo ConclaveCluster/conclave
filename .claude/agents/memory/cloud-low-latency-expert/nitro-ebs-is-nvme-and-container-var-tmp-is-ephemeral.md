@@ -1,0 +1,11 @@
+S0.3 fdatasync-EBS durability floor — cloud-storage facts (AWS-doc-confirmed, 2026-07-10):
+
+1. On AWS Nitro, **EBS presents as an NVMe device** (`/dev/nvme0n1…`), so an NVMe device name in provenance does NOT imply local instance store. `c7g.xlarge` (the D10 box) is **EBS-only** (no instance store) — so its `/dev/nvme0n1p1 xfs` scratch on `/var/tmp` is the EBS root volume, a real ms-range fdatasync barrier, NOT a RAM no-op. `c7gd.*` is the variant with local NVMe instance store.
+
+2. **`/tmp` is tmpfs (RAM) on Amazon Linux 2023** (the D10 AMI); the kernel wires tmpfs `fsync`/`fdatasync` to `noop_fsync`, so a durability floor writing to `/tmp` fabricates a RAM latency mislabeled as an EBS floor and passes every non-storage gate (linux/aarch64 authenticity, AC7). Any storage/durability floor MUST scratch on `/var/tmp` (on-disk EBS root) or an explicit durable mount, refuse tmpfs at record time (`findmnt -no SOURCE,FSTYPE -T`), and stamp the backing device+fstype into provenance + assert `!tmpfs` in-band. This was the S0.3 BLOCKER the Step-4.7 seat caught.
+
+3. **Network-attached EBS fdatasync p99.9 carries 2–4× across-box placement/co-tenancy variance** that the two-stage median-of-medians ABSORBS: the committed VALUE reproduces within D4's 2× (S0.3: 25/s 1.06×, 100/s 1.39×) even when a single session's raw across-box spread exceeds 2×. That is why D10 v1.5 refined the reproducibility bar to median-VALUE-reproduction, not raw spread. Escalation if a future committed median proves non-reproducible: `c7gd` local NVMe (far lower variance but NOT durable across stop/terminate → a D7 durability-policy question, not a free config swap) or `c7g.metal` (removes CPU virt/co-tenant noise but EBS is still network-attached so its variance persists).
+
+4. **FORWARD to D7 (the product durability layer):** in a managed container `/var/tmp` is frequently an ephemeral overlayfs / emptyDir (lost on pod reschedule), NOT durable EBS — the `/var/tmp` default is a MEASUREMENT-RIG choice, not a product durability guarantee. When D7 lands, the product WAL must land on an explicitly-durable mount (a mounted EBS/persistent volume) and record the EBS volume type + provisioned IOPS in provenance (the tail-defining variable, which S0.3 did not yet stamp — adequate for a frozen-AMI floor, load-bearing for the layer).
+
+Related: [[first-standard-d11-cloud-native]].
