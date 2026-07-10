@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "metric": "shm-ipc-rt",
+  "unit": "ns",
+  "valid": true,
+  "provenance": {
+    "harness": "conclave-bench floor open-loop CO-corrected probe",
+    "environment": "c7g.xlarge/AL2023 6.1.176-220.360.amzn2023.aarch64/taskset2,3 / linux aarch64 / p99_9-spread[2000:301-335 500000:299-330 1000000:317-659 2000000:1466-1496] / p99_9-spread[2000:292-344 500000:300-1606 1000000:531-2071 2000000:1493-2767]",
+    "run": "median-of-7 / median-of-3 / median-src-1-r1"
+  },
+  "max_throughput_ops_per_sec": 2000000,
+  "curve": [
+    {
+      "offered_ops_per_sec": 2000,
+      "n": 1000000,
+      "min": 244,
+      "p99": 306,
+      "p99_9": 314,
+      "p99_99": 494,
+      "p99_999": 902,
+      "max": 7159
+    },
+    {
+      "offered_ops_per_sec": 500000,
+      "n": 1000000,
+      "min": 283,
+      "p99": 342,
+      "p99_9": 597,
+      "p99_99": 2429,
+      "p99_999": 7459,
+      "max": 20191
+    },
+    {
+      "offered_ops_per_sec": 1000000,
+      "n": 1000000,
+      "min": 206,
+      "p99": 264,
+      "p99_9": 822,
+      "p99_99": 2729,
+      "p99_999": 4155,
+      "max": 7095
+    },
+    {
+      "offered_ops_per_sec": 2000000,
+      "n": 1000000,
+      "min": 250,
+      "p99": 311,
+      "p99_9": 1621,
+      "p99_99": 4563,
+      "p99_999": 14367,
+      "max": 16239
+    }
+  ]
+}

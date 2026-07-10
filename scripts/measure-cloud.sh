@@ -102,6 +102,16 @@ cargo zigbuild --release --target "$TARGET" -p conclave-bench --bin floor >/dev/
 BIN="target/$TARGET/release/floor"
 [ -f "$BIN" ] || { echo "build produced no binary" >&2; exit 1; }
 
+# shm floor ONLY: it spawns a separate `shm-echo` peer PROCESS, so cross-build that too and
+# ship it NEXT TO floor (below). ECHO_BIN stays empty for every other probe ⇒ ring/udp/
+# fdatasync are byte-identical to before.
+ECHO_BIN=""
+if [ "$PROBE" = shm ]; then
+  cargo zigbuild --release --target "$TARGET" -p conclave-bench --bin shm-echo >/dev/null
+  ECHO_BIN="target/$TARGET/release/shm-echo"
+  [ -f "$ECHO_BIN" ] || { echo "build produced no shm-echo binary" >&2; exit 1; }
+fi
+
 echo ">> [2/6] provisioning ephemeral access (key pair + SG scoped to this host)"
 SUFFIX="$(date +%s)-$$"
 KEY_NAME="conclave-bench-$SUFFIX"
@@ -154,6 +164,9 @@ fi
 
 echo ">> [5/6] shipping binary + full-size warmup + measured run (pinned to cores $PIN)"
 scp -q "${SSH_OPTS[@]}" -i "$KEY_FILE" "$BIN" "ec2-user@$PUBDNS:/home/ec2-user/floor"
+# shm ONLY: ship the echo peer NEXT TO floor (/home/ec2-user/shm-echo) so floor's
+# current_exe()-relative resolution finds it. Empty ECHO_BIN ⇒ skipped (byte-identical).
+[ -n "$ECHO_BIN" ] && scp -q "${SSH_OPTS[@]}" -i "$KEY_FILE" "$ECHO_BIN" "ec2-user@$PUBDNS:/home/ec2-user/shm-echo"
 KREL="$(ssh "${SSH_OPTS[@]}" -i "$KEY_FILE" "ec2-user@$PUBDNS" 'uname -r')"
 ENVNOTE="$ITYPE/AL2023 $KREL/taskset$PIN"
 
@@ -198,6 +211,9 @@ ssh -T "${SSH_OPTS[@]}" -i "$KEY_FILE" "ec2-user@$PUBDNS" \
 set -euo pipefail
 probe="$1"; n="$2"; pin="$3"; envnote="$4"; run="$5"; runs="$6"; scratchdir="$7"
 chmod +x floor
+# shm ONLY: the echo peer was shipped next to floor; make it executable too (scp does not
+# preserve the +x bit). Every other probe skips this ⇒ byte-identical.
+[ "$probe" = shm ] && chmod +x shm-echo
 cloud-init status --wait >/dev/null 2>&1 || true
 # fdatasync passes --scratch-dir (durable block storage, verified non-tmpfs above); ring/udp
 # pass an empty scratchdir ⇒ no extra flag ⇒ byte-identical to before.

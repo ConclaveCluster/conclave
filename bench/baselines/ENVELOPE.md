@@ -36,6 +36,26 @@
 | 25 | 1.04 ms | 1.42 ms | *n-limited (=max 4.28 ms)* | *n-limited* |
 | 100 | 1.06 ms | 1.58 ms | *n-limited (=max 4.58 ms)* | *n-limited* |
 
+**Same-host shared-memory IPC round-trip** (`shm-ipc-rt`, cross-PROCESS MAP_SHARED mmap, n=10⁶/point, max sustainable **2M rt/s**):
+
+| offered rt/s | p99 | p99.9 | p99.99 | p99.999 |
+|---|---|---|---|---|
+| 2k | 296 ns | 300 ns | 309 ns | 635 ns |
+| 500k | 262 ns | 917 ns | 3.39 µs | 4.82 µs |
+| 1M | 303 ns | 1.34 µs | 3.53 µs | 5.68 µs |
+| 2M | 289 ns | 1.94 µs | 3.76 µs | 5.19 µs |
+
+A latency-bound one-token-in-flight ping-pong, so its throughput ceiling (2M rt/s
+= 4M one-way msg/s) IS `1/latency`, not a streaming figure — the batched log-buffer
+throughput that compares to Aeron's pipelined IPC arrives at L1, not here. The 2k
+point is a dev-box e2e safety anchor, not a capability limit. The mid-band across-box
+spread was wide (500k: 5.35×, 1M: 3.90× — the shared-mask CFS placement lottery of two
+busy-spinners on cores {2,3}) yet the committed median-of-medians VALUE reproduced
+across two independent sessions within D4's 2× (2k 1.05× · 500k 1.54× · 1M 1.63× · 2M
+1.20×), so no point was dropped and no per-entity pinning escalation was needed (the D10
+v1.5 bar, exactly as at the fdatasync-EBS floor). Session-1 cross-session evidence:
+`bench/baselines/shm-ipc-rt.s0.4-session1.json`.
+
 *n-limited:* at n=5,000 the p99.99/p99.999 cells are literally the max sample —
 statistically unsupported. If D7 chooses a sync-barrier-on-ack policy, a
 longer-n recording is **required** before any p99.99 durability claim.

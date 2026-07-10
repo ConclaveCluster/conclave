@@ -8,9 +8,19 @@ publish = false
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# D9 standards-over-reinvention: the tail-quantile histogram and the SPSC ring are
-# hardened libraries; the drift gate has not measured either standing in the way.
+# D9 standards-over-reinvention: the tail-quantile histogram, the SPSC ring, and the
+# memory map are hardened libraries; the drift gate has not measured any standing in
+# the way (hand-rolling `libc::mmap` would be forbidden-pattern-12 reinvention).
 # hdrhistogram: core Histogram API only — the serialization/sync features (and their
 # ~10 transitive crates) are unused by the engine, so they are turned off.
 hdrhistogram = { version = "7.5", default-features = false }
 rtrb = "0.3"
+# memmap2: the standard cross-platform mmap wrapper — `map_mut` gives a MAP_SHARED
+# read-write mapping the shm-ipc floor (S0.4 AC5) shares across the driver/echo
+# processes, and the mechanism underlying the eventual memory-mapped log buffer.
+memmap2 = "0.9"
+# libc: the portable `O_NOFOLLOW` open-flag constant ONLY (D9 — the standard source of
+# raw POSIX constants; already in-tree transitively via memmap2). The shm-echo child
+# re-opens the region BY NAME, so it opens with `O_NOFOLLOW` to refuse a symlink swapped
+# in at that path — the re-open-side complement of the driver's `O_EXCL` create.
+libc = "0.2"

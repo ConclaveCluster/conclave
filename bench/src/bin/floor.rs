@@ -12,11 +12,11 @@
 //! writes the [`RunArtifact`] JSON to `--out`, and exits `0` iff the recorded run is
 //! valid (derived from `artifact.valid`, never hard-coded).
 //!
-//! Three peer floors are wired: the in-process SPSC ring (`--probe ring`, SPEC §10 AC2),
-//! the UDP-loopback round-trip (`--probe udp`, SPEC §10 AC3), and the durable page-cache
-//! write (`--probe fdatasync`, SPEC §10 AC4). Each dispatches to its concrete probe type
-//! and grid — the generic [`run_probe`] is monomorphized per probe, no trait object. The
-//! IPC floor (AC5) is demand-gated to a later slice (YAGNI).
+//! Four peer floors are wired: the in-process SPSC ring (`--probe ring`, SPEC §10 AC2),
+//! the UDP-loopback round-trip (`--probe udp`, SPEC §10 AC3), the durable page-cache write
+//! (`--probe fdatasync`, SPEC §10 AC4), and the same-host shared-memory IPC round-trip
+//! (`--probe shm`, SPEC §10 AC5). Each dispatches to its concrete probe type and grid — the
+//! generic [`run_probe`] is monomorphized per probe, no trait object.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -28,6 +28,7 @@ use conclave_bench::fmt::render_curve_table;
 use conclave_bench::harness::run_probe;
 use conclave_bench::probes::fdatasync::{FDATASYNC_OFFERED_RATES_OPS_PER_SEC, FdatasyncProbe};
 use conclave_bench::probes::ring::{RING_OFFERED_RATES_OPS_PER_SEC, RingProbe};
+use conclave_bench::probes::shm::{SHM_OFFERED_RATES_OPS_PER_SEC, ShmProbe};
 use conclave_bench::probes::udp::{UDP_OFFERED_RATES_OPS_PER_SEC, UdpProbe};
 
 /// DEFAULT unrecorded round-trips fired before each rate is measured — warms caches and
@@ -52,7 +53,7 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("floor: {message}");
             eprintln!(
-                "usage: floor --probe <ring|udp|fdatasync> --out <path> --n <N> [--warmup <N>] \
+                "usage: floor --probe <ring|udp|fdatasync|shm> --out <path> --n <N> [--warmup <N>] \
                  [--scratch-dir <path>] --env-note <s> --run <id>"
             );
             return ExitCode::FAILURE;
@@ -112,8 +113,22 @@ fn main() -> ExitCode {
                 provenance,
             )
         }
+        "shm" => {
+            // The shm arm does NOT read `--scratch-dir` (the region lives in the system temp
+            // dir; tmpfs backing is correct for a shared-memory floor — no durability is
+            // measured). Constructing it spawns the real `shm-echo` child and completes the
+            // ready handshake; a missing binary or a failed map is a hard error (no stub).
+            let mut probe = match ShmProbe::new() {
+                Ok(probe) => probe,
+                Err(error) => {
+                    eprintln!("floor: failed to create the shm-ipc probe: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            run_probe(&mut probe, SHM_OFFERED_RATES_OPS_PER_SEC, cli.n, cli.warmup, provenance)
+        }
         other => {
-            eprintln!("floor: unknown probe {other:?} (floor provides `ring`, `udp`, and `fdatasync`)");
+            eprintln!("floor: unknown probe {other:?} (floor provides `ring`, `udp`, `fdatasync`, and `shm`)");
             return ExitCode::FAILURE;
         }
     };

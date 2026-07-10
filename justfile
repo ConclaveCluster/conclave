@@ -18,10 +18,11 @@ test: check
 # end-of-slice (pre-commit ONLY): tests + the drift gate.
 # The gate runs for real: it builds and invokes `drift-gate` on each committed floor
 # baseline (a real `floor --probe <p>` run, not a test fixture). The ring (S0.1, AC2),
-# the UDP-loopback (S0.2, AC3), and the durable page-cache write (S0.3, AC4) are PEER
-# floors — distinct metrics with no drift relationship (the ring is not a layer "below"
-# UDP, storage is not "below" a socket) — so each is diffed on its own, with no
-# `--baseline`, taking the NoBaseline path and exiting 0. That is a legitimate "nothing
+# the UDP-loopback (S0.2, AC3), the durable page-cache write (S0.3, AC4), and the
+# same-host shared-memory IPC round-trip (S0.4, AC5) are PEER floors — distinct metrics
+# with no drift relationship (the ring is not a layer "below" UDP, storage is not "below"
+# a socket, shared memory is not "below" any of them) — so each is diffed on its own, with
+# no `--baseline`, taking the NoBaseline path and exiting 0. That is a legitimate "nothing
 # to diff yet" pass that still proves each committed baseline loads and is a valid
 # candidate, NOT a skipped check (deleting the D4 comparisons still fails the drift
 # tests). When a prior-layer baseline exists to diff a real candidate against, add
@@ -33,6 +34,8 @@ ci: test
         --candidate bench/baselines/udp-loopback-rt.json
     cargo run --quiet -p conclave-bench --bin drift-gate -- \
         --candidate bench/baselines/fdatasync-page-write.json
+    cargo run --quiet -p conclave-bench --bin drift-gate -- \
+        --candidate bench/baselines/shm-ipc-rt.json
 
 # Record ONE authoritative floor measurement on an ephemeral, pinned ARM Graviton
 # box (SPEC §8 D10): the dev laptop's tail is not reproducible, so authoritative
@@ -57,6 +60,7 @@ measure-cloud out probe="ring" n="1000000":
 #   ring  floor (AC2):  just record-baseline           # defaults: probe=ring, ring path
 #   UDP   floor (AC3):  just record-baseline udp bench/baselines/udp-loopback-rt.json
 #   fsync floor (AC4):  just record-baseline fdatasync bench/baselines/fdatasync-page-write.json
+#   shm   floor (AC5):  just record-baseline shm bench/baselines/shm-ipc-rt.json
 record-baseline $probe="ring" $out="bench/baselines/inproc-ring-rt.json" $n="7" $samples="1000000" $m="3":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -85,7 +89,8 @@ record-baseline $probe="ring" $out="bench/baselines/inproc-ring-rt.json" $n="7" 
       ring)      metric_stem="inproc-ring-rt" ;;
       udp)       metric_stem="udp-loopback-rt" ;;
       fdatasync) metric_stem="fdatasync-page-write" ;;
-      *) echo "record-baseline: unknown probe $probe (ring|udp|fdatasync)" >&2; exit 2 ;;
+      shm)       metric_stem="shm-ipc-rt" ;;
+      *) echo "record-baseline: unknown probe $probe (ring|udp|fdatasync|shm)" >&2; exit 2 ;;
     esac
     case "$out" in
       *"$metric_stem"*) : ;;
@@ -95,6 +100,13 @@ record-baseline $probe="ring" $out="bench/baselines/inproc-ring-rt.json" $n="7" 
     trap 'rm -rf "$workdir"' EXIT INT TERM
     echo ">> pre-building the static floor once (shared by all $n $probe boxes)"
     cargo zigbuild --release --target aarch64-unknown-linux-musl -p conclave-bench --bin floor >/dev/null
+    # The shm floor spawns a separate `shm-echo` peer PROCESS; pre-build it too (once), so the
+    # N parallel measure-cloud.sh invocations that ship it hit a warm cache. Additive — every
+    # other probe is byte-identical (this block is skipped).
+    if [ "$probe" = shm ]; then
+      echo ">> pre-building the static shm-echo once (the shm floor's echo peer process)"
+      cargo zigbuild --release --target aarch64-unknown-linux-musl -p conclave-bench --bin shm-echo >/dev/null
+    fi
     echo ">> launching $n independent ephemeral $probe boxes x $m runs each in parallel -> $workdir"
     pids=()
     for i in $(seq 1 "$n"); do
