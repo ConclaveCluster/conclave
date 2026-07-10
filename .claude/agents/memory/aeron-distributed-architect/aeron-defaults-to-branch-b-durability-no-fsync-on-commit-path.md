@@ -1,0 +1,12 @@
+---
+name: aeron-defaults-to-branch-b-durability-no-fsync-on-commit-path
+description: The keystone D7 finding from the Aeron source study — Aeron defaults to no-fsync-on-commit (replication-as-durability), and Branch A vs B is one knob, not a fork.
+metadata:
+  type: reference
+---
+
+Aeron (v1.53, `../aeron/`) **defaults to `fileSyncLevel=0` — no fsync on the commit/ack path, anywhere**: archive data (`Archive.java:357`), catalog (`Archive.java:368-376`), cluster recording-log (`RecordingLog.java:604-617`), and even the Raft vote state / candidateTermId (`NodeStateFile.java:387-393`, cluster default `ConsensusModule.java:905-911`). Durability at the default is quorum-replicated page cache, not disk barriers. The javadoc is explicit: "normal file writes which may mean some data loss in the event of a power failure" (`Archive.java:352`).
+
+This is the strongest possible code-grounded endorsement of Conclave's **Branch B (replication-as-durability)** as the default posture, and it reveals the deeper structural truth: **Branch A (fsync-before-ack) vs Branch B is ONE architecture with ONE knob**, because the ack unit is a durable-**position watermark** (`RecordingPos`, `RecordingWriter.java:137-140` force-then-publish → `RecordingSession.java:239`) that the consensus protocol consumes opaquely. Moving the fsync barrier changes only what "recorded" means; nothing else in the protocol learns the policy. And when the barrier IS paid (level 1), it is paid **per polled block (≤1 MiB), never per message** (`Archive.java:283`) — group commit is structural, falling out of the poll-loop, so the ~100-barriers/sec EBS cap becomes ~100 MB/s of durable log while the ~1.5 ms cost stays honest on the ack tail.
+
+**How to apply at D7/L6:** resolve durability as a sync-level policy on a `durable_position: AtomicU64` watermark, not an architectural fork. Measure a page-cache-write floor (Branch B recording cost, expect µs-class) against the S0.3 fdatasync-EBS ~1.5 ms floor (Branch A), and price Branch B's real risk as *correlated host failure of a quorum*, not "any crash loses data" (guest page cache survives process crash; cross-AZ quorum-in-memory can be stronger than single-volume fsync). Full detail: `AERON_REFERENCE.md` → "The Archive & Durability". See also the competitive-reference caveat: Aeron's published 43µs/158µs AWS tails are kernel-bypass Premium; the D11 fair target is standard-Aeron-class. [[aeron-reference-doc]]
