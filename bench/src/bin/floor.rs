@@ -19,8 +19,11 @@
 //! through the commit-latch ring (`--probe framed`, SPEC §12 L1), diffed cross-layer against the
 //! ring floor. L2 adds the log/apply/respond round-trip through the node composition root
 //! (`--probe log [--idle spin|backoff]`, SPEC §12 L2), diffed cross-layer against the framed prior
-//! layer AND (D12 GATING) the composed ring floor. Each dispatches to its concrete probe type and
-//! grid — the generic [`run_probe`] is monomorphized per probe, no trait object.
+//! layer AND (D12 GATING) the composed ring floor. L3.0 adds the client↔node TCP-loopback transport
+//! floor (`--probe tcp`, SPEC §12 L3.0, §8 D5 = TCP) — a cross-PROCESS peer floor diffed on the
+//! honest `NoBaseline` path (the real drift verdict belongs to the L3.1 layer above it). Each
+//! dispatches to its concrete probe type and grid — the generic [`run_probe`] is monomorphized per
+//! probe, no trait object.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -35,6 +38,7 @@ use conclave_bench::probes::framed::{FRAMED_OFFERED_RATES_OPS_PER_SEC, FramedRin
 use conclave_bench::probes::log_apply::{LOG_OFFERED_RATES_OPS_PER_SEC, LogApplyProbe, log_capacity_for_sweep};
 use conclave_bench::probes::ring::{RING_OFFERED_RATES_OPS_PER_SEC, RingProbe};
 use conclave_bench::probes::shm::{SHM_OFFERED_RATES_OPS_PER_SEC, ShmProbe};
+use conclave_bench::probes::tcp::{TCP_OFFERED_RATES_OPS_PER_SEC, TcpProbe};
 use conclave_bench::probes::udp::{UDP_OFFERED_RATES_OPS_PER_SEC, UdpProbe};
 use conclave_core::idle::IdleStrategy;
 
@@ -60,7 +64,7 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("floor: {message}");
             eprintln!(
-                "usage: floor --probe <ring|framed|log|udp|fdatasync|shm> --out <path> --n <N> [--warmup <N>] \
+                "usage: floor --probe <ring|framed|log|tcp|udp|fdatasync|shm> --out <path> --n <N> [--warmup <N>] \
                  [--idle <spin|backoff>] [--scratch-dir <path>] --env-note <s> --run <id>"
             );
             return ExitCode::FAILURE;
@@ -166,9 +170,24 @@ fn main() -> ExitCode {
             };
             run_probe(&mut probe, SHM_OFFERED_RATES_OPS_PER_SEC, cli.n, cli.warmup, provenance)
         }
+        "tcp" => {
+            // The L3.0 client↔node transport floor (SPEC §12 L3.0, §8 D5 = TCP). Constructing it
+            // resolves and spawns the real `tcp-echo` child PROCESS, binds the driver's loopback
+            // listener, and completes the bounded accept handshake; a missing binary or a child
+            // that never connects is a hard error (no stub). It reads no `--scratch-dir`/`--idle`
+            // (TCP has no backing file and no injected idle strategy).
+            let mut probe = match TcpProbe::new() {
+                Ok(probe) => probe,
+                Err(error) => {
+                    eprintln!("floor: failed to create the tcp-loopback probe: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            run_probe(&mut probe, TCP_OFFERED_RATES_OPS_PER_SEC, cli.n, cli.warmup, provenance)
+        }
         other => {
             eprintln!(
-                "floor: unknown probe {other:?} (floor provides `ring`, `framed`, `log`, `udp`, `fdatasync`, and `shm`)"
+                "floor: unknown probe {other:?} (floor provides `ring`, `framed`, `log`, `tcp`, `udp`, `fdatasync`, and `shm`)"
             );
             return ExitCode::FAILURE;
         }

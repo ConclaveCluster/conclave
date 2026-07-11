@@ -8,11 +8,14 @@
 //! probe: the framed round-trip through the commit-latch ring ([`framed`], SPEC §12 L1),
 //! diffed cross-layer against the ring floor. L2 lands the log/apply/respond round-trip through
 //! the node composition root ([`log_apply`], SPEC §12 L2), diffed cross-layer against the framed
-//! prior layer AND (D12 GATING) the composed ring floor.
+//! prior layer AND (D12 GATING) the composed ring floor. L3.0 lands the client↔node TCP-loopback
+//! transport floor ([`tcp`], SPEC §12 L3.0, §8 D5 = TCP) — a cross-PROCESS peer floor
+//! (`NoBaseline`); the real drift verdict belongs to the L3.1 layer above it.
 
 pub mod fdatasync;
 pub mod framed;
 pub mod log_apply;
 pub mod ring;
 pub mod shm;
+pub mod tcp;
 pub mod udp;

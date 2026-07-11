@@ -107,14 +107,19 @@ cargo zigbuild --release --target "$TARGET" -p conclave-bench --bin floor >/dev/
 BIN="target/$TARGET/release/floor"
 [ -f "$BIN" ] || { echo "build produced no binary" >&2; exit 1; }
 
-# shm floor ONLY: it spawns a separate `shm-echo` peer PROCESS, so cross-build that too and
-# ship it NEXT TO floor (below). ECHO_BIN stays empty for every other probe ⇒ ring/udp/
-# fdatasync are byte-identical to before.
-ECHO_BIN=""
-if [ "$PROBE" = shm ]; then
-  cargo zigbuild --release --target "$TARGET" -p conclave-bench --bin shm-echo >/dev/null
-  ECHO_BIN="target/$TARGET/release/shm-echo"
-  [ -f "$ECHO_BIN" ] || { echo "build produced no shm-echo binary" >&2; exit 1; }
+# shm + tcp floors ONLY: each spawns a separate echo peer PROCESS (`shm-echo` / `tcp-echo`),
+# so cross-build that too and ship it NEXT TO floor (below) under its own name, so floor's
+# current_exe()-relative resolution finds it. ECHO_NAME/ECHO_BIN stay empty for every other
+# probe ⇒ ring/udp/fdatasync/log are byte-identical to before.
+ECHO_NAME=""; ECHO_BIN=""
+case "$PROBE" in
+  shm) ECHO_NAME="shm-echo" ;;
+  tcp) ECHO_NAME="tcp-echo" ;;
+esac
+if [ -n "$ECHO_NAME" ]; then
+  cargo zigbuild --release --target "$TARGET" -p conclave-bench --bin "$ECHO_NAME" >/dev/null
+  ECHO_BIN="target/$TARGET/release/$ECHO_NAME"
+  [ -f "$ECHO_BIN" ] || { echo "build produced no $ECHO_NAME binary" >&2; exit 1; }
 fi
 
 echo ">> [2/6] provisioning ephemeral access (key pair + SG scoped to this host)"
@@ -169,9 +174,9 @@ fi
 
 echo ">> [5/6] shipping binary + full-size warmup + measured run (pinned to cores $PIN)"
 scp -q "${SSH_OPTS[@]}" -i "$KEY_FILE" "$BIN" "ec2-user@$PUBDNS:/home/ec2-user/floor"
-# shm ONLY: ship the echo peer NEXT TO floor (/home/ec2-user/shm-echo) so floor's
+# shm/tcp ONLY: ship the echo peer NEXT TO floor (/home/ec2-user/$ECHO_NAME) so floor's
 # current_exe()-relative resolution finds it. Empty ECHO_BIN ⇒ skipped (byte-identical).
-[ -n "$ECHO_BIN" ] && scp -q "${SSH_OPTS[@]}" -i "$KEY_FILE" "$ECHO_BIN" "ec2-user@$PUBDNS:/home/ec2-user/shm-echo"
+[ -n "$ECHO_BIN" ] && scp -q "${SSH_OPTS[@]}" -i "$KEY_FILE" "$ECHO_BIN" "ec2-user@$PUBDNS:/home/ec2-user/$ECHO_NAME"
 KREL="$(ssh "${SSH_OPTS[@]}" -i "$KEY_FILE" "ec2-user@$PUBDNS" 'uname -r')"
 ENVNOTE="$ITYPE/AL2023 $KREL/taskset$PIN"
 
@@ -214,14 +219,18 @@ q_scratch="$(printf %q "$SCRATCH_DIR")"
 # The idle strategy (empty for every probe but a `log --idle backoff` disclosed sweep) is an
 # 8th positional; the remote adds `--idle` to floor only when non-empty ⇒ byte-identical otherwise.
 q_idle="$(printf %q "$IDLE")"
+# The echo peer name (empty for every probe but shm/tcp) is a 9th positional; the remote makes
+# it executable only when non-empty ⇒ byte-identical otherwise.
+q_echo="$(printf %q "$ECHO_NAME")"
 ssh -T "${SSH_OPTS[@]}" -i "$KEY_FILE" "ec2-user@$PUBDNS" \
-  "bash -s -- $q_probe $q_n $q_pin $q_env $q_run $q_runs $q_scratch $q_idle" <<'REMOTE'
+  "bash -s -- $q_probe $q_n $q_pin $q_env $q_run $q_runs $q_scratch $q_idle $q_echo" <<'REMOTE'
 set -euo pipefail
-probe="$1"; n="$2"; pin="$3"; envnote="$4"; run="$5"; runs="$6"; scratchdir="$7"; idle="${8:-}"
+probe="$1"; n="$2"; pin="$3"; envnote="$4"; run="$5"; runs="$6"; scratchdir="$7"; idle="${8:-}"; echoname="${9:-}"
 chmod +x floor
-# shm ONLY: the echo peer was shipped next to floor; make it executable too (scp does not
-# preserve the +x bit). Every other probe skips this ⇒ byte-identical.
-[ "$probe" = shm ] && chmod +x shm-echo
+# shm/tcp ONLY: the echo peer was shipped next to floor under its own name; make it executable
+# too (scp does not preserve the +x bit). Empty echoname (every other probe) skips this ⇒
+# byte-identical.
+[ -n "$echoname" ] && chmod +x "$echoname"
 cloud-init status --wait >/dev/null 2>&1 || true
 # fdatasync passes --scratch-dir (durable block storage, verified non-tmpfs above); ring/udp
 # pass an empty scratchdir ⇒ no extra flag ⇒ byte-identical to before.

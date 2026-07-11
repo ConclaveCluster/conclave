@@ -8,11 +8,11 @@
 > fabricated numbers); cells that cannot yet be honest say so (**TBM** = to be
 > measured; **n-limited** = the sample count cannot support the percentile).
 >
-> Revision: v3 (L2 log/apply layer + the FIRST D12-GATING cumulative; 2026-07-11).
+> Revision: v4 (L3.0 client↔node TCP-loopback transport floor, D5 = TCP; 2026-07-11).
 > Source baselines: `inproc-ring-rt.json` · `udp-loopback-rt.json` ·
 > `fdatasync-page-write.json` · `shm-ipc-rt.json` · **`framed-ring-rt.json` (L1)** ·
-> **`log-apply-rt.json` (L2)** (all D10 two-stage N×M
-> median-of-medians, c7g.xlarge, linux/aarch64).
+> **`log-apply-rt.json` (L2)** · **`tcp-loopback-rt.json` (L3.0 — TCP, D5)**
+> (all D10 two-stage N×M median-of-medians, c7g.xlarge, linux/aarch64).
 
 ## 1. The committed floors (per-rate tail, D10 environment)
 
@@ -61,6 +61,42 @@ v1.5 bar, exactly as at the fdatasync-EBS floor). Session-1 cross-session eviden
 *n-limited:* at n=5,000 the p99.99/p99.999 cells are literally the max sample —
 statistically unsupported. If D7 chooses a sync-barrier-on-ack policy, a
 longer-n recording is **required** before any p99.99 durability claim.
+
+**Client↔node TCP-loopback transport** (`tcp-loopback-rt`, cross-PROCESS connected `127.0.0.1`
+TCP, `TCP_NODELAY` on both ends, n=3×10⁵ (10k) / 10⁶ (50k) per point, max sustainable **50k rt/s**
+per connection) — L3.0, **D5 RESOLVED = TCP** (the D14 thin-client divergence from Aeron's shm-CnC
+media-driver path; connect-from-any-pod + a single bidirectional connection + TLS-readiness at the
+recorded ~10 µs kernel-socket price vs shm's ~1 µs). Committed D10 two-stage N=7×M=3 median-of-medians
+(`bench/baselines/tcp-loopback-rt.json`, c7g.xlarge, linux/aarch64; the grid `[10k, 50k, 400k, 800k]`
+sustained `[10k, 50k]` reproducibly, 400k/800k unsustainable ⇒ dropped by the AC7 gate — exactly the
+udp floor's committed shape):
+
+| offered rt/s | p99 | p99.9 | p99.99 | p99.999 |
+|---|---|---|---|---|
+| 10k | 13.5 µs | 14.3 µs | 26.4 µs | 42.7 µs |
+| 50k | 12.2 µs | 16.2 µs | 21.2 µs | 28.8 µs |
+
+A latency-bound one-token-in-flight ping-pong (two syscalls per op — `write` + `read` — no framing;
+framing is L3.1's layer cost, diffed against THIS floor), so its throughput ceiling IS `1/latency`,
+not a streaming figure. Same ~10 µs syscall class as `udp-loopback-rt` (the anchor the grid mirrors),
+but over a connected stream rather than a datagram: unlike the shm floor's busy-spinning child, the
+`tcp-echo` child BLOCKS in `read_exact` (no CPU while idle, the UDP-echo lineage), so the low anchor
+matches UDP's 10k, not shm's. The high band (400k/800k) is UNSUSTAINABLE (a two-syscall round-trip
+cannot hold a ≤2.5 µs period) — it brackets the ceiling and exercises the AC7 `RUN INVALID` gate. It
+is a **PEER floor** (`NoBaseline`); the real D4/D12 drift verdict belongs to the **L3.1 LAYER** (the
+framed session round-trip over TCP, diffed against the recomposed prior `log-apply-rt` ⊕
+`tcp-loopback-rt` — see §2), not to this floor.
+
+**Reproducibility (D10 v1.5 — the committed median-of-medians VALUE across two independent sessions):**
+the gated percentiles reproduce tightly — 10k p99.9 **13.72 → 14.27 µs = 1.04×**, 50k p99.9
+**16.02 → 16.18 µs = 1.01×** (both far inside D4's 2×; p99 1.02–1.04×). The across-box spread of the
+per-box medians is likewise tight (10k 1.25×, 50k 1.15×), so nothing was dropped and no per-entity
+pinning was needed — TCP loopback is a well-behaved kernel-socket floor, tighter than the udp floor's
+~1.3× and far tighter than the noisy shm mid-band / fdatasync-EBS floors (the "D10 amendment rate must
+decay" tripwire held: the kernel-socket regime was already characterized at S0.2/udp, so this same-regime
+floor needed no recalibration). Session-1 cross-session evidence: `bench/baselines/tcp-loopback-rt.L3.0-session1.json`.
+The extreme tails (p99.99+) are DISCLOSED, not gated — noisier across sessions (10k p99.99 14.2 → 26.4 µs;
+a lone 148 µs 10k max in session-2) exactly as expected for a kernel socket (headline H2).
 
 ## 1b. The L1 framing layer — first PRODUCT code, first REAL drift verdict (D4 + D12)
 
@@ -167,12 +203,29 @@ matched to framed, no park contamination in the D4/D12 diff), while the *product
 container quota — the inverse tradeoff L3's containerized characterization measures). Disclosed
 evidence: `bench/baselines/log-apply-rt.L2-backoff-disclosed.json` (single D10 box, median-of-3).
 
+## 1d. The L3.C containerized characterization — RESERVED (SPEC §8 D16)
+
+**STUB — not yet measured.** L3.0 records TCP's floor on a dedicated pinned box; the D14 low-ops
+objective and the D13 spin-vs-park trade both hinge on how a **cloud container's CFS quota** reshapes
+that floor (the throttle delta a dedicated box cannot show — see §1c's disclosed Backoff sweep). L3.C
+(SPEC §8 **D16**, RAISED at L3, run after the L3.1 layer) characterizes the `tcp-loopback-rt` transport
+AND the `log-apply-rt` node under a container quota (spin-throttled-into-ms vs park-wake), on an EKS/
+containerized runner. **The matrix names a sandbox-runtime dimension** (runc baseline + ≥1 gVisor
+`RuntimeClass` pod for the syscall-bound `tcp`/`log` probes — gVisor's userspace netstack is a material
+TCP-tail inflator D11 names as a target, potentially larger than the CFS throttle for a syscall-per-op
+transport; Firecracker a further variant), with `--idle {spin, backoff}` varied for the `log` probe ONLY
+(the transport/ring probes ignore `--idle`). This heading is a written forward obligation (no forward
+obligation lives only in conversation): the numbers land here when L3.C runs.
+
 ## 2. The composition model (3-node leader-based replicated commit)
 
 Critical path of one client command → majority-committed → response:
 
 ```
-T_client   client↔leader transport, one round trip     floor proxy: udp-loopback-rt (same-host; L3 measures the real edge)
+T_client   client↔leader transport, one round trip     floor: **tcp-loopback-rt** (L3.0, D5 = TCP — the committed
+           (same-host client↔node edge; L4 adds the       same-host transport floor, p99.9 ≈ 14–16 µs; supersedes the
+           cross-node leg)                                udp-loopback-rt proxy. L3.1 measures the real framed client↔node
+                                                          edge OVER it — the recomposed prior log-apply-rt ⊕ tcp-loopback-rt)
 S_sw       leader software: decode → append → apply →  floor proxy: 2× inproc-ring-rt ROUND TRIPS (≈4 ring crossings —
            respond enqueue                              deliberately generous until L1/L2 measure the real path)
 R_repl     replication majority: one cross-node RTT +  floor: **TBM-L4** — no committed cross-node floor exists;
