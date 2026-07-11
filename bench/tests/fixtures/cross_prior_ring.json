@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "metric": "inproc-ring-rt",
+  "unit": "ns",
+  "valid": true,
+  "provenance": {
+    "harness": "conclave-bench floor open-loop CO-corrected probe",
+    "environment": "L1-fixture / c7g.xlarge / linux aarch64",
+    "run": "L1-fixture-prior-ring-0001"
+  },
+  "max_throughput_ops_per_sec": 2000000,
+  "curve": [
+    {
+      "offered_ops_per_sec": 500000,
+      "n": 1000000,
+      "min": 250,
+      "p99": 450,
+      "p99_9": 1000,
+      "p99_99": 3500,
+      "p99_999": 12000,
+      "max": 17000
+    },
+    {
+      "offered_ops_per_sec": 1000000,
+      "n": 1000000,
+      "min": 250,
+      "p99": 450,
+      "p99_9": 1500,
+      "p99_99": 3400,
+      "p99_999": 5400,
+      "max": 7000
+    },
+    {
+      "offered_ops_per_sec": 2000000,
+      "n": 1000000,
+      "min": 240,
+      "p99": 480,
+      "p99_9": 2000,
+      "p99_99": 4200,
+      "p99_999": 7400,
+      "max": 8600
+    }
+  ]
+}

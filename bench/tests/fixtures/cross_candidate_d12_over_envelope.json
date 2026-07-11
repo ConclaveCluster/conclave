@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "metric": "framed-ring-rt",
+  "unit": "ns",
+  "valid": true,
+  "provenance": {
+    "harness": "conclave-bench floor open-loop CO-corrected probe",
+    "environment": "L1-fixture / c7g.xlarge / linux aarch64",
+    "run": "L1-fixture-framed-d12-over-envelope-0001"
+  },
+  "max_throughput_ops_per_sec": 2000000,
+  "curve": [
+    {
+      "offered_ops_per_sec": 500000,
+      "n": 1000000,
+      "min": 300,
+      "p99": 1600,
+      "p99_9": 1900,
+      "p99_99": 5000,
+      "p99_999": 15000,
+      "max": 20000
+    },
+    {
+      "offered_ops_per_sec": 1000000,
+      "n": 1000000,
+      "min": 300,
+      "p99": 800,
+      "p99_9": 2700,
+      "p99_99": 5000,
+      "p99_999": 8000,
+      "max": 10000
+    },
+    {
+      "offered_ops_per_sec": 2000000,
+      "n": 1000000,
+      "min": 300,
+      "p99": 850,
+      "p99_9": 3600,
+      "p99_99": 7000,
+      "p99_999": 11000,
+      "max": 13000
+    }
+  ]
+}

@@ -8,8 +8,9 @@
 > fabricated numbers); cells that cannot yet be honest say so (**TBM** = to be
 > measured; **n-limited** = the sample count cannot support the percentile).
 >
-> Revision: v1 (S0.3 floors; 2026-07-10). Source baselines:
-> `inproc-ring-rt.json` · `udp-loopback-rt.json` · `fdatasync-page-write.json`
+> Revision: v2 (L1 framing layer + the FIRST measured cumulative; 2026-07-11).
+> Source baselines: `inproc-ring-rt.json` · `udp-loopback-rt.json` ·
+> `fdatasync-page-write.json` · `shm-ipc-rt.json` · **`framed-ring-rt.json` (L1)**
 > (all D10 two-stage N×M median-of-medians, c7g.xlarge, linux/aarch64).
 
 ## 1. The committed floors (per-rate tail, D10 environment)
@@ -59,6 +60,40 @@ v1.5 bar, exactly as at the fdatasync-EBS floor). Session-1 cross-session eviden
 *n-limited:* at n=5,000 the p99.99/p99.999 cells are literally the max sample —
 statistically unsupported. If D7 chooses a sync-barrier-on-ack policy, a
 longer-n recording is **required** before any p99.99 durability claim.
+
+## 1b. The L1 framing layer — first PRODUCT code, first REAL drift verdict (D4 + D12)
+
+**Framed round-trip through the commit-latch ring** (`framed-ring-rt`, the Aeron-lineage
+frame + length-word commit latch, n=10⁶/point, max sustainable **2M rt/s**):
+
+| offered rt/s | p99 | p99.9 | p99.99 | p99.999 |
+|---|---|---|---|---|
+| 500k | 383 ns | 841 ns | 3.71 µs | 18.6 µs |
+| 1M | 370 ns | 1.53 µs | 3.94 µs | 7.22 µs |
+| 1.6M | 381 ns | 1.58 µs | 3.83 µs | 7.39 µs |
+| 1.8M | 377 ns | 1.93 µs | 4.09 µs | 6.63 µs |
+| 2M | 397 ns | 2.16 µs | 3.66 µs | 4.85 µs |
+
+**The first real cross-layer verdict (D4, GATING) — `framed-ring-rt` vs the `inproc-ring-rt`
+prior layer:** `PASS WithinBudget`. p99.9 ratios 500k **0.92×** · 1M **1.23×** · 2M **0.94×**
+(all ≤ D4's 2×); throughput **100%** of the ring's 2M (≥ 80%). Framing gets out of the ring's
+way — *faster* than the bare ring at 500k/2M (the commit release-store IS the store the ring
+needed; the two extra header stores + the memcpy are sub-noise), +290 ns at 1M, well within budget.
+
+**Cumulative disclosure (D12, DISCLOSED at L1 / gating from L2)** — the composed L0 floor on L1's
+critical path IS the ring (one layer), so the cumulative factor == the D4 ratio here:
+`p99_9_factor` 500k 0.92× · 1M 1.23× · 2M 0.94× (all ≤ the ≤3× envelope); `p99_factor` 0.90/0.86/0.83;
+throughput 100% (≥ ½). L1 is comfortably inside the cumulative envelope; the compounding budget has
+ample headroom entering L2 (where D12 begins GATING).
+
+**Measure-first note (the drift gate earned its keep):** the session-1 recording BREACHED D4 at 1M
+(p99.9 2615 ns = **2.11×**, on a 30× across-box spread) — framing's writer paid a per-claim cross-core
+`read_position` read + false-shared the immutable-field cache line, coherence traffic the bare rtrb
+floor avoids. The root-cause fix (a writer-local cached consumer index + a 128-byte `CachePadded`
+isolation, the rtrb `cached_head` design) collapsed the 1M **across-box** spread **30× → 3.1×**
+(1644–49183 → 716–2217 ns; the within-box-0 spread likewise fell to 2.3×) and brought 1M to
+1.23× — proving the breach was the removable cross-core traffic, not irreducible CFS-lottery noise.
+Session-1 pre-fix evidence: `bench/baselines/framed-ring-rt.L1-session1-prefind19-breach.json`.
 
 ## 2. The composition model (3-node leader-based replicated commit)
 

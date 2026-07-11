@@ -15,8 +15,10 @@
 //! Four peer floors are wired: the in-process SPSC ring (`--probe ring`, SPEC §10 AC2),
 //! the UDP-loopback round-trip (`--probe udp`, SPEC §10 AC3), the durable page-cache write
 //! (`--probe fdatasync`, SPEC §10 AC4), and the same-host shared-memory IPC round-trip
-//! (`--probe shm`, SPEC §10 AC5). Each dispatches to its concrete probe type and grid — the
-//! generic [`run_probe`] is monomorphized per probe, no trait object.
+//! (`--probe shm`, SPEC §10 AC5). L1 adds the first PRODUCT-code probe: the framed round-trip
+//! through the commit-latch ring (`--probe framed`, SPEC §12 L1), diffed cross-layer against the
+//! ring floor. Each dispatches to its concrete probe type and grid — the generic [`run_probe`] is
+//! monomorphized per probe, no trait object.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -27,6 +29,7 @@ use conclave_bench::drift::{Provenance, RunArtifact};
 use conclave_bench::fmt::render_curve_table;
 use conclave_bench::harness::run_probe;
 use conclave_bench::probes::fdatasync::{FDATASYNC_OFFERED_RATES_OPS_PER_SEC, FdatasyncProbe};
+use conclave_bench::probes::framed::{FRAMED_OFFERED_RATES_OPS_PER_SEC, FramedRingProbe};
 use conclave_bench::probes::ring::{RING_OFFERED_RATES_OPS_PER_SEC, RingProbe};
 use conclave_bench::probes::shm::{SHM_OFFERED_RATES_OPS_PER_SEC, ShmProbe};
 use conclave_bench::probes::udp::{UDP_OFFERED_RATES_OPS_PER_SEC, UdpProbe};
@@ -53,7 +56,7 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("floor: {message}");
             eprintln!(
-                "usage: floor --probe <ring|udp|fdatasync|shm> --out <path> --n <N> [--warmup <N>] \
+                "usage: floor --probe <ring|framed|udp|fdatasync|shm> --out <path> --n <N> [--warmup <N>] \
                  [--scratch-dir <path>] --env-note <s> --run <id>"
             );
             return ExitCode::FAILURE;
@@ -75,6 +78,19 @@ fn main() -> ExitCode {
             run_probe(
                 &mut probe,
                 RING_OFFERED_RATES_OPS_PER_SEC,
+                cli.n,
+                cli.warmup,
+                provenance,
+            )
+        }
+        "framed" => {
+            // The L1 product-code probe: a framed round-trip through the commit-latch ring
+            // (SPEC §12 L1). Thread-based like `ring` (no separate binary, no scratch dir);
+            // construction is infallible.
+            let mut probe = FramedRingProbe::new();
+            run_probe(
+                &mut probe,
+                FRAMED_OFFERED_RATES_OPS_PER_SEC,
                 cli.n,
                 cli.warmup,
                 provenance,
@@ -128,7 +144,9 @@ fn main() -> ExitCode {
             run_probe(&mut probe, SHM_OFFERED_RATES_OPS_PER_SEC, cli.n, cli.warmup, provenance)
         }
         other => {
-            eprintln!("floor: unknown probe {other:?} (floor provides `ring`, `udp`, `fdatasync`, and `shm`)");
+            eprintln!(
+                "floor: unknown probe {other:?} (floor provides `ring`, `framed`, `udp`, `fdatasync`, and `shm`)"
+            );
             return ExitCode::FAILURE;
         }
     };

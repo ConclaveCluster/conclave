@@ -4,9 +4,12 @@
 //! S0.1 lands the in-process SPSC ring floor ([`ring`], SPEC §10 AC2); S0.2 lands the
 //! UDP-loopback floor ([`udp`], SPEC §10 AC3); S0.3 lands the durable page-cache write
 //! floor ([`fdatasync`], SPEC §10 AC4); S0.4 lands the same-host shared-memory IPC floor
-//! ([`shm`], SPEC §10 AC5) — the last S0 hardware floor.
+//! ([`shm`], SPEC §10 AC5) — the last S0 hardware floor. L1 lands the first PRODUCT-code
+//! probe: the framed round-trip through the commit-latch ring ([`framed`], SPEC §12 L1),
+//! diffed cross-layer against the ring floor.
 
 pub mod fdatasync;
+pub mod framed;
 pub mod ring;
 pub mod shm;
 pub mod udp;

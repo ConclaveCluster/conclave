@@ -25,6 +25,17 @@ pub const P99_9_REGRESSION_MULTIPLE: u64 = 2;
 /// (not `0.8_f64`, which is inexact) so exactly-20%-down passes at the boundary.
 pub const MIN_THROUGHPUT_PERCENT: u64 = 80;
 
+/// D12 cumulative-envelope tail multiple: a gated tail percentile (p99 / p99.9) whose CUMULATIVE
+/// factor vs the composed L0 floor exceeds this multiple is OUTSIDE the envelope (`<= 3x`). At L1
+/// this is DISCLOSED, not gating (SPEC §8 D12: "disclosed at L1, gating from L2"). Integer-exact
+/// like the D4 constants so the disclosure never wobbles on an f64 boundary.
+pub const D12_CUMULATIVE_TAIL_MULTIPLE: u64 = 3;
+
+/// D12 cumulative-envelope throughput floor, as an exact integer percentage: cumulative throughput
+/// at or above this percent of the composed L0 floor is WITHIN the envelope (`>= 1/2`). DISCLOSED,
+/// not gating, at L1.
+pub const D12_CUMULATIVE_MIN_THROUGHPUT_PERCENT: u64 = 50;
+
 /// One benchmark run: a single metric's tail curve, its provenance, and whether
 /// the run is usable at all (AC7). Field names mirror the JSON schema exactly.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -167,6 +178,182 @@ impl Regression {
             ),
         }
     }
+}
+
+/// The cross-layer gate's decision for a `(prior_layer, candidate)` pair (SPEC §12 L1, AC6):
+/// the FIRST real cross-layer verdict, diffing ADJACENT layers (unlike [`diff`], which refuses
+/// unlike metrics). D4 GATES the exit code; the D12 cumulative factors are DISCLOSED, not gating,
+/// at L1. Only [`WithinBudget`](Self::WithinBudget) is a pass.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CrossLayerVerdict {
+    /// The candidate is within the D4 budget of the prior layer on both axes (pass). Carries the
+    /// D12 cumulative disclosures (emitted regardless of the D4 verdict).
+    WithinBudget {
+        /// The D12 cumulative disclosures vs the composed L0 floor.
+        disclosures: Vec<CumulativeDisclosure>,
+    },
+    /// The candidate breached the D4 budget of the prior layer on one or both axes (fail). Still
+    /// carries the D12 disclosures.
+    Regressed {
+        /// The D4 breaches (throughput and/or per-shared-rate p99.9).
+        regressions: Vec<Regression>,
+        /// The D12 cumulative disclosures vs the composed L0 floor.
+        disclosures: Vec<CumulativeDisclosure>,
+    },
+    /// The candidate is `valid: false` and can never certify a pass (fail).
+    InvalidCandidate,
+    /// The prior-layer artifact is `valid: false` (corrupt/unusable) — nothing to diff against (fail).
+    InvalidPriorLayer,
+    /// Prior layer and candidate share ZERO offered rates — nothing to compare, so a "within budget"
+    /// would be a silent pass over an empty tail set (fail closed, same discipline as [`diff`]).
+    DisjointGrid {
+        /// The prior-layer metric id.
+        prior: String,
+        /// The candidate metric id.
+        candidate: String,
+    },
+}
+
+/// One D12 cumulative disclosure vs the composed L0 floor (at L1 the composed floor == the prior
+/// layer == the ring, one artifact). DISCLOSED at L1 (SPEC §8 D12), so the exit code never depends
+/// on `within_envelope`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CumulativeDisclosure {
+    /// The cumulative tail factors at one shared offered rate (p99 and p99.9 vs the floor).
+    Tail {
+        /// The candidate (layer) metric id.
+        metric: String,
+        /// The shared offered rate this disclosure is at.
+        offered_ops_per_sec: u64,
+        /// The composed-floor p99 at this rate.
+        prior_p99_ns: u64,
+        /// The candidate p99 at this rate.
+        candidate_p99_ns: u64,
+        /// The composed-floor p99.9 at this rate.
+        prior_p99_9_ns: u64,
+        /// The candidate p99.9 at this rate.
+        candidate_p99_9_ns: u64,
+    },
+    /// The cumulative throughput factor vs the composed floor.
+    Throughput {
+        /// The candidate (layer) metric id.
+        metric: String,
+        /// The composed-floor max throughput, in ops/sec.
+        prior_ops_per_sec: u64,
+        /// The candidate max throughput, in ops/sec.
+        candidate_ops_per_sec: u64,
+    },
+}
+
+impl CumulativeDisclosure {
+    /// The machine-readable `DISCLOSE D12 cumulative …` line for this disclosure (the L1 disclosure
+    /// the cross-layer gate prints; AC7). Factors are exact-integer percentages (`x100`: 155 ⟺
+    /// 1.55×); `within_envelope` names whether the factor is inside the D12 envelope (`<= 3x` tail,
+    /// `>= 50%` throughput) — informational only at L1.
+    fn line(&self) -> String {
+        match self {
+            CumulativeDisclosure::Tail {
+                metric,
+                offered_ops_per_sec,
+                prior_p99_ns,
+                candidate_p99_ns,
+                prior_p99_9_ns,
+                candidate_p99_9_ns,
+            } => {
+                let p99_factor = ratio_percent(*candidate_p99_ns, *prior_p99_ns);
+                let p99_9_factor = ratio_percent(*candidate_p99_9_ns, *prior_p99_9_ns);
+                let within = within_tail_envelope(*candidate_p99_ns, *prior_p99_ns)
+                    && within_tail_envelope(*candidate_p99_9_ns, *prior_p99_9_ns);
+                format!(
+                    "DISCLOSE D12 cumulative metric={metric} offered_ops_per_sec={offered_ops_per_sec} \
+                     p99_factor_x100={p99_factor} p99_9_factor_x100={p99_9_factor} \
+                     envelope=<={D12_CUMULATIVE_TAIL_MULTIPLE}x within_envelope={within}"
+                )
+            }
+            CumulativeDisclosure::Throughput {
+                metric,
+                prior_ops_per_sec,
+                candidate_ops_per_sec,
+            } => {
+                let percent = ratio_percent(*candidate_ops_per_sec, *prior_ops_per_sec);
+                let within = within_throughput_envelope(*candidate_ops_per_sec, *prior_ops_per_sec);
+                format!(
+                    "DISCLOSE D12 cumulative metric={metric} throughput_percent_of_floor={percent} \
+                     envelope=>={D12_CUMULATIVE_MIN_THROUGHPUT_PERCENT}% within_envelope={within}"
+                )
+            }
+        }
+    }
+}
+
+impl CrossLayerVerdict {
+    /// `true` only for [`WithinBudget`](Self::WithinBudget) — the D4 axes both hold. The binary's
+    /// exit code is `0` iff this is `true`. D12 is disclosed, not gating, so it never affects this.
+    pub fn is_pass(&self) -> bool {
+        matches!(self, CrossLayerVerdict::WithinBudget { .. })
+    }
+
+    /// A deterministic, machine-readable one-line D4 verdict report (the GATING half). Passes are
+    /// prefixed `PASS`; fails `FAIL`, each naming its reason (a regression names the drifted metric,
+    /// the offered rate, and both numbers via [`Regression::describe`]).
+    pub fn report(&self) -> String {
+        match self {
+            CrossLayerVerdict::WithinBudget { .. } => {
+                "PASS WithinBudget: candidate within the D4 cross-layer drift budget of the prior layer".to_string()
+            }
+            CrossLayerVerdict::InvalidCandidate => {
+                "FAIL InvalidCandidate: candidate valid=false — cannot certify".to_string()
+            }
+            CrossLayerVerdict::InvalidPriorLayer => {
+                "FAIL InvalidPriorLayer: prior-layer valid=false — unusable prior layer".to_string()
+            }
+            CrossLayerVerdict::DisjointGrid { prior, candidate } => format!(
+                "FAIL DisjointGrid: prior metric={prior} candidate metric={candidate} share zero \
+                 offered rates — nothing to compare"
+            ),
+            CrossLayerVerdict::Regressed { regressions, .. } => {
+                let mut report = format!("FAIL Regressed: {} cross-layer regression(s)", regressions.len());
+                for regression in regressions {
+                    report.push_str(" | ");
+                    report.push_str(&regression.describe());
+                }
+                report
+            }
+        }
+    }
+
+    /// The D12 cumulative disclosure lines (AC7) — one per shared rate plus one throughput line.
+    /// Empty for the fail-closed cases (invalid/disjoint), where no cumulative factor can be
+    /// computed. DISCLOSED regardless of the D4 verdict when a comparison was possible.
+    pub fn disclosure_lines(&self) -> Vec<String> {
+        match self {
+            CrossLayerVerdict::WithinBudget { disclosures } | CrossLayerVerdict::Regressed { disclosures, .. } => {
+                disclosures.iter().map(|d| d.line()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// A ratio as an exact-integer percentage: `candidate * 100 / prior` (u128 so no overflow; a zero
+/// prior yields `u64::MAX`, a sentinel for an undefined ratio). `100` ⟺ parity, `200` ⟺ 2×.
+fn ratio_percent(candidate: u64, prior: u64) -> u64 {
+    if prior == 0 {
+        return u64::MAX;
+    }
+    ((candidate as u128) * 100 / (prior as u128)).min(u64::MAX as u128) as u64
+}
+
+/// Whether a candidate tail percentile is within the D12 cumulative tail envelope
+/// (`candidate <= D12_CUMULATIVE_TAIL_MULTIPLE * prior`), exact integer form.
+fn within_tail_envelope(candidate: u64, prior: u64) -> bool {
+    (candidate as u128) <= (prior as u128) * (D12_CUMULATIVE_TAIL_MULTIPLE as u128)
+}
+
+/// Whether a candidate throughput is within the D12 cumulative throughput envelope
+/// (`100 * candidate >= D12_CUMULATIVE_MIN_THROUGHPUT_PERCENT * prior`), exact integer form.
+fn within_throughput_envelope(candidate: u64, prior: u64) -> bool {
+    (candidate as u128) * 100 >= (prior as u128) * (D12_CUMULATIVE_MIN_THROUGHPUT_PERCENT as u128)
 }
 
 impl DriftVerdict {
@@ -352,6 +539,112 @@ pub fn diff(baseline: Option<&RunArtifact>, candidate: &RunArtifact) -> DriftVer
         DriftVerdict::WithinBudget
     } else {
         DriftVerdict::Regressed(regressions)
+    }
+}
+
+/// Diff a candidate LAYER against its PRIOR LAYER and return the cross-layer verdict (SPEC §12 L1,
+/// AC6) — the first real cross-layer drift verdict. UNLIKE [`diff`], the two artifacts describe
+/// DIFFERENT metrics (e.g. `framed-ring-rt` vs `inproc-ring-rt`), so this is a SEPARATE path with
+/// NO metric-mismatch guard; the same-metric guard in [`diff`] is untouched (it is load-bearing for
+/// peer floors).
+///
+/// D4 GATES (the exit code): the candidate p99.9 must stay within [`P99_9_REGRESSION_MULTIPLE`]× the
+/// prior layer's at each shared offered rate, and the candidate max throughput must stay at or above
+/// [`MIN_THROUGHPUT_PERCENT`]% of the prior layer's — reusing the EXACT D4 integer arithmetic from
+/// [`diff`]. D12 is DISCLOSED, not gating, at L1 (SPEC §8 D12): the cumulative factors vs the
+/// composed L0 floor (== the prior layer at L1) are carried in the verdict for the `DISCLOSE D12`
+/// lines, but never affect [`CrossLayerVerdict::is_pass`].
+///
+/// Total (never panics, never errors). Precedence, exactly (the same fail-closed discipline as
+/// [`diff`], minus metric-mismatch): `InvalidPriorLayer` → `InvalidCandidate` → `DisjointGrid` →
+/// the D4 checks → `WithinBudget`. A disjoint grid fails closed (never a silent pass over an empty
+/// tail set).
+pub fn diff_cross_layer(prior_layer: &RunArtifact, candidate: &RunArtifact) -> CrossLayerVerdict {
+    if !prior_layer.valid {
+        return CrossLayerVerdict::InvalidPriorLayer;
+    }
+    if !candidate.valid {
+        return CrossLayerVerdict::InvalidCandidate;
+    }
+
+    // The offered rates present in BOTH curves — the only rates the D4 tail and the D12 tail
+    // disclosure can compare. Ascending order for a deterministic report.
+    let mut shared: Vec<(&CurvePoint, &CurvePoint)> = prior_layer
+        .curve
+        .iter()
+        .filter_map(|prior_point| {
+            candidate
+                .curve
+                .iter()
+                .find(|cand_point| cand_point.offered_ops_per_sec == prior_point.offered_ops_per_sec)
+                .map(|cand_point| (prior_point, cand_point))
+        })
+        .collect();
+    shared.sort_by_key(|(prior_point, _)| prior_point.offered_ops_per_sec);
+
+    // Fail closed on a disjoint grid: two valid curves with no shared offered rate cannot be
+    // compared, so a "within budget" pass would be silent (same discipline as `diff`).
+    if shared.is_empty() {
+        return CrossLayerVerdict::DisjointGrid {
+            prior: prior_layer.metric.clone(),
+            candidate: candidate.metric.clone(),
+        };
+    }
+
+    // --- D4 (GATING): reuse the exact D4 integer constants/arithmetic from `diff`. ---
+    let mut regressions = Vec::new();
+
+    // Throughput half: candidate max throughput must stay >= MIN_THROUGHPUT_PERCENT of the prior
+    // layer's (exact integer form; u128 products can't overflow).
+    if (candidate.max_throughput_ops_per_sec as u128) * 100
+        < (prior_layer.max_throughput_ops_per_sec as u128) * (MIN_THROUGHPUT_PERCENT as u128)
+    {
+        regressions.push(Regression::Throughput {
+            metric: candidate.metric.clone(),
+            baseline_ops_per_sec: prior_layer.max_throughput_ops_per_sec,
+            candidate_ops_per_sec: candidate.max_throughput_ops_per_sec,
+        });
+    }
+
+    // Tail half: candidate p99.9 must not exceed P99_9_REGRESSION_MULTIPLE× the prior layer's at any
+    // shared offered rate.
+    for (prior_point, cand_point) in &shared {
+        if (cand_point.p99_9 as u128) > (prior_point.p99_9 as u128) * (P99_9_REGRESSION_MULTIPLE as u128) {
+            regressions.push(Regression::TailP99_9 {
+                metric: candidate.metric.clone(),
+                offered_ops_per_sec: prior_point.offered_ops_per_sec,
+                baseline_ns: prior_point.p99_9,
+                candidate_ns: cand_point.p99_9,
+            });
+        }
+    }
+
+    // --- D12 (DISCLOSED at L1): the cumulative factor vs the composed L0 floor (== the prior layer
+    // at L1: the ring, one artifact) per gated percentile (p99, p99.9) + throughput. ---
+    let mut disclosures: Vec<CumulativeDisclosure> = shared
+        .iter()
+        .map(|(prior_point, cand_point)| CumulativeDisclosure::Tail {
+            metric: candidate.metric.clone(),
+            offered_ops_per_sec: prior_point.offered_ops_per_sec,
+            prior_p99_ns: prior_point.p99,
+            candidate_p99_ns: cand_point.p99,
+            prior_p99_9_ns: prior_point.p99_9,
+            candidate_p99_9_ns: cand_point.p99_9,
+        })
+        .collect();
+    disclosures.push(CumulativeDisclosure::Throughput {
+        metric: candidate.metric.clone(),
+        prior_ops_per_sec: prior_layer.max_throughput_ops_per_sec,
+        candidate_ops_per_sec: candidate.max_throughput_ops_per_sec,
+    });
+
+    if regressions.is_empty() {
+        CrossLayerVerdict::WithinBudget { disclosures }
+    } else {
+        CrossLayerVerdict::Regressed {
+            regressions,
+            disclosures,
+        }
     }
 }
 

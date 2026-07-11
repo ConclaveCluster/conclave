@@ -10,5 +10,6 @@
 
 pub mod drift;
 pub mod fmt;
+pub mod framing;
 pub mod harness;
 pub mod probes;

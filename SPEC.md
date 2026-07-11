@@ -1,6 +1,6 @@
 # Conclave — Specification
 
-> Status: **FROZEN v1.7** · D1–D13 · 2026-07-10 (v1.7, operator-directed, informed by `AERON_REFERENCE.md` + the legacy consensus evidence: **D7 reframed** — durability is a runtime *knob* on a durable-position watermark, not an architectural fork; Branch B = replication-as-durability is the **presumptive default** (gate-confirmed), parallel to D8's Raft-presumptive. **D8 sharpened** — a Raft library covers only the ~10% safety-critical control core; the data plane is Conclave's regardless and the comparison is made AT the data plane; **openraft DEMOTED** on prior measured evidence (the legacy ripped it out as a performance dog); a **FRESH Aeron-lineage integrated build leads** with Aeron-Cluster the PRIMARY teacher; the **legacy native consensus is a CAUTIONARY reference + test-harvest source, NOT a transplant** (consistent with "code is not carried"). **D13 NEW** — idle strategy = bounded-backoff default, injectable per duty, measured spin-vs-park under CFS quota. **§9 refined** — the log is one artifact viewed many ways; positions are monotonic u64; back-pressure is a non-blocking return code.) · v1.6: D12 cumulative drift envelope · operator sign-off recorded
+> Status: **FROZEN v1.8** · D1–D13 · 2026-07-11 (**v1.8 (2026-07-11):** §10 current-slice advanced S0→L1 — the FIRST product-code rung landed: the Aeron-lineage commit-latch framing ring + the `framed-ring-rt` floor probe + the first REAL cross-layer drift verdict (`diff_cross_layer` / `drift-gate --prior-layer`), `PASS WithinBudget` vs the `inproc-ring-rt` ring floor after the FIND-1-9 measure-first fix (a cached consumer index + a 128-byte `CachePadded` that removed the cross-core traffic a session-1 recording measured as a 2.11× → 1.23× 1M breach); **D12 cumulative disclosure begins** (disclosed at L1). L1 ratified via the operator Ambiguity Sweep (Aeron Option A framing / RT + cross-layer diff / minimal 8-byte header). **v1.7 (2026-07-10), operator-directed, informed by `AERON_REFERENCE.md` + the legacy consensus evidence: **D7 reframed** — durability is a runtime *knob* on a durable-position watermark, not an architectural fork; Branch B = replication-as-durability is the **presumptive default** (gate-confirmed), parallel to D8's Raft-presumptive. **D8 sharpened** — a Raft library covers only the ~10% safety-critical control core; the data plane is Conclave's regardless and the comparison is made AT the data plane; **openraft DEMOTED** on prior measured evidence (the legacy ripped it out as a performance dog); a **FRESH Aeron-lineage integrated build leads** with Aeron-Cluster the PRIMARY teacher; the **legacy native consensus is a CAUTIONARY reference + test-harvest source, NOT a transplant** (consistent with "code is not carried"). **D13 NEW** — idle strategy = bounded-backoff default, injectable per duty, measured spin-vs-park under CFS quota. **§9 refined** — the log is one artifact viewed many ways; positions are monotonic u64; back-pressure is a non-blocking return code.) · v1.6: D12 cumulative drift envelope · operator sign-off recorded
 > Mantra: **get out the way.** The hardware's capability is the target; software's only job is to stay out of its way.
 
 ---
@@ -86,16 +86,28 @@ The eventual core: a replicated log in total order; each node runs a single-thre
 
 ## 10. Scope — current thin vertical slice
 
-**Slice 0 — the ruler + the speed of light.** The drift-gated benchmark harness, proven against a trivial in-process echo, plus the hardware-floor probes.
+**Slice L1 — framing/encode through one ring** (§12 rung 1; the FIRST product-code rung). The
+Aeron-lineage length-word **commit-latch framing ring**, a framed round-trip floor (`framed-ring-rt`)
+measured against the S0.1 ring floor under **D4**, and the first REAL **cross-layer** drift verdict
+with **D12 cumulative disclosure** beginning. Ratified via the operator Ambiguity Sweep: Aeron Option A
+(the commit-latch ring), a framed round-trip + cross-layer diff, a minimal 8-byte header
+`{len, version, typ}`. Consulted `AERON_REFERENCE.md` Log-Buffer §1.3–1.4/§3, Concurrency §1.5–1.6/§3.
 
-Acceptance criteria:
-- **AC1** — an open-loop, CO-corrected, tail-only benchmark harness emitting `{p99, p99.9, p99.99, p99.999, min, max, n}` + a machine-readable line + a `RUN VALID`/`RUN INVALID` validity gate.
-- **AC2** — floor probe: **in-process SPSC ring** round-trip (latency tail + max throughput).
-- **AC3** — floor probe: **UDP loopback** round-trip (latency tail + max pps).
-- **AC4** — floor probe: **durable page-cache write** latency — one page-sized `write()` + **`fdatasync`** (`File::sync_data`; the fastest cloud/container-portable durability barrier for a fixed-size record — per **D11** io_uring is ruled out, per **D9** the std syscall is the standard with no new dependency). Metric `fdatasync-page-write`.
-- **AC5** — floor probe: **same-host IPC / shared-memory** round-trip.
-- **AC6** — the floors recorded as the committed **baseline artifact** the drift gate diffs against, each naming harness + environment + run.
-- **AC7** — negative/validity test: a run that loses a sample or can't sustain the offered rate emits `RUN INVALID` and is unusable as a baseline.
+**Slice 0 (AC1–AC7) — COMPLETE** (the ruler engine + the in-process ring / UDP-loopback /
+`fdatasync-page-write` / `shm-ipc-rt` floors; see PLAN). Its ACs remain the standing floor contract L1
+builds on: **AC1** open-loop CO-corrected tail-only harness (`{p99,p99.9,p99.99,p99.999,min,max,n}` +
+`RUN VALID`/`RUN INVALID`) · **AC2** in-process SPSC ring · **AC3** UDP loopback · **AC4** durable
+page-cache write (`fdatasync`, per D11/D9) · **AC5** same-host shared-memory IPC · **AC6** committed
+baseline artifacts naming harness+environment+run · **AC7** lost-sample/unsustainable ⇒ `RUN INVALID`.
+
+L1 acceptance criteria:
+- **L1-AC1** — the commit-latch framing ring: `try_claim(payload_len)` reserves an 8-aligned frame writing a NEGATIVE latch; `Claim::commit()` release-stores the POSITIVE frame length; `poll` acquire-loads the latch, stops at ≤0, delivers a zero-copy payload borrow for a committed DATA frame, advancing the cursor. Single-writer/single-reader, zero per-op allocation.
+- **L1-AC2** — never wrap a frame: a claim that would straddle the ring end writes a PADDING frame over the remainder (the reader skips it) and places the DATA frame at offset 0; `FRAME_ALIGNMENT == FRAME_HEADER_LEN` guarantees the padding header fits.
+- **L1-AC3** — non-blocking back-pressure: `try_claim` returns `Backpressured` (never blocks) when reserving would lap the unread reader; it never overwrites unread committed data.
+- **L1-AC4** — fail-closed decode: a frame with an unexpected `version`, a `typ` outside {DATA,PADDING}, or a malformed length word is rejected — never delivered as valid DATA (the fail-closed substrate L2/L4 untrusted input flows through).
+- **L1-AC5** — the `framed-ring-rt` floor probe: a real cross-thread framed round-trip through the ring with an identity anti-phantom seam (a corrupting echo ⇒ LostSample), driven by `floor --probe framed`, swept over the grid, recorded as the committed two-stage D10 baseline `bench/baselines/framed-ring-rt.json`.
+- **L1-AC6** — the first real cross-layer drift verdict: `diff_cross_layer` diffs the `framed-ring-rt` candidate against the `inproc-ring-rt` prior layer, GATING on D4 (p99.9 ≤ 2× / throughput ≥ 80%) and DISCLOSING the D12 cumulative factor vs the composed L0 floor (≤3× / ≥½); wired into `just ci` via `drift-gate --prior-layer`. A regressed candidate FAILS; a within-budget one PASSES (not NoBaseline).
+- **L1-AC7** — D12 cumulative disclosure: `bench/baselines/ENVELOPE.md` gains the L1 measured-cumulative section (`framed-ring-rt` per-rate tail + the cumulative factor vs the ring floor).
 
 ## 11. Permanent non-goals (definitional — true NEVER)
 

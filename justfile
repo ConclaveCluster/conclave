@@ -27,6 +27,15 @@ test: check
 # candidate, NOT a skipped check (deleting the D4 comparisons still fails the drift
 # tests). When a prior-layer baseline exists to diff a real candidate against, add
 # `--baseline <path>` to that layer's invocation.
+#
+# L1 CROSS-LAYER (framed layer, SPEC §12 L1, D4/D12): the framed-ring-rt floor is NOT a peer
+# floor — it is the product layer ABOVE the ring, so it is diffed with `--prior-layer <ring>`
+# (NOT the NoBaseline path). This is the FIRST REAL drift verdict the gate renders: `diff_cross_layer`
+# applies D4 (p99.9 <= 2x / throughput >= 80% vs the prior layer) GATING and discloses the D12
+# cumulative factor vs the composed L0 floor. The committed `framed-ring-rt.json` (D10 two-stage
+# recording, FIND-1-9-fixed) passes WithinBudget: 500k 0.92x / 1M 1.23x / 2M 0.94x / throughput 100%.
+# The session-1 pre-fix breach (1M 2.11x, before the cached-consumer-index + CachePadded fix) is
+# preserved at `framed-ring-rt.L1-session1-prefind19-breach.json` for D3 traceability.
 ci: test
     cargo run --quiet -p conclave-bench --bin drift-gate -- \
         --candidate bench/baselines/inproc-ring-rt.json
@@ -36,6 +45,9 @@ ci: test
         --candidate bench/baselines/fdatasync-page-write.json
     cargo run --quiet -p conclave-bench --bin drift-gate -- \
         --candidate bench/baselines/shm-ipc-rt.json
+    cargo run --quiet -p conclave-bench --bin drift-gate -- \
+        --prior-layer bench/baselines/inproc-ring-rt.json \
+        --candidate bench/baselines/framed-ring-rt.json
 
 # Record ONE authoritative floor measurement on an ephemeral, pinned ARM Graviton
 # box (SPEC §8 D10): the dev laptop's tail is not reproducible, so authoritative
@@ -69,6 +81,7 @@ measure-cloud out probe="ring" n="1000000":
 # POSITIONAL (just 1.55 has no `probe=udp` keyword args: that whole token is read as the
 # probe NAME and the guard rejects it), so record each floor with:
 #   ring  floor (AC2):  just record-baseline           # defaults: probe=ring, ring path
+#   framed layer (L1):  just record-baseline framed bench/baselines/framed-ring-rt.json
 #   UDP   floor (AC3):  just record-baseline udp bench/baselines/udp-loopback-rt.json
 #   fsync floor (AC4):  just record-baseline fdatasync bench/baselines/fdatasync-page-write.json
 #   shm   floor (AC5):  just record-baseline shm bench/baselines/shm-ipc-rt.json
@@ -98,10 +111,11 @@ record-baseline $probe="ring" $out="bench/baselines/inproc-ring-rt.json" $n="7" 
     # overwriting another floor's committed baseline.
     case "$probe" in
       ring)      metric_stem="inproc-ring-rt" ;;
+      framed)    metric_stem="framed-ring-rt" ;;
       udp)       metric_stem="udp-loopback-rt" ;;
       fdatasync) metric_stem="fdatasync-page-write" ;;
       shm)       metric_stem="shm-ipc-rt" ;;
-      *) echo "record-baseline: unknown probe $probe (ring|udp|fdatasync|shm)" >&2; exit 2 ;;
+      *) echo "record-baseline: unknown probe $probe (ring|framed|udp|fdatasync|shm)" >&2; exit 2 ;;
     esac
     case "$out" in
       *"$metric_stem"*) : ;;
