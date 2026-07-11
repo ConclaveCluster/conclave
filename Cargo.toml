@@ -4,7 +4,7 @@
 
 [workspace]
 resolver = "2"
-members = ["bench"]
+members = ["bench", "conclave-core"]
 
 [workspace.package]
 edition = "2024"

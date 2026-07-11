@@ -648,6 +648,252 @@ pub fn diff_cross_layer(prior_layer: &RunArtifact, candidate: &RunArtifact) -> C
     }
 }
 
+/// The D12 CUMULATIVE gate's decision for a `(composed_floor, candidate)` pair (SPEC §12 L2, AC8) —
+/// the FIRST D12-GATING verdict. UNLIKE [`diff_cross_layer`] (which diffs a candidate against the
+/// IMMEDIATELY prior layer under D4 and only DISCLOSES D12), this diffs the candidate against the
+/// COMPOSED L0 floor (the ring, `inproc-ring-rt`) under the D12 cumulative envelope, GATING from L2:
+/// per-layer D4 is compounding-blind, so the cumulative factor vs the base floor is its own gate.
+/// Only [`WithinEnvelope`](Self::WithinEnvelope) is a pass. Fail-closed on invalid/disjoint (the same
+/// discipline as [`diff`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CumulativeVerdict {
+    /// The candidate is within the D12 cumulative envelope on every axis (p99 AND p99.9 `<= 3x` the
+    /// floor at each shared rate, throughput `>= 1/2` the floor). Pass. Carries the D12 disclosures.
+    WithinEnvelope {
+        /// The D12 cumulative disclosures vs the composed floor (the `DISCLOSE D12` lines).
+        disclosures: Vec<CumulativeDisclosure>,
+    },
+    /// The candidate breached the D12 cumulative envelope on one or more axes. Fail. Still carries
+    /// the D12 disclosures.
+    OutsideEnvelope {
+        /// The cumulative breaches (per-shared-rate p99/p99.9 and/or throughput).
+        breaches: Vec<CumulativeBreach>,
+        /// The D12 cumulative disclosures vs the composed floor.
+        disclosures: Vec<CumulativeDisclosure>,
+    },
+    /// The candidate is `valid: false` and can never certify a pass. Fail.
+    InvalidCandidate,
+    /// The composed-floor artifact is `valid: false` (a corrupt/unusable baseline). Fail.
+    InvalidFloor,
+    /// Composed floor and candidate share ZERO offered rates — nothing to compare, so a "within
+    /// envelope" would be a silent pass over an empty tail set (fail closed, same as [`diff`]).
+    DisjointGrid {
+        /// The composed-floor metric id.
+        floor: String,
+        /// The candidate metric id.
+        candidate: String,
+    },
+}
+
+/// A single D12 cumulative-envelope breach vs the composed L0 floor, carrying the named metric and
+/// both numbers so the [`report`](CumulativeVerdict::report) can name exactly what exceeded the
+/// envelope.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CumulativeBreach {
+    /// A gated tail percentile (`p99` or `p99_9`) exceeded [`D12_CUMULATIVE_TAIL_MULTIPLE`]× the
+    /// composed floor's at a shared offered rate.
+    Tail {
+        /// The candidate (layer) metric id.
+        metric: String,
+        /// The offered rate (ops/sec) at which the tail exceeded the envelope.
+        offered_ops_per_sec: u64,
+        /// Which gated percentile breached (`"p99"` or `"p99_9"`).
+        percentile: &'static str,
+        /// The composed-floor value at that rate/percentile.
+        floor_ns: u64,
+        /// The candidate value (the breaching value).
+        candidate_ns: u64,
+    },
+    /// The candidate's max sustainable throughput fell below the D12 cumulative throughput floor
+    /// ([`D12_CUMULATIVE_MIN_THROUGHPUT_PERCENT`]% of the composed floor's).
+    Throughput {
+        /// The candidate (layer) metric id.
+        metric: String,
+        /// The composed-floor max throughput, in ops/sec.
+        floor_ops_per_sec: u64,
+        /// The candidate max throughput, in ops/sec.
+        candidate_ops_per_sec: u64,
+    },
+}
+
+impl CumulativeBreach {
+    /// A machine-readable, deterministic description naming the metric and both numbers.
+    fn describe(&self) -> String {
+        match self {
+            CumulativeBreach::Tail {
+                metric,
+                offered_ops_per_sec,
+                percentile,
+                floor_ns,
+                candidate_ns,
+            } => format!(
+                "cumulative_{percentile} metric={metric} offered_ops_per_sec={offered_ops_per_sec} \
+                 floor_ns={floor_ns} candidate_ns={candidate_ns} envelope=<={D12_CUMULATIVE_TAIL_MULTIPLE}x"
+            ),
+            CumulativeBreach::Throughput {
+                metric,
+                floor_ops_per_sec,
+                candidate_ops_per_sec,
+            } => format!(
+                "cumulative_throughput metric={metric} floor_ops_per_sec={floor_ops_per_sec} \
+                 candidate_ops_per_sec={candidate_ops_per_sec} envelope=>={D12_CUMULATIVE_MIN_THROUGHPUT_PERCENT}%"
+            ),
+        }
+    }
+}
+
+impl CumulativeVerdict {
+    /// `true` only for [`WithinEnvelope`](Self::WithinEnvelope) — the D12 envelope holds on every
+    /// axis. The binary's composed-floor exit code is `0` iff BOTH this and the D4 cross-layer
+    /// verdict pass.
+    pub fn is_pass(&self) -> bool {
+        matches!(self, CumulativeVerdict::WithinEnvelope { .. })
+    }
+
+    /// A deterministic, machine-readable one-line D12 gating report. Passes are prefixed `PASS`;
+    /// fails `FAIL`, each naming its reason (a breach names the drifted metric, rate, and numbers).
+    pub fn report(&self) -> String {
+        match self {
+            CumulativeVerdict::WithinEnvelope { .. } => {
+                "PASS D12WithinEnvelope: candidate within the D12 cumulative envelope of the composed floor".to_string()
+            }
+            CumulativeVerdict::InvalidCandidate => {
+                "FAIL InvalidCandidate: candidate valid=false — cannot certify".to_string()
+            }
+            CumulativeVerdict::InvalidFloor => {
+                "FAIL InvalidFloor: composed-floor valid=false — unusable floor".to_string()
+            }
+            CumulativeVerdict::DisjointGrid { floor, candidate } => format!(
+                "FAIL DisjointGrid: composed-floor metric={floor} candidate metric={candidate} share \
+                 zero offered rates — nothing to compare"
+            ),
+            CumulativeVerdict::OutsideEnvelope { breaches, .. } => {
+                let mut report = format!("FAIL D12OutsideEnvelope: {} cumulative breach(es)", breaches.len());
+                for breach in breaches {
+                    report.push_str(" | ");
+                    report.push_str(&breach.describe());
+                }
+                report
+            }
+        }
+    }
+
+    /// The D12 cumulative disclosure lines (the `DISCLOSE D12 cumulative …` lines vs the composed
+    /// floor) — one per shared rate plus one throughput line. Empty for the fail-closed cases
+    /// (invalid/disjoint), where no cumulative factor can be computed.
+    pub fn disclosure_lines(&self) -> Vec<String> {
+        match self {
+            CumulativeVerdict::WithinEnvelope { disclosures }
+            | CumulativeVerdict::OutsideEnvelope { disclosures, .. } => disclosures.iter().map(|d| d.line()).collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Diff a candidate LAYER against the COMPOSED L0 floor under the D12 cumulative envelope (SPEC §12
+/// L2, AC8) — GATING from L2. The candidate's gated tail percentiles (p99 AND p99.9) must stay at or
+/// below [`D12_CUMULATIVE_TAIL_MULTIPLE`]× the composed floor's at each shared offered rate, and its
+/// max throughput at or above [`D12_CUMULATIVE_MIN_THROUGHPUT_PERCENT`]% of the composed floor's —
+/// reusing the EXACT [`within_tail_envelope`] / [`within_throughput_envelope`] integer helpers the L1
+/// disclosure used (D12 was DISCLOSED at L1; the thresholds are unchanged, only the gating flips).
+///
+/// Total (never panics, never errors). Precedence, exactly (the same fail-closed discipline as
+/// [`diff`], minus metric-mismatch — the two artifacts describe DIFFERENT metrics by design):
+/// `InvalidFloor` → `InvalidCandidate` → `DisjointGrid` → the D12 envelope checks → `WithinEnvelope`.
+pub fn diff_cumulative(composed_floor: &RunArtifact, candidate: &RunArtifact) -> CumulativeVerdict {
+    if !composed_floor.valid {
+        return CumulativeVerdict::InvalidFloor;
+    }
+    if !candidate.valid {
+        return CumulativeVerdict::InvalidCandidate;
+    }
+
+    // The offered rates present in BOTH curves — the only rates the cumulative tail can compare.
+    // Ascending order for a deterministic report.
+    let mut shared: Vec<(&CurvePoint, &CurvePoint)> = composed_floor
+        .curve
+        .iter()
+        .filter_map(|floor_point| {
+            candidate
+                .curve
+                .iter()
+                .find(|cand_point| cand_point.offered_ops_per_sec == floor_point.offered_ops_per_sec)
+                .map(|cand_point| (floor_point, cand_point))
+        })
+        .collect();
+    shared.sort_by_key(|(floor_point, _)| floor_point.offered_ops_per_sec);
+
+    // Fail closed on a disjoint grid: no shared rate ⇒ a "within envelope" would be a silent pass
+    // over an empty tail set (same discipline as `diff`).
+    if shared.is_empty() {
+        return CumulativeVerdict::DisjointGrid {
+            floor: composed_floor.metric.clone(),
+            candidate: candidate.metric.clone(),
+        };
+    }
+
+    let mut breaches = Vec::new();
+
+    // Tail half (D12 gates BOTH p99 and p99.9, unlike D4 which gates only p99.9): each gated
+    // percentile must stay within D12_CUMULATIVE_TAIL_MULTIPLE× the composed floor's at every shared rate.
+    for (floor_point, cand_point) in &shared {
+        if !within_tail_envelope(cand_point.p99, floor_point.p99) {
+            breaches.push(CumulativeBreach::Tail {
+                metric: candidate.metric.clone(),
+                offered_ops_per_sec: floor_point.offered_ops_per_sec,
+                percentile: "p99",
+                floor_ns: floor_point.p99,
+                candidate_ns: cand_point.p99,
+            });
+        }
+        if !within_tail_envelope(cand_point.p99_9, floor_point.p99_9) {
+            breaches.push(CumulativeBreach::Tail {
+                metric: candidate.metric.clone(),
+                offered_ops_per_sec: floor_point.offered_ops_per_sec,
+                percentile: "p99_9",
+                floor_ns: floor_point.p99_9,
+                candidate_ns: cand_point.p99_9,
+            });
+        }
+    }
+
+    // Throughput half: candidate max throughput must stay >= 1/2 the composed floor's.
+    if !within_throughput_envelope(
+        candidate.max_throughput_ops_per_sec,
+        composed_floor.max_throughput_ops_per_sec,
+    ) {
+        breaches.push(CumulativeBreach::Throughput {
+            metric: candidate.metric.clone(),
+            floor_ops_per_sec: composed_floor.max_throughput_ops_per_sec,
+            candidate_ops_per_sec: candidate.max_throughput_ops_per_sec,
+        });
+    }
+
+    // The DISCLOSE D12 cumulative lines (per shared rate + throughput), emitted regardless of verdict.
+    let mut disclosures: Vec<CumulativeDisclosure> = shared
+        .iter()
+        .map(|(floor_point, cand_point)| CumulativeDisclosure::Tail {
+            metric: candidate.metric.clone(),
+            offered_ops_per_sec: floor_point.offered_ops_per_sec,
+            prior_p99_ns: floor_point.p99,
+            candidate_p99_ns: cand_point.p99,
+            prior_p99_9_ns: floor_point.p99_9,
+            candidate_p99_9_ns: cand_point.p99_9,
+        })
+        .collect();
+    disclosures.push(CumulativeDisclosure::Throughput {
+        metric: candidate.metric.clone(),
+        prior_ops_per_sec: composed_floor.max_throughput_ops_per_sec,
+        candidate_ops_per_sec: candidate.max_throughput_ops_per_sec,
+    });
+
+    if breaches.is_empty() {
+        CumulativeVerdict::WithinEnvelope { disclosures }
+    } else {
+        CumulativeVerdict::OutsideEnvelope { breaches, disclosures }
+    }
+}
+
 /// Reduce N independent runs to one committed baseline (SPEC §8 D10, the median-of-N
 /// reducer): for each offered rate SUSTAINED (present in the curve) by EVERY run, keep
 /// the whole `CurvePoint` from the run whose p99.9 at that rate is the upper-median

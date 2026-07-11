@@ -17,8 +17,10 @@
 //! (`--probe fdatasync`, SPEC §10 AC4), and the same-host shared-memory IPC round-trip
 //! (`--probe shm`, SPEC §10 AC5). L1 adds the first PRODUCT-code probe: the framed round-trip
 //! through the commit-latch ring (`--probe framed`, SPEC §12 L1), diffed cross-layer against the
-//! ring floor. Each dispatches to its concrete probe type and grid — the generic [`run_probe`] is
-//! monomorphized per probe, no trait object.
+//! ring floor. L2 adds the log/apply/respond round-trip through the node composition root
+//! (`--probe log [--idle spin|backoff]`, SPEC §12 L2), diffed cross-layer against the framed prior
+//! layer AND (D12 GATING) the composed ring floor. Each dispatches to its concrete probe type and
+//! grid — the generic [`run_probe`] is monomorphized per probe, no trait object.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -30,9 +32,11 @@ use conclave_bench::fmt::render_curve_table;
 use conclave_bench::harness::run_probe;
 use conclave_bench::probes::fdatasync::{FDATASYNC_OFFERED_RATES_OPS_PER_SEC, FdatasyncProbe};
 use conclave_bench::probes::framed::{FRAMED_OFFERED_RATES_OPS_PER_SEC, FramedRingProbe};
+use conclave_bench::probes::log_apply::{LOG_OFFERED_RATES_OPS_PER_SEC, LogApplyProbe, log_capacity_for_sweep};
 use conclave_bench::probes::ring::{RING_OFFERED_RATES_OPS_PER_SEC, RingProbe};
 use conclave_bench::probes::shm::{SHM_OFFERED_RATES_OPS_PER_SEC, ShmProbe};
 use conclave_bench::probes::udp::{UDP_OFFERED_RATES_OPS_PER_SEC, UdpProbe};
+use conclave_core::idle::IdleStrategy;
 
 /// DEFAULT unrecorded round-trips fired before each rate is measured — warms caches and
 /// the echo peer so the recorded curve reflects steady state, not thread-startup cost.
@@ -56,8 +60,8 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("floor: {message}");
             eprintln!(
-                "usage: floor --probe <ring|framed|udp|fdatasync|shm> --out <path> --n <N> [--warmup <N>] \
-                 [--scratch-dir <path>] --env-note <s> --run <id>"
+                "usage: floor --probe <ring|framed|log|udp|fdatasync|shm> --out <path> --n <N> [--warmup <N>] \
+                 [--idle <spin|backoff>] [--scratch-dir <path>] --env-note <s> --run <id>"
             );
             return ExitCode::FAILURE;
         }
@@ -95,6 +99,25 @@ fn main() -> ExitCode {
                 cli.warmup,
                 provenance,
             )
+        }
+        "log" => {
+            // The L2 product-code probe: a log/apply/respond round-trip through the node composition
+            // root (SPEC §12 L2). The `--idle` flag injects the node's idle strategy — `spin`
+            // (BusySpin) records the committed gated baseline (regime-matched to framed's spinning
+            // echo), `backoff` records the disclosed non-gating Backoff sweep for ENVELOPE.md.
+            let idle = match cli.idle.as_str() {
+                "spin" => IdleStrategy::BusySpin,
+                "backoff" => IdleStrategy::backoff(),
+                other => {
+                    eprintln!("floor: unknown --idle {other:?} (log accepts `spin` or `backoff`)");
+                    return ExitCode::FAILURE;
+                }
+            };
+            // Size the retained (never-wrapping) log to the WHOLE workload (Step-1.5): the sweep
+            // fires millions of round-trips, each a 24-byte append, so the log must hold every one.
+            let log_capacity = log_capacity_for_sweep(LOG_OFFERED_RATES_OPS_PER_SEC, cli.n, cli.warmup);
+            let mut probe = LogApplyProbe::with_log_capacity_and_idle(log_capacity, idle);
+            run_probe(&mut probe, LOG_OFFERED_RATES_OPS_PER_SEC, cli.n, cli.warmup, provenance)
         }
         "udp" => {
             let mut probe = match UdpProbe::new() {
@@ -145,7 +168,7 @@ fn main() -> ExitCode {
         }
         other => {
             eprintln!(
-                "floor: unknown probe {other:?} (floor provides `ring`, `framed`, `udp`, `fdatasync`, and `shm`)"
+                "floor: unknown probe {other:?} (floor provides `ring`, `framed`, `log`, `udp`, `fdatasync`, and `shm`)"
             );
             return ExitCode::FAILURE;
         }
@@ -202,24 +225,29 @@ struct Cli {
     /// Scratch directory for the `fdatasync` probe. OPTIONAL; `None` ⇒ the probe's durable
     /// default (`/var/tmp`). Read only by the fdatasync arm; ring/udp ignore it.
     scratch_dir: Option<PathBuf>,
+    /// Node idle strategy for the `log` probe (`spin` | `backoff`). OPTIONAL; defaults to `spin`
+    /// (the committed baseline regime). Read only by the log arm; the other probes ignore it.
+    idle: String,
     env_note: String,
     run: String,
 }
 
 impl Cli {
-    /// Parse `--probe <s> --out <path> --n <N> [--warmup <N>] [--scratch-dir <path>]
-    /// --env-note <s> --run <id>`. Every flag except `--warmup`/`--scratch-dir` is
-    /// required; a missing required flag or any missing value is a hard error (no defaults,
-    /// no stubs). `--warmup` is OPTIONAL and defaults to [`WARMUP`] when absent, so callers
-    /// that never pass it (ring/udp, the D10 recording) are byte-identical to before the
-    /// flag existed. `--scratch-dir` is OPTIONAL and only meaningful for the fdatasync
-    /// probe (absent ⇒ its durable `/var/tmp` default).
+    /// Parse `--probe <s> --out <path> --n <N> [--warmup <N>] [--idle <spin|backoff>]
+    /// [--scratch-dir <path>] --env-note <s> --run <id>`. Every flag except
+    /// `--warmup`/`--idle`/`--scratch-dir` is required; a missing required flag or any missing
+    /// value is a hard error (no defaults, no stubs). `--warmup` is OPTIONAL and defaults to
+    /// [`WARMUP`] when absent, so callers that never pass it (ring/udp, the D10 recording) are
+    /// byte-identical to before the flag existed. `--idle` is OPTIONAL, defaults to `spin`, and is
+    /// only meaningful for the `log` probe (the committed baseline regime). `--scratch-dir` is
+    /// OPTIONAL and only meaningful for the fdatasync probe (absent ⇒ its durable `/var/tmp` default).
     fn parse(args: &[String]) -> Result<Cli, String> {
         let mut probe = None;
         let mut out = None;
         let mut n = None;
         let mut warmup = None;
         let mut scratch_dir = None;
+        let mut idle = None;
         let mut env_note = None;
         let mut run = None;
 
@@ -244,6 +272,7 @@ impl Cli {
                     )
                 }
                 "--scratch-dir" => scratch_dir = Some(PathBuf::from(take_value(args, index, flag)?)),
+                "--idle" => idle = Some(take_value(args, index, flag)?),
                 "--env-note" => env_note = Some(take_value(args, index, flag)?),
                 "--run" => run = Some(take_value(args, index, flag)?),
                 other => return Err(format!("unexpected argument: {other}")),
@@ -257,6 +286,7 @@ impl Cli {
             n: n.ok_or("--n <N> is required")?,
             warmup: warmup.unwrap_or(WARMUP),
             scratch_dir,
+            idle: idle.unwrap_or_else(|| "spin".to_string()),
             env_note: env_note.ok_or("--env-note <s> is required")?,
             run: run.ok_or("--run <id> is required")?,
         })

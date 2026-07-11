@@ -8,10 +8,11 @@
 > fabricated numbers); cells that cannot yet be honest say so (**TBM** = to be
 > measured; **n-limited** = the sample count cannot support the percentile).
 >
-> Revision: v2 (L1 framing layer + the FIRST measured cumulative; 2026-07-11).
+> Revision: v3 (L2 log/apply layer + the FIRST D12-GATING cumulative; 2026-07-11).
 > Source baselines: `inproc-ring-rt.json` · `udp-loopback-rt.json` ·
-> `fdatasync-page-write.json` · `shm-ipc-rt.json` · **`framed-ring-rt.json` (L1)**
-> (all D10 two-stage N×M median-of-medians, c7g.xlarge, linux/aarch64).
+> `fdatasync-page-write.json` · `shm-ipc-rt.json` · **`framed-ring-rt.json` (L1)** ·
+> **`log-apply-rt.json` (L2)** (all D10 two-stage N×M
+> median-of-medians, c7g.xlarge, linux/aarch64).
 
 ## 1. The committed floors (per-rate tail, D10 environment)
 
@@ -94,6 +95,77 @@ isolation, the rtrb `cached_head` design) collapsed the 1M **across-box** spread
 (1644–49183 → 716–2217 ns; the within-box-0 spread likewise fell to 2.3×) and brought 1M to
 1.23× — proving the breach was the removable cross-core traffic, not irreducible CFS-lottery noise.
 Session-1 pre-fix evidence: `bench/baselines/framed-ring-rt.L1-session1-prefind19-breach.json`.
+
+## 1c. The L2 log/apply layer — the FIRST D12-GATING cumulative verdict (MEASURED)
+
+**Log/apply/respond round-trip through the node composition root** (`log-apply-rt`: framing ring +
+append-only position-indexed log + register-file apply; n=10⁶/point, BusySpin, max sustainable
+**2M rt/s**). Committed D10 two-stage N=7×M=3 median-of-medians
+(`bench/baselines/log-apply-rt.json`, c7g.xlarge, linux/aarch64):
+
+| offered rt/s | p99 | p99.9 | p99.99 | p99.999 |
+|---|---|---|---|---|
+| 500k | 587 ns | 682 ns | 2.88 µs | 8.30 µs |
+| 1M | 504 ns | 1.38 µs | 3.52 µs | 10.2 µs |
+| 1.6M | 493 ns | 1.65 µs | 4.10 µs | 9.95 µs |
+| 1.8M | 512 ns | 2.03 µs | 28.3 µs † | 46.3 µs † |
+| 2M | 488 ns | 2.49 µs | 5.91 µs | 8.82 µs |
+
+**D4 (GATING, vs the `framed-ring-rt` prior layer): `PASS WithinBudget`.** p99.9 ratios (log/framed):
+500k **0.81×** · 1M **0.90×** · 1.6M **1.04×** · 1.8M **1.05×** · 2M **1.15×** (all ≤ 2×); throughput
+**100%** of framed's 2M (≥ 80%). The log/apply layer gets out of the framed ring's way — *faster* than
+framed at 500k/1M (the 16-byte append memcpy + decode + register apply is sub-noise; the median landed
+log below framed there), a small +cost at 2M where the append shows, well within budget. (These D4
+per-rate ratios are recorded here because at L2 the `--composed-floor` path prints the D12-vs-ring
+factors, not the D4-vs-framed ratios — drift NOTE-3.)
+
+**D12 (NOW GATING, vs the composed L0 `inproc-ring-rt` floor): `PASS D12WithinEnvelope` — the FIRST
+GATING cumulative verdict** (disclosed at L1, gates from L2). Shared rates 500k/1M/2M (the ring grid):
+
+| axis | envelope | 500k | 1M | 2M | verdict |
+|---|---|---|---|---|---|
+| p99 (cumulative vs ring) | ≤ 3× | 1.38× | 1.18× | 1.03× | ✅ within |
+| p99.9 (cumulative vs ring) | ≤ 3× | 0.75× | 1.11× | 1.09× | ✅ within |
+| throughput | ≥ ½ | — | — | 100% | ✅ within |
+
+Wired into `just ci`: `drift-gate --prior-layer framed-ring-rt --composed-floor inproc-ring-rt
+--candidate log-apply-rt` → exit 0 (both diffs pass). Worst cumulative factor 1.38× vs the ≤3×
+ceiling — ample compounding headroom entering L3.
+
+**† Extreme-tail note (drift NOTE-1; p99.99+ is DISCLOSED, not gated).** The 1.8M p99.99/p99.999
+(28.3/46.3 µs) sit above their 1.6M/2M neighbours. This is the **retained-log streaming signature** the
+drift review pre-registered: the floor streams forward through the ~168 MB non-wrapping retained log
+(≈1 TLB miss per new 4 KB page, ~every 170 round-trips; a cold-line RFO per new cache line) where
+framed reuses a hot 1 KB wrapping ring — plus residual D10 placement noise at that rate (box-0's 1.8M
+run drew a 3.77 ms p99.9 outlier the two-stage median correctly rejected). It is *essential*, not a
+regression (inherent to "retained log + no truncation"); the production answer is **L8 snapshot +
+truncation** (a written forward obligation). The gated p99/p99.9 are unaffected.
+
+**Measure-first note:** the drift review PREDICTED a comfortable pass (unlike L1's predicted 1M breach),
+because the log is node-thread-local (a plain `Vec<u8>`, no atomics) so L2 adds **zero new cross-core
+cache lines** over L1 — the FIND-1-9 lesson generalized. The D10 recording confirmed the prediction.
+
+**Disclosed (non-gating) Backoff sweep** — the D13 spin-vs-park delta (`floor --probe log --idle
+backoff`; product default = Backoff, committed gated baseline = BusySpin, regime-matched to framed's
+spinning echo). Single D10 box, median-of-3, disclosed; informational (no tail budget). On the quiet
+pinned box the node is rarely idle during a sustained one-in-flight round-trip, so this discloses only
+the small **park-wake** cost — the CFS-quota *throttle* delta that is D13's real point is the **L3
+containerized characterization** (a written PLAN obligation), not measurable on a dedicated box.
+
+| offered rt/s | BusySpin p99.9 (committed) | Backoff p99.9 (disclosed) | park-wake delta |
+|---|---|---|---|
+| 500k | 682 ns | 1.95 µs | +1.27 µs |
+| 1M | 1.38 µs | 2.69 µs | +1.31 µs |
+| 2M | 2.49 µs | 4.87 µs | +2.38 µs |
+
+Backoff sustains the full band (2M rt/s, valid) but carries a **+1.3–2.4 µs p99.9 park-wake cost**: even
+a one-in-flight round-trip leaves the node briefly idle between the driver's receive and its next send,
+so the ladder occasionally parks and the next op pays the `nanosleep` wake — a cost BusySpin (pure
+`spin_loop`) never incurs. This is precisely why the *committed gated* baseline is BusySpin (regime-
+matched to framed, no park contamination in the D4/D12 diff), while the *product default* stays Backoff
+(a quiet-box +µs is a good trade against a busy-spin being CFS-throttled into ms-stalls under a
+container quota — the inverse tradeoff L3's containerized characterization measures). Disclosed
+evidence: `bench/baselines/log-apply-rt.L2-backoff-disclosed.json` (single D10 box, median-of-3).
 
 ## 2. The composition model (3-node leader-based replicated commit)
 

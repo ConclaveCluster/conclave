@@ -1,6 +1,6 @@
 //! The framed round-trip floor probe (SPEC §12 rung L1, metric `framed-ring-rt`).
 //!
-//! This measures a framed round-trip THROUGH THE COMMIT-LATCH RING ([`crate::framing`]) — the
+//! This measures a framed round-trip THROUGH THE COMMIT-LATCH RING ([`conclave_core::framing`]) — the
 //! L1 product code — so the cross-layer drift gate can diff *(our commit-latch ring + frame
 //! codec)* against the raw `rtrb` ring floor (`inproc-ring-rt`, S0.1) under D4. It mirrors the
 //! S0.1 ring RT shape: two framing rings (request + response) plus a real echo THREAD.
@@ -39,7 +39,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::framing::{ClaimError, DecodeError, FrameReader, FrameRing, FrameWriter};
+use conclave_core::framing::{ClaimError, DecodeError, FrameReader, FrameRing, FrameWriter};
+
 use crate::harness::{Probe, ProbeError};
 
 /// The metric id this probe records under — the artifact `metric`, the drift baseline filename

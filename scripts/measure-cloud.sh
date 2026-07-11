@@ -39,7 +39,7 @@ ITYPE="${CONCLAVE_BENCH_ITYPE:-c7g.xlarge}"
 PIN="${CONCLAVE_BENCH_PIN:-2,3}"
 TARGET="aarch64-unknown-linux-musl"
 
-PROBE="ring"; OUT=""; N="1000000"; RUN="cloud-$(date +%Y%m%dT%H%M%S)"; RUNS="1"; KEEP=0
+PROBE="ring"; OUT=""; N="1000000"; RUN="cloud-$(date +%Y%m%dT%H%M%S)"; RUNS="1"; KEEP=0; IDLE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --probe) PROBE="$2"; shift 2 ;;
@@ -47,6 +47,10 @@ while [ $# -gt 0 ]; do
     --n) N="$2"; shift 2 ;;
     --run) RUN="$2"; shift 2 ;;
     --runs) RUNS="$2"; shift 2 ;;
+    # OPTIONAL, `log` probe only: the injected duty idle strategy (SPEC §12 L2, D13). Empty
+    # (default) ⇒ no --idle flag reaches floor ⇒ the committed BusySpin baseline path, byte-
+    # identical for every other probe. `backoff` records the disclosed (non-gating) sweep.
+    --idle) IDLE="$2"; shift 2 ;;
     --keep) KEEP=1; shift ;;
     --destroy) # fully remove a previously --kept instance and exit
       aws ec2 terminate-instances --instance-ids "$2" --region "$REGION" >/dev/null
@@ -61,6 +65,7 @@ done
 [[ "$PROBE" =~ ^[a-z][a-z0-9-]*$ ]] || { echo "error: invalid --probe (allowlist [a-z0-9-])" >&2; exit 2; }
 [[ "$N" =~ ^[0-9]+$ ]]              || { echo "error: invalid --n (digits only)" >&2; exit 2; }
 [[ "$RUNS" =~ ^[1-9][0-9]*$ ]]     || { echo "error: invalid --runs (positive integer)" >&2; exit 2; }
+[[ -z "$IDLE" || "$IDLE" =~ ^(spin|backoff)$ ]] || { echo "error: invalid --idle (spin|backoff, or empty)" >&2; exit 2; }
 [[ "$PIN" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "error: invalid pin (comma-separated cpu ids)" >&2; exit 2; }
 
 # ---- guaranteed teardown (armed BEFORE any temp file or cloud resource exists) ----
@@ -206,10 +211,13 @@ q_env="$(printf %q "$ENVNOTE")"; q_run="$(printf %q "$RUN")"; q_runs="$(printf %
 # remote script adds `--scratch-dir` to floor only when it is non-empty, so ring/udp
 # invocations stay byte-identical.
 q_scratch="$(printf %q "$SCRATCH_DIR")"
+# The idle strategy (empty for every probe but a `log --idle backoff` disclosed sweep) is an
+# 8th positional; the remote adds `--idle` to floor only when non-empty ⇒ byte-identical otherwise.
+q_idle="$(printf %q "$IDLE")"
 ssh -T "${SSH_OPTS[@]}" -i "$KEY_FILE" "ec2-user@$PUBDNS" \
-  "bash -s -- $q_probe $q_n $q_pin $q_env $q_run $q_runs $q_scratch" <<'REMOTE'
+  "bash -s -- $q_probe $q_n $q_pin $q_env $q_run $q_runs $q_scratch $q_idle" <<'REMOTE'
 set -euo pipefail
-probe="$1"; n="$2"; pin="$3"; envnote="$4"; run="$5"; runs="$6"; scratchdir="$7"
+probe="$1"; n="$2"; pin="$3"; envnote="$4"; run="$5"; runs="$6"; scratchdir="$7"; idle="${8:-}"
 chmod +x floor
 # shm ONLY: the echo peer was shipped next to floor; make it executable too (scp does not
 # preserve the +x bit). Every other probe skips this ⇒ byte-identical.
@@ -219,15 +227,19 @@ cloud-init status --wait >/dev/null 2>&1 || true
 # pass an empty scratchdir ⇒ no extra flag ⇒ byte-identical to before.
 scratch_args=()
 [ -n "$scratchdir" ] && scratch_args=(--scratch-dir "$scratchdir")
+# idle_args is empty for every committed baseline (⇒ floor's default BusySpin); a `log --idle
+# backoff` disclosed sweep adds `--idle backoff`. Empty ⇒ byte-identical to before this flag.
+idle_args=()
+[ -n "$idle" ] && idle_args=(--idle "$idle")
 # Full discarded warmup sweep (same --n): drain boot noise, warm caches, settle frequency.
-taskset -c "$pin" ./floor --probe "$probe" "${scratch_args[@]}" --out /tmp/warmup.json --n "$n" --env-note warmup --run warmup >/dev/null 2>&1 || true
+taskset -c "$pin" ./floor --probe "$probe" "${scratch_args[@]}" "${idle_args[@]}" --out /tmp/warmup.json --n "$n" --env-note warmup --run warmup >/dev/null 2>&1 || true
 if [ "$runs" -eq 1 ]; then
   # Single recorded run — byte-identical to the pre-`--runs` behaviour.
-  taskset -c "$pin" ./floor --probe "$probe" "${scratch_args[@]}" --out /tmp/measure.json --n "$n" --env-note "$envnote" --run "$run"
+  taskset -c "$pin" ./floor --probe "$probe" "${scratch_args[@]}" "${idle_args[@]}" --out /tmp/measure.json --n "$n" --env-note "$envnote" --run "$run"
 else
   # $runs back-to-back recorded runs on the same settled box (distinct run ids).
   for j in $(seq 1 "$runs"); do
-    taskset -c "$pin" ./floor --probe "$probe" "${scratch_args[@]}" --out "/tmp/measure-$j.json" --n "$n" --env-note "$envnote" --run "${run}-r$j"
+    taskset -c "$pin" ./floor --probe "$probe" "${scratch_args[@]}" "${idle_args[@]}" --out "/tmp/measure-$j.json" --n "$n" --env-note "$envnote" --run "${run}-r$j"
   done
 fi
 REMOTE

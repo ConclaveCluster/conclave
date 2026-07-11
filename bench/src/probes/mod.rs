@@ -6,10 +6,13 @@
 //! floor ([`fdatasync`], SPEC §10 AC4); S0.4 lands the same-host shared-memory IPC floor
 //! ([`shm`], SPEC §10 AC5) — the last S0 hardware floor. L1 lands the first PRODUCT-code
 //! probe: the framed round-trip through the commit-latch ring ([`framed`], SPEC §12 L1),
-//! diffed cross-layer against the ring floor.
+//! diffed cross-layer against the ring floor. L2 lands the log/apply/respond round-trip through
+//! the node composition root ([`log_apply`], SPEC §12 L2), diffed cross-layer against the framed
+//! prior layer AND (D12 GATING) the composed ring floor.
 
 pub mod fdatasync;
 pub mod framed;
+pub mod log_apply;
 pub mod ring;
 pub mod shm;
 pub mod udp;

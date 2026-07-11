@@ -1,0 +1,13 @@
+[package]
+name = "conclave-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+# The deterministic runtime core (SPEC §12 rung L2). Pure std by construction (design §13,
+# D9): the shared frame format, the commit-latch framing ring (lifted from the L1 bench
+# crate), the append-only log, the register-file state machine, the idle strategy, and the
+# node duty-cycle runner are all standard library only — the register file is `[u64; 8]`, so
+# no dependency exists (adding one would be speculative, SPEC §11).
+[dependencies]

@@ -2,7 +2,7 @@
 //! what a `FrameReader::poll` handler actually receives (version, typ, payload bytes),
 //! and whether `FrameWriter::try_claim` succeeds or is back-pressured.
 //!
-//! These drive the REAL production framing primitive (`conclave_bench::framing`, the
+//! These drive the REAL production framing primitive (`conclave_core::framing`, the
 //! same module `FramedRingProbe` and `floor --probe framed` build on) directly. Every
 //! assertion is on an outside-observable effect — the exact payload bytes delivered to
 //! the poll handler, the DATA/PADDING/version fields it is handed, the count of frames
@@ -11,7 +11,7 @@
 //! three-state latch, the never-wrap rule, the back-pressure return, or the fail-closed
 //! decode is caught by the byte-level deliveries here.
 //!
-//! INTENDED RED (does not compile until Step 3 lands `conclave_bench::framing`):
+//! INTENDED RED (does not compile until Step 3 lands `conclave_core::framing`):
 //!  * `FrameRing::with_capacity(cap_pow2) -> (FrameWriter, FrameReader)`
 //!  * `FrameWriter::try_claim(payload_len) -> Result<Claim, _>` (Ok on space, an Err
 //!    when reserving would lap the unread reader — the non-blocking back-pressure return)
@@ -29,7 +29,7 @@
 //! header + 8-byte frame alignment; `FRAME_VERSION = 1`; typ `DATA = 1`, `PADDING = 2`;
 //! the first word is the commit latch (0 empty / <0 claimed / >0 committed).
 
-use conclave_bench::framing::{ClaimError, FrameReader, FrameRing};
+use conclave_core::framing::{ClaimError, FrameReader, FrameRing};
 
 /// `FRAME_VERSION` for L1 (design §2.1). A literal (not an imported const) so the test
 /// does not couple to the const's name; the value is design-pinned for this slice.

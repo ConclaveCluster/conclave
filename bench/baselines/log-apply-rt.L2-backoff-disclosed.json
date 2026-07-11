@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "metric": "log-apply-rt",
+  "unit": "ns",
+  "valid": true,
+  "provenance": {
+    "harness": "conclave-bench floor open-loop CO-corrected probe",
+    "environment": "c7g.xlarge/AL2023 6.1.176-221.360.amzn2023.aarch64/taskset2,3 / linux aarch64 / p99_9-spread[500000:1833-2605 1000000:1957-2811 1600000:3019-351743 1800000:3623-4115 2000000:4263-5875] / p99_9-spread[500000:1951-1951 1000000:2685-2685 1600000:3403-3403 1800000:3659-3659 2000000:4871-4871]",
+    "run": "median-of-1 / median-of-3 / l2-backoff-disclosed-r1"
+  },
+  "max_throughput_ops_per_sec": 2000000,
+  "curve": [
+    {
+      "offered_ops_per_sec": 500000,
+      "n": 1000000,
+      "min": 230,
+      "p99": 1025,
+      "p99_9": 1951,
+      "p99_99": 5403,
+      "p99_999": 49151,
+      "max": 64159
+    },
+    {
+      "offered_ops_per_sec": 1000000,
+      "n": 1000000,
+      "min": 225,
+      "p99": 1001,
+      "p99_9": 2685,
+      "p99_99": 4895,
+      "p99_999": 9375,
+      "max": 11887
+    },
+    {
+      "offered_ops_per_sec": 1600000,
+      "n": 1000000,
+      "min": 206,
+      "p99": 1063,
+      "p99_9": 3403,
+      "p99_99": 5835,
+      "p99_999": 8767,
+      "max": 9263
+    },
+    {
+      "offered_ops_per_sec": 1800000,
+      "n": 1000000,
+      "min": 207,
+      "p99": 1198,
+      "p99_9": 3659,
+      "p99_99": 6859,
+      "p99_999": 9615,
+      "max": 10327
+    },
+    {
+      "offered_ops_per_sec": 2000000,
+      "n": 1000000,
+      "min": 205,
+      "p99": 2105,
+      "p99_9": 4871,
+      "p99_99": 8823,
+      "p99_999": 12831,
+      "max": 13359
+    }
+  ]
+}

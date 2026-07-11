@@ -1,6 +1,7 @@
 //! The Aeron-lineage commit-latch framing ring (SPEC §12 rung L1, §9 the-log-is-one-artifact).
 //!
-//! This is the FIRST product-code rung: a single-writer / single-reader byte ring whose
+//! This is the FIRST product-code primitive (lifted verbatim into `conclave-core` at L2, its
+//! first runtime consumer — obligation (i)): a single-writer / single-reader byte ring whose
 //! per-frame first word is an `AtomicI32` **commit latch** — the entire producer↔consumer
 //! visibility protocol (Aeron `LogBufferDescriptor` length-word lineage). A writer
 //! [`try_claim`](FrameWriter::try_claim)s an 8-aligned frame (release-storing a NEGATIVE
@@ -8,6 +9,9 @@
 //! it (release-storing the POSITIVE frame length). A reader [`poll`](FrameReader::poll)s: it
 //! acquire-loads the latch at its read cursor, stops at `<= 0` (empty or claimed-in-flight),
 //! and delivers a zero-copy payload borrow for a committed DATA frame.
+//!
+//! The shared frame FORMAT (header layout, constants, alignment) lives in [`crate::frame`]; this
+//! module is the ring's realization of it (the log is the other, over a single-thread buffer).
 //!
 //! # Why L1 measures this
 //!
@@ -53,8 +57,9 @@
 //! # Shared-buffer safety contract (design §2.4, the unsafe)
 //!
 //! The byte region is shared between the writer thread and the reader thread and accessed via
-//! raw pointers (Aeron `UnsafeBuffer` analogue; in-repo precedent: [`crate::probes::shm`]'s
-//! cross-process mmap + atomics). The safety argument, discharged at each `unsafe` site:
+//! raw pointers (Aeron `UnsafeBuffer` analogue; the same cross-region mmap + atomics pattern the
+//! `conclave-bench` `probes::shm` floor uses cross-process). The safety argument, discharged at
+//! each `unsafe` site:
 //!  * Exactly one writer ([`FrameWriter`], `&mut`) and one reader ([`FrameReader`], `&mut`) — the
 //!    split handles enforce it; [`Shared`]'s `unsafe impl Send + Sync` is justified by that
 //!    contract plus the latch protocol.
@@ -80,37 +85,9 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
-/// The frame version L1 stamps and validates (design §2.1). A frame whose `version` field is
-/// not this is rejected fail-closed by [`FrameReader::poll`] (AC4) — the wire-format-migration
-/// seam with a real L1 reader.
-pub const FRAME_VERSION: u8 = 1;
-
-/// Frame type: an application DATA frame (delivered to the poll handler).
-pub const TYP_DATA: u8 = 1;
-
-/// Frame type: a PADDING frame written over an end-of-ring remainder so a DATA frame never wraps
-/// (INV-NOWRAPFRAME). The reader skips it (advancing the cursor) and never delivers it.
-pub const TYP_PADDING: u8 = 2;
-
-/// The fixed 8-byte frame header, and the frame alignment (Aeron invariant
-/// `HEADER_LEN == ALIGNMENT` ⇒ an end-of-ring remainder always fits at least one padding header).
-/// Layout: `len: i32` @0 (the commit latch), `version: u8` @4, `typ: u8` @5, `_pad: [u8;2]` @6.
-pub const FRAME_HEADER_LEN: usize = 8;
-
-/// Frame alignment in bytes (== [`FRAME_HEADER_LEN`]): every frame occupies an 8-byte multiple, so
-/// each frame's latch offset is 8-aligned (hence the [`AtomicI32`] is 4-aligned, sound).
-pub const FRAME_ALIGNMENT: usize = 8;
-
-/// Byte offset of the `version` field within the header.
-const VERSION_OFFSET: usize = 4;
-/// Byte offset of the `typ` field within the header.
-const TYP_OFFSET: usize = 5;
-
-/// Round `value` up to the next multiple of `alignment` (a power of two). Const so the frame math
-/// folds at compile time.
-const fn align_up(value: usize, alignment: usize) -> usize {
-    (value + alignment - 1) & !(alignment - 1)
-}
+use crate::frame::{
+    FRAME_ALIGNMENT, FRAME_HEADER_LEN, FRAME_VERSION, TYP_DATA, TYP_OFFSET, TYP_PADDING, VERSION_OFFSET, align_up,
+};
 
 /// Why a [`FrameWriter::try_claim`] could not reserve a frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,7 +327,7 @@ impl FrameWriter {
         self.try_claim_with_header(payload_len, FRAME_VERSION, TYP_DATA)
     }
 
-    /// TEST SEAM (a real `pub fn`, analogous to [`crate::probes::ring::RingProbe::with_echo_transform`]):
+    /// TEST SEAM (a real `pub fn`, analogous to `conclave-bench`'s `RingProbe::with_echo_transform`):
     /// reserve a DATA-shaped frame stamping a CHOSEN `version`/`typ` into the header, so the
     /// fail-closed decode (AC4) can be exercised through the real [`FrameReader::poll`] path. The
     /// clean [`try_claim`](FrameWriter::try_claim) always writes the valid `version = FRAME_VERSION`
@@ -367,10 +344,10 @@ impl FrameWriter {
         // capacity` — now computed without the overflow. Substrate fail-closed discipline (S0.3
         // `O_EXCL` / S0.4 `O_NOFOLLOW`).
         //
-        // L2/L4 obligation: when frame sizes become data-derived (an untrusted L2 record / L4 peer
-        // frame), keep a max-frame bound here (Aeron termLength/8 lineage) so a frame that cannot
-        // fit even after a fresh wrap returns this terminal `FrameTooLarge`, never an eternal
-        // `Backpressured` livelock on an impossible claim.
+        // L3 obligation: when frame sizes become data-derived (a variable-length L3 client frame),
+        // keep a max-frame bound here (Aeron termLength/8 lineage) so a frame that cannot fit even
+        // after a fresh wrap returns this terminal `FrameTooLarge`, never an eternal `Backpressured`
+        // livelock on an impossible claim. (L2 frames are fixed 16/8-byte constants that always fit.)
         if payload_len > capacity - FRAME_HEADER_LEN {
             return Err(ClaimError::FrameTooLarge {
                 frame_len: payload_len.saturating_add(FRAME_HEADER_LEN),
@@ -475,13 +452,15 @@ impl FrameWriter {
 /// An outstanding frame reservation borrowing the ring's payload bytes (design §2.3). The `&mut`
 /// borrow on the [`FrameWriter`] keeps at most one claim in flight (INV-SW). Writing the payload
 /// then [`commit`](Claim::commit)ting publishes the frame; dropping without committing leaves the
-/// frame claimed (latch `< 0`) — L1's cadence always commits.
+/// frame claimed (latch `< 0`) — L1/L2's cadence always commits.
 ///
-/// L2/L4 obligation: [`Claim`] has no `Drop`-abort, so a dropped-uncommitted claim wedges the ring
-/// (the offset stays `< 0` forever and the reader stops there). L1's cadence always commits, but L2
-/// (a fallible encode into a claim that may bail) needs a `Drop`-abort — rewrite the reservation as
-/// a PADDING frame, an Aeron `TermUnblocker`-style repair — so a bailed claim releases the ring
-/// instead of permanently blocking the reader.
+/// L3 obligation: [`Claim`] has no `Drop`-abort, so a dropped-uncommitted claim wedges the ring
+/// (the offset stays `< 0` forever and the reader stops there). L1 AND L2 always commit — L2 holds
+/// NO fallible/panic-prone work between `try_claim` and `commit` (the apply loop decodes BEFORE the
+/// claim and does only infallible apply/encode after it, [`crate::log`] §5), so no L2 code path
+/// drops an uncommitted claim. L3 (a fallible/variable-length client encode held across a claim)
+/// needs a `Drop`-abort — rewrite the reservation as a PADDING frame, an Aeron `TermUnblocker`-style
+/// repair — so a bailed claim releases the ring instead of permanently blocking the reader.
 pub struct Claim<'a> {
     shared: &'a Shared,
     latch_offset: usize,
@@ -495,10 +474,12 @@ impl Claim<'_> {
     /// The reserved payload region — exactly `payload_len` bytes borrowed from the ring (zero-copy;
     /// the caller memcpy's its payload here, no allocation — INV-ZALLOC).
     ///
-    /// L2/L4 obligation: the reservation is NOT zeroed, so a caller that under-fills it before
+    /// L3 obligation: the reservation is NOT zeroed, so a caller that under-fills it before
     /// [`commit`](Claim::commit) publishes stale ring bytes (a prior lap's payload) in the tail. At
-    /// L1 the probe always writes the full 8 bytes, but once payloads carry sensitive data (L2+),
-    /// either zero-on-claim or commit-the-written-length so no stale bytes leak to the reader.
+    /// L1/L2 the writers always fill the EXACT claimed length (fixed 8-byte token / 16-byte command /
+    /// 8-byte response — `written == claimed` at every encode site), so no stale bytes leak; once
+    /// payloads carry caller-variable length across a confidentiality boundary (L3 clients), either
+    /// zero-on-claim or commit-the-written-length so no stale bytes leak to the reader.
     pub fn payload_mut(&mut self) -> &mut [u8] {
         // SAFETY: `payload_ptr` points at `payload_len` bytes inside the allocation (bounds proved
         // at claim time), exclusively owned by this writer until `commit`. No reader reads them
@@ -567,11 +548,12 @@ impl FrameReader {
             // Unknown typ: fail-closed (AC4). Do NOT deliver, do NOT advance — a corrupt frame
             // halts the reader rather than desyncing.
             //
-            // L2/L4 obligation: at L1 the producer is trusted (a single in-process writer), so a
-            // permanent halt on a corrupt frame is correct. Once the producer is untrusted (an L2
-            // persisted record / an L4 peer frame), this DecodeError / HandlerError no-advance halt
-            // becomes a DoS vector — a single malformed frame stalls the reader forever. It then
-            // needs a skip/recovery policy (advance past the poison frame), not an eternal stall.
+            // L2/L4 obligation: at L1 AND L2 the ring producer is trusted (a single in-process
+            // writer — the driver / the node thread), so a permanent halt on a corrupt frame is
+            // correct. Once the producer is untrusted (an L2 persisted record re-read at L6 / an L4
+            // peer frame), this DecodeError / HandlerError no-advance halt becomes a DoS vector — a
+            // single malformed frame stalls the reader forever. It then needs a skip/recovery policy
+            // (advance past the poison frame), not an eternal stall. Owner rung: L4/L6.
             return PollOutcome::DecodeError;
         }
 

@@ -11,8 +11,14 @@
 //!    candidate is within the D4 budget of the prior layer (the first real cross-layer verdict).
 //!    The two artifacts describe DIFFERENT metrics by design, so this is a SEPARATE path from the
 //!    same-metric `diff` (which would answer `MetricMismatch`).
+//!  * CROSS-LAYER + D12 GATING (SPEC §12 L2, AC8): adding `--composed-floor <path>` to the cross-layer
+//!    invocation ALSO diffs the candidate against the composed L0 floor via
+//!    [`conclave_bench::drift::diff_cumulative`] (the D12 cumulative envelope, GATING from L2). It
+//!    runs BOTH diffs, prints the D4 verdict, the D12 verdict, and the D12 cumulative disclosure
+//!    lines, and exits `0` iff the candidate is within BOTH the D4 budget of the prior layer AND the
+//!    D12 envelope of the composed floor. `--composed-floor` requires `--prior-layer`.
 //!
-//! In both modes the machine-readable report line goes to stdout and a load error to stderr; a
+//! In every mode the machine-readable report line goes to stdout and a load error to stderr; a
 //! non-zero exit is a fail. `--prior-layer` and `--baseline` are mutually exclusive.
 
 use std::path::PathBuf;
@@ -27,7 +33,10 @@ fn main() -> ExitCode {
         Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("drift-gate: {message}");
-            eprintln!("usage: drift-gate [--baseline <path> | --prior-layer <path>] --candidate <path>");
+            eprintln!(
+                "usage: drift-gate [--baseline <path> | --prior-layer <path> [--composed-floor <path>]] \
+                 --candidate <path>"
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -40,7 +49,9 @@ fn main() -> ExitCode {
         }
     };
 
-    // CROSS-LAYER mode (SPEC §12 L1): diff the candidate layer against its prior layer.
+    // CROSS-LAYER mode (SPEC §12 L1/L2): diff the candidate layer against its prior layer (D4), and
+    // — when `--composed-floor` is given (SPEC §12 L2) — ALSO against the composed L0 floor (D12
+    // GATING). The exit code is 0 iff BOTH diffs pass.
     if let Some(prior_path) = parsed.prior_layer {
         let prior = match drift::load(&prior_path) {
             Ok(artifact) => artifact,
@@ -49,13 +60,38 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let verdict = drift::diff_cross_layer(&prior, &candidate);
-        // D4 GATING verdict first, then the D12 cumulative DISCLOSURE line(s).
-        println!("{}", verdict.report());
-        for line in verdict.disclosure_lines() {
+        let cross = drift::diff_cross_layer(&prior, &candidate);
+        // D4 GATING verdict first.
+        println!("{}", cross.report());
+
+        if let Some(floor_path) = parsed.composed_floor {
+            // D12 GATING (SPEC §12 L2): diff the candidate against the composed L0 floor. The D12
+            // cumulative verdict + its DISCLOSE lines vs the composed floor are the true cumulative.
+            let floor = match drift::load(&floor_path) {
+                Ok(artifact) => artifact,
+                Err(error) => {
+                    eprintln!("drift-gate: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let cumulative = drift::diff_cumulative(&floor, &candidate);
+            println!("{}", cumulative.report());
+            for line in cumulative.disclosure_lines() {
+                println!("{line}");
+            }
+            return if cross.is_pass() && cumulative.is_pass() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+
+        // L1 form (no `--composed-floor`): the D12 cumulative factor vs the composed L0 floor (== the
+        // prior layer at L1) is DISCLOSED, not gating — byte-identical to L1.
+        for line in cross.disclosure_lines() {
             println!("{line}");
         }
-        return if verdict.is_pass() {
+        return if cross.is_pass() {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -90,16 +126,20 @@ struct ParsedArgs {
     baseline: Option<PathBuf>,
     /// Cross-layer prior layer (`--prior-layer`); mutually exclusive with `baseline`.
     prior_layer: Option<PathBuf>,
+    /// Composed L0 floor for the D12 cumulative gate (`--composed-floor`); requires `prior_layer`.
+    composed_floor: Option<PathBuf>,
     /// The candidate artifact (`--candidate`, required).
     candidate: PathBuf,
 }
 
-/// Parse `[--baseline <path> | --prior-layer <path>] --candidate <path>`. `--candidate` is
-/// required; `--baseline` and `--prior-layer` are mutually exclusive (an ambiguous request is a
-/// hard error, not a silent precedence choice).
+/// Parse `[--baseline <path> | --prior-layer <path> [--composed-floor <path>]] --candidate <path>`.
+/// `--candidate` is required; `--baseline` and `--prior-layer` are mutually exclusive (an ambiguous
+/// request is a hard error, not a silent precedence choice); `--composed-floor` requires
+/// `--prior-layer` (the D12 gate diffs a LAYER candidate against the composed floor).
 fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut baseline = None;
     let mut prior_layer = None;
+    let mut composed_floor = None;
     let mut candidate = None;
 
     let mut index = 0;
@@ -115,6 +155,11 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                 let value = args.get(index).ok_or("--prior-layer requires a path argument")?;
                 prior_layer = Some(PathBuf::from(value));
             }
+            "--composed-floor" => {
+                index += 1;
+                let value = args.get(index).ok_or("--composed-floor requires a path argument")?;
+                composed_floor = Some(PathBuf::from(value));
+            }
             "--candidate" => {
                 index += 1;
                 let value = args.get(index).ok_or("--candidate requires a path argument")?;
@@ -128,11 +173,15 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     if baseline.is_some() && prior_layer.is_some() {
         return Err("--baseline and --prior-layer are mutually exclusive (same-metric vs cross-layer)".to_string());
     }
+    if composed_floor.is_some() && prior_layer.is_none() {
+        return Err("--composed-floor requires --prior-layer (the D12 gate diffs a layer candidate)".to_string());
+    }
 
     let candidate = candidate.ok_or("--candidate <path> is required")?;
     Ok(ParsedArgs {
         baseline,
         prior_layer,
+        composed_floor,
         candidate,
     })
 }
