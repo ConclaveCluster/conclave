@@ -50,6 +50,20 @@ const SIGFIG: u8 = 3;
 /// within 2% (the design's `SUSTAIN_TOLERANCE ≈ 0.02`).
 const SUSTAIN_TOLERANCE_PERCENT: u64 = 2;
 
+/// Per-rate wall-clock cap, in seconds, that bounds how long any single offered rate is
+/// measured ([`samples_for_rate`]). Chosen so every current committed mid-band rate stays
+/// at the recording ceiling (`500_000 * 30 = 15_000_000 > 10⁶`) and only the slow low
+/// anchors cap (shm 2k → 60k, udp 10k → 300k). Without it a low grid anchor costs
+/// `ceiling / rate` seconds (shm 2k at n = 10⁶ = 500 s of a single sweep).
+const MAX_MEASURE_SECONDS: u64 = 30;
+
+/// Lower bound on the per-rate sample count ([`samples_for_rate`]), so the tail percentiles
+/// D4/D12 gate TODAY (p99 / p99.9) stay statistically supported (50 samples above the
+/// 99.9th). The outer `min(n_ceiling, …)` guarantees the result NEVER exceeds the requested
+/// ceiling, so a small-ceiling caller (the ring e2e's `--n 2000`, fdatasync's `--n 5000`)
+/// is byte-identical to today's flat-n.
+const SAMPLE_FLOOR: u64 = 50_000;
+
 /// A same-host round-trip source the engine measures. Implementors own their
 /// transport; the engine only schedules and times [`round_trip`](Probe::round_trip).
 pub trait Probe {
@@ -171,17 +185,62 @@ pub fn measure_rate(probe: &mut impl Probe, rate_ops_per_sec: u64, n: u64, warmu
     }
 }
 
+/// The per-rate sample budget: how many samples one offered rate is measured with, given
+/// `n_ceiling` (the caller's `--n`, now interpreted as a CEILING rather than a flat count).
+///
+/// `min(n_ceiling, max(SAMPLE_FLOOR, rate_ops_per_sec * MAX_MEASURE_SECONDS))` — a rate is
+/// measured for at most [`MAX_MEASURE_SECONDS`] worth of samples, never fewer than
+/// [`SAMPLE_FLOOR`], and never more than `n_ceiling`. The `rate * MAX_MEASURE_SECONDS`
+/// product uses `saturating_mul` so an extreme rate clamps to `u64::MAX` instead of
+/// wrapping (the outer `min` then selects `n_ceiling` regardless).
+///
+/// The three regimes:
+///  * a low rate whose `rate * MAX_MEASURE_SECONDS` sits below the ceiling is CAPPED to that
+///    product (shm 2k → 60k, udp 10k → 300k), so it no longer costs `n_ceiling / rate`
+///    seconds to sweep;
+///  * a mid/high rate whose product exceeds the ceiling is measured with exactly the
+///    ceiling (the outer `min` dominates) — UNCHANGED from flat-n;
+///  * a rate so slow its product falls below [`SAMPLE_FLOOR`] is lifted back up to the
+///    floor, so the gated tail percentiles stay supported.
+///
+/// When `n_ceiling <= SAMPLE_FLOOR` the outer `min` returns the ceiling for EVERY rate, so
+/// the artifact is byte-identical to the old flat-n one — the contract the small-`--n`
+/// callers (ring e2e `--n 2000`, fdatasync `--n 5000`) depend on.
+///
+/// D4 and D12 gate p99 / p99.9 TODAY; D12 additionally RESERVES gating the EXTREME
+/// percentiles (p99.99 / p99.999) "where n and the D10 reproducibility bar support them"
+/// (SPEC §8 D12). So capping a low anchor makes its extreme percentiles n-limited —
+/// disclosed via that point's recorded `n` (like the already-shipped fdatasync floor at
+/// n = 5000) — AND forecloses that reserved extreme-gate option at that anchor on a future
+/// re-record. On a future recording-scale `--n 1_000_000` re-record only two committed
+/// points cap (rate < `1_000_000 / MAX_MEASURE_SECONDS` = 33_333): shm 2k → 60k and udp
+/// 10k → 300k; every other committed rate stays at the ceiling. udp 10k's p99.999
+/// (~4.03 ms) is SPEC-load-bearing — §11's "no sub-ms p99.999 promise" and D12 both cite
+/// that ~4 ms loopback excursion — so a future udp re-record MUST either EXEMPT 10k from
+/// the cap (raise its per-rate `n`) or re-affirm the excursion from the preserved n = 1e6
+/// artifact; likewise a future extreme-percentile gate at any capped low anchor must
+/// exempt it.
+pub fn samples_for_rate(rate_ops_per_sec: u64, n_ceiling: u64) -> u64 {
+    n_ceiling.min(SAMPLE_FLOOR.max(rate_ops_per_sec.saturating_mul(MAX_MEASURE_SECONDS)))
+}
+
 /// Sweep the fixed offered-rate `rates` grid, measuring each with [`measure_rate`],
 /// and assemble the [`RunArtifact`] from the VALID points (ascending; the grid is
 /// ascending so curve order is grid order). Returns the artifact plus one
 /// ready-to-print machine line per rate (`RUN VALID …` / `RUN INVALID …`), the exact
 /// text the `floor` binary prints verbatim.
 ///
+/// `n_ceiling` is the per-rate sample CEILING (the caller's `--n`), not a flat count:
+/// each rate is measured with [`samples_for_rate`]`(rate, n_ceiling)` samples, so a slow
+/// low anchor is capped to [`MAX_MEASURE_SECONDS`] instead of costing `n_ceiling / rate`
+/// seconds. When `n_ceiling <= SAMPLE_FLOOR` every rate collapses to the ceiling, so the
+/// artifact is byte-identical to the old flat-n one.
+///
 /// `valid` is `!curve.is_empty()`; `max_throughput_ops_per_sec` is the highest sustained rate.
 pub fn run_probe(
     probe: &mut impl Probe,
     rates: &[u64],
-    n: u64,
+    n_ceiling: u64,
     warmup: u64,
     provenance: Provenance,
 ) -> (RunArtifact, Vec<String>) {
@@ -190,7 +249,8 @@ pub fn run_probe(
     let mut lines: Vec<String> = Vec::with_capacity(rates.len());
 
     for &rate in rates {
-        let run = measure_rate(&mut *probe, rate, n, warmup);
+        let n_rate = samples_for_rate(rate, n_ceiling);
+        let run = measure_rate(&mut *probe, rate, n_rate, warmup);
         match run.verdict {
             Validity::Valid => {
                 lines.push(valid_line(&metric, &run.point));

@@ -52,6 +52,17 @@ measure-cloud out probe="ring" n="1000000":
 # then reduces each box's M runs to a per-box median (stage 1) and the N per-box medians
 # to the committed median-of-medians (stage 2). Defaults N=7 boxes × M=3 runs.
 #
+# PER-RATE SAMPLE BUDGET (DEBT-4): `harness::samples_for_rate` caps each rate's n at
+# `min($samples, max(50_000, rate*30))` — so on a `$samples=1e6` recording the low anchors
+# CAP (shm 2k→60k, udp 10k→300k; every other committed rate stays at 1e6). Two obligations
+# when RE-RECORDING a capping probe (udp/shm), NOT for ring/fdatasync:
+#   (1) confirm the capped-n low anchor still reproduces within D10 v1.5's 2× (asserted, not
+#       yet measured at reduced n; if not, raise §8 to lift SAMPLE_FLOOR / lower the 30s cap
+#       for that anchor — ties to the "D10 amendment rate must decay" tripwire);
+#   (2) PRESERVE the load-bearing extreme: udp 10k p99.999 ≈4.03 ms is what SPEC §11's
+#       "no sub-ms p99.999 promise" + D12 cite — exempt 10k from the cap (raise its n) or
+#       re-affirm the excursion from the preserved n=1e6 artifact. See harness.rs samples_for_rate.
+#
 # `probe` selects the floor and `out` MUST be that floor's baseline path — a mismatch is
 # refused by the clobber guard below rather than silently overwriting a DIFFERENT floor's
 # committed baseline (each floor is a distinct metric — SPEC §8 D10). Arguments are
