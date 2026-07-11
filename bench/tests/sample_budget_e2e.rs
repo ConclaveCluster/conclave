@@ -37,6 +37,15 @@ use std::process::Command;
 
 use conclave_bench::drift::{self, RunArtifact};
 
+// Shared cross-binary floor-spawn serializer (DEBT-3, Prong 2). This DEBT-4 e2e file is the
+// SIXTH floor-spawning binary; without this it would run `floor` concurrently with the four
+// probe binaries + fmt_units, breaking the "at most one floor at a time" invariant. These two
+// tests' `success` assertions are IRREDUCIBLE measurement-validity proofs (they must record a
+// valid run to check per-point `n`), so they are NOT decoupled — the lock removes only their
+// self-inflicted floor-vs-floor contention. The `#[path]` form is the standard shared-module idiom.
+#[path = "common/mod.rs"]
+mod common;
+
 /// A small `--n` (ceiling below the SAMPLE_FLOOR): every rate collapses to this exact
 /// value, so it is the byte-identity anchor. Mirrors `floor_ring_probe.rs`'s `N`.
 const SMALL_N: u64 = 2_000;
@@ -66,6 +75,10 @@ fn kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 /// Invokes `floor --probe ring --n <n>` exactly as a real caller does; returns
 /// `(success, stdout, stderr, artifact)`.
 fn run_floor_ring(tag: &str, n: u64) -> (bool, String, String, RunArtifact) {
+    // Serialize this floor spawn across the whole test suite (DEBT-3): the NAMED guard lives
+    // until the helper returns, holding the cross-binary lock across `.output()` so no other
+    // `floor` process runs concurrently and oversubscribes the box.
+    let _serial = common::floor_serial();
     let out = out_path(tag);
     let output = Command::new(env!("CARGO_BIN_EXE_floor"))
         .args([

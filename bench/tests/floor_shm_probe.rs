@@ -44,6 +44,12 @@ use std::process::Command;
 
 use conclave_bench::drift::{self, CurvePoint, RunArtifact};
 
+// Shared cross-binary floor-spawn serializer (DEBT-3, Prong 2). The `#[path]` form is the
+// standard Rust idiom for a module SHARED across integration-test files: it avoids `common`
+// being compiled as its own test binary while every floor-spawning helper holds the lock.
+#[path = "common/mod.rs"]
+mod common;
+
 /// The metric id the shared-memory IPC floor records under (design `SHM_METRIC`).
 /// Hard-coded as a literal here so the test does not depend on the const's visibility and
 /// CATCHES a `--probe shm` arm wired to the wrong probe (it would emit `inproc-ring-rt`,
@@ -64,6 +70,11 @@ fn out_path(tag: &str) -> PathBuf {
 
 /// Invokes `floor --probe shm` and returns `(success, stdout, stderr)`.
 fn run_floor(out: &Path, env_note: &str, run_id: &str) -> (bool, String, String) {
+    // Serialize this floor spawn across the whole test suite (DEBT-3): the NAMED guard lives
+    // until the helper returns, holding the cross-binary lock across `.output()` so no other
+    // `floor` process (each shm floor spawns a busy-spinning echo child) runs concurrently
+    // and oversubscribes the box.
+    let _serial = common::floor_serial();
     let output = Command::new(env!("CARGO_BIN_EXE_floor"))
         .args([
             "--probe",
