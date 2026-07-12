@@ -17,6 +17,7 @@
 //! | 4 | [`TYP_SESSION_EVENT`] | node→client | `session_id: u64 @0`, `reason: u8 @8`, `pad: [u8;7] @9` (16B) |
 //! | 5 | [`TYP_SESSION_COMMAND`] | client→node | `session_id: u64 @0`, `seq: u64 @8`, `command: [u8;16] @16` (32B) |
 //! | 6 | [`TYP_SESSION_RESPONSE`] | node→client | `seq: u64 @0`, `value: u64 @8` (16B) |
+//! | 7 | [`TYP_SESSION_KEEPALIVE`] | client→node | `session_id: u64 @0` (8B) — pure UNLOGGED liveness, no reply (L3.1b design §1) |
 //!
 //! # Auth — the D15 fail-closed seam (mechanism = [`ConstantToken`]; depth → L9)
 //!
@@ -45,6 +46,12 @@ pub const TYP_SESSION_EVENT: u8 = 4;
 pub const TYP_SESSION_COMMAND: u8 = 5;
 /// Wire typ: `SESSION_RESPONSE` (node→client) — the post-apply value for a command's `seq`.
 pub const TYP_SESSION_RESPONSE: u8 = 6;
+/// Wire typ: `SESSION_KEEPALIVE` (client→node) — pure UNLOGGED liveness on an authenticated session
+/// (L3.1b design §1). Payload is the 8-byte `session_id` ONLY; no seq (keep-alives are not correlated /
+/// not exactly-once, SPEC §9), no reply (fire-and-forget — the node never encodes a `SESSION_KEEPALIVE`,
+/// so there is no keep-alive encoder here). A malformed / mismatched keep-alive fails closed
+/// ([`crate::connection`], L3.1b design §3).
+pub const TYP_SESSION_KEEPALIVE: u8 = 7;
 
 /// `SESSION_EVENT` reason: session established, `session_id` valid (design §1).
 pub const REASON_OPEN: u8 = 0;
@@ -59,6 +66,10 @@ pub const SESSION_EVENT_PAYLOAD_LEN: usize = 16;
 pub const SESSION_COMMAND_PAYLOAD_LEN: usize = 32;
 /// `SESSION_RESPONSE` payload length: `seq: u64 @0`, `value: u64 @8` (design §1).
 pub const SESSION_RESPONSE_PAYLOAD_LEN: usize = 16;
+/// `SESSION_KEEPALIVE` payload length: EXACTLY the 8-byte `session_id` (LE), L3.1b design §1. The
+/// decoder require-EXACT-matches this length fail-closed (a shorter/longer keep-alive closes). Below the
+/// 32-byte command payload, so [`MAX_WIRE_FRAME`] is unchanged.
+pub const SESSION_KEEPALIVE_PAYLOAD_LEN: usize = 8;
 
 /// Full `SESSION_EVENT` frame length (header + payload) — the fixed size the encoder emits.
 pub const SESSION_EVENT_FRAME_LEN: usize = FRAME_HEADER_LEN + SESSION_EVENT_PAYLOAD_LEN;

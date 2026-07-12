@@ -1,18 +1,23 @@
-//! The thin-client session composition root (SPEC §12 rung L3.1a, §2) — one thread, composed duties.
+//! The thin-client session composition root (SPEC §12 rung L3.1a/L3.1b, §2) — one thread, composed duties.
 //!
-//! A [`SessionNode`] is the L3.1a runtime assembled over ONE connected [`TcpStream`]: a
-//! [`ClientConnection`] (the untrusted socket boundary), the append-only [`Log`], the register-file
-//! [`State`], a REUSED L2 response ring (the [`FrameRing`] the apply path responds on), an injected
-//! [`Authenticator`] (the D15 seam), and an injected [`IdleStrategy`] (D13). Its [`run`](SessionNode::run)
-//! loop composes three non-blocking `poll -> work_count` duties on the caller's thread:
+//! A [`SessionNode`] is the runtime assembled over ONE connected [`TcpStream`]: a [`ClientConnection`]
+//! (the untrusted socket boundary), the append-only [`Log`], the register-file [`State`], a REUSED L2
+//! response ring (the [`FrameRing`] the apply path responds on), an injected [`Authenticator`] (the D15
+//! seam), an injected [`IdleStrategy`] (D13), and — from L3.1b — an injected [`Clock`] with the
+//! cached-clock [`SessionLiveness`] duty. Its [`run`](SessionNode::run) loop composes the non-blocking
+//! `poll -> work_count` duties on the caller's thread:
 //!
 //! ```text
 //! loop {
-//!     let work = connection.ingress_poll(log, authenticator)   // read a frame; auth/append
-//!              + log.poll_apply(state, response_writer)         // L2 apply, UNCHANGED
-//!              + connection.egress_poll(response_reader);       // pair pending seq; write RESPONSE
+//!     let ingress = connection.ingress_poll(log, authenticator) // -> IngressActivity: Command/Keepalive/None
+//!     let work = ingress.work_count()
+//!              + log.poll_apply(state, response_writer)          // L2 apply, byte-for-byte UNCHANGED
+//!              + connection.egress_poll(response_reader);        // pair pending seq; write RESPONSE
+//!     if liveness.on_cycle(ingress, clock) == Timeout {         // L3.1b: cached-clock idle-timeout
+//!         connection.close();                                   //   the LOCAL, unlogged close decision
+//!     }
 //!     if stop { return; }
-//!     if connection.is_closed() { return; }                    // a protocol violation ends the loop
+//!     if connection.is_closed() { return; }                    // a protocol violation / timeout / EOF ends it
 //!     idle.idle(work);                                         // D13: back off when there is no work
 //! }
 //! ```
@@ -29,21 +34,28 @@
 //! committed `log-apply-rt` baseline is the command decode's new require-zero-pad check, which is
 //! CONSERVATIVE (a tighter gate, never looser — see [`crate::command`]), so no re-record is warranted.
 //!
-//! # Determinism (design §6, SPEC §1)
+//! # Determinism (design §6, SPEC §1/§6)
 //!
-//! The runner reads NO clock/RNG. The apply path is UNCHANGED (clock/RNG/`HashMap`/float-free). The
-//! session id is a node-local monotonic counter (not RNG); `seq` is client-supplied, node-validated,
-//! and never reaches the apply path; sessions are not logged. The product-default idle is
-//! [`IdleStrategy::backoff`]; the ruler injects [`IdleStrategy::BusySpin`] for the committed baseline.
+//! The APPLY path is byte-for-byte UNCHANGED (clock/RNG/`HashMap`/float-free) — the L2/L3.1a
+//! byte-identical-replay oracle still passes unchanged. L3.1b's clock is read ONLY by the liveness duty,
+//! on a bounded cadence off the apply path; its value NEVER enters the log, a response, or the serialized
+//! state, and the idle-timeout decision is NOT logged at L3.1b (§9 — the register file has no
+//! session-dependent state). Keep-alives mutate no state and are not logged. The session id is a
+//! node-local monotonic counter (not RNG); `seq` is client-supplied, node-validated, and never reaches
+//! the apply path. The product-default idle is [`IdleStrategy::backoff`]; the ruler injects
+//! [`IdleStrategy::BusySpin`] for the committed baseline.
 
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use crate::clock::Clock;
 use crate::command::{RESPONSE_LEN, State};
 use crate::connection::{ClientConnection, MAX_IN_FLIGHT};
 use crate::frame::FRAME_HEADER_LEN;
 use crate::framing::{FrameReader, FrameRing, FrameWriter};
 use crate::idle::IdleStrategy;
+use crate::liveness::{DEFAULT_SESSION_TIMEOUT, LivenessAction, SessionLiveness};
 use crate::log::Log;
 use crate::session::Authenticator;
 
@@ -60,9 +72,10 @@ const _: () = assert!(RESPONSE_RING_CAPACITY_BYTES >= MAX_IN_FLIGHT * RESPONSE_F
 const _: () = assert!(RESPONSE_RING_CAPACITY_BYTES.is_power_of_two());
 
 /// The single-connection session runtime composition root (design §4). Owns the client connection, the
-/// log, the state machine, the reused response ring (writer + reader), the injected authenticator, and
-/// the idle strategy; drives them on one thread via [`run`](SessionNode::run).
-pub struct SessionNode<A: Authenticator> {
+/// log, the state machine, the reused response ring (writer + reader), the injected authenticator, the
+/// idle strategy, the injected L3.1b clock, and the cached-clock liveness duty; drives them on one thread
+/// via [`run`](SessionNode::run).
+pub struct SessionNode<A: Authenticator, C: Clock> {
     /// The untrusted client socket boundary (ingress + egress duties).
     connection: ClientConnection,
     /// The append-only, position-indexed retained log.
@@ -77,15 +90,26 @@ pub struct SessionNode<A: Authenticator> {
     authenticator: A,
     /// How the duty loop waits when there is no work (D13). Defaults to [`IdleStrategy::backoff`].
     idle: IdleStrategy,
+    /// The injected L3.1b monotonic clock (design §4). Read ONLY by the liveness duty, on a bounded
+    /// cadence — NEVER on the apply path (SPEC §1/§6, determinism).
+    clock: C,
+    /// The cached-clock session-timeout duty (L3.1b design §5). Polled once per cycle; its
+    /// [`LivenessAction::Timeout`] closes the connection. Sessions/keep-alives are UNLOGGED (SPEC §9).
+    liveness: SessionLiveness,
 }
 
-impl<A: Authenticator> SessionNode<A> {
-    /// Assemble a session node over a connected client `stream`, an append-only `log`, and an injected
-    /// `authenticator` (the D15 seam). The response ring is built internally (reused from L2); the idle
-    /// strategy defaults to the product-default [`IdleStrategy::backoff`] (override with
-    /// [`with_idle`](SessionNode::with_idle)). The connection sets the stream non-blocking internally.
-    pub fn new(stream: TcpStream, log: Log, authenticator: A) -> SessionNode<A> {
+impl<A: Authenticator, C: Clock> SessionNode<A, C> {
+    /// Assemble a session node over a connected client `stream`, an append-only `log`, an injected
+    /// `authenticator` (the D15 seam), and an injected `clock` (the L3.1b liveness source). The response
+    /// ring is built internally (reused from L2); the idle strategy defaults to the product-default
+    /// [`IdleStrategy::backoff`] (override with [`with_idle`](SessionNode::with_idle)); the liveness duty
+    /// is seeded from the clock with [`DEFAULT_SESSION_TIMEOUT`] (override with
+    /// [`with_timeout`](SessionNode::with_timeout)). The connection sets the stream non-blocking
+    /// internally. Seeding at construction is the connection-level liveness seed (design §3): a silent
+    /// unauthenticated connection also times out.
+    pub fn new(stream: TcpStream, log: Log, authenticator: A, clock: C) -> SessionNode<A, C> {
         let (response_writer, response_reader) = FrameRing::with_capacity(RESPONSE_RING_CAPACITY_BYTES);
+        let liveness = SessionLiveness::new(DEFAULT_SESSION_TIMEOUT, &clock);
         SessionNode {
             connection: ClientConnection::new(stream),
             log,
@@ -94,29 +118,55 @@ impl<A: Authenticator> SessionNode<A> {
             response_reader,
             authenticator,
             idle: IdleStrategy::backoff(),
+            clock,
+            liveness,
         }
     }
 
     /// Override the idle strategy (the ruler injects [`IdleStrategy::BusySpin`] to record the committed
     /// baseline — a parked node would inflate the round-trip tail; the product default stays
     /// [`IdleStrategy::backoff`]).
-    pub fn with_idle(mut self, idle: IdleStrategy) -> SessionNode<A> {
+    pub fn with_idle(mut self, idle: IdleStrategy) -> SessionNode<A, C> {
         self.idle = idle;
         self
     }
 
+    /// Override the session idle timeout (L3.1b design §6), re-seeding the liveness duty from the clock
+    /// with the given `timeout`. The bench ruler injects a LARGE timeout so the liveness never fires
+    /// during a recording; the D14 safe zero-config default ([`DEFAULT_SESSION_TIMEOUT`]) governs when
+    /// this is not called.
+    pub fn with_timeout(mut self, timeout: Duration) -> SessionNode<A, C> {
+        self.liveness = SessionLiveness::new(timeout, &self.clock);
+        self
+    }
+
     /// Run the composed duty cycle until `stop` is set (Acquire) OR the connection fails closed (a
-    /// protocol violation / peer EOF). Each iteration polls ingress + apply + egress and idles by the
-    /// work count. Reads no clock/RNG (determinism, D13). Returns (dropping the stream, so the client
-    /// observes EOF) once stop is observed or the connection is closed.
+    /// protocol violation, an idle-timeout, or peer EOF). Each iteration polls ingress + apply + egress,
+    /// advances the liveness duty (closing the connection on an idle-timeout), and idles by the work
+    /// count. The APPLY path (`poll_apply`) reads no clock/RNG and is byte-for-byte UNCHANGED from
+    /// L2/L3.1a (determinism, SPEC §1/§6); the clock is read ONLY by the liveness duty, on a bounded
+    /// cadence, and its value never enters the log/response/state. Returns (dropping the stream, so the
+    /// client observes EOF) once stop is observed or the connection is closed.
     pub fn run(&mut self, stop: &AtomicBool) {
         loop {
-            let work = self.connection.ingress_poll(&mut self.log, &self.authenticator)
+            // Ingress is split out so its variant is the liveness ACTIVITY signal (design §5/§6): a valid
+            // KEEPALIVE (off the measured path) refreshes the deadline from a FRESH clock read; a COMMAND /
+            // CONNECT (the measured path) refreshes it from the CACHED value with NO clock read.
+            let ingress = self.connection.ingress_poll(&mut self.log, &self.authenticator);
+            let work = ingress.work_count()
                 + self
                     .log
                     .poll_apply(&mut self.state, &mut self.response_writer)
                     .work_count()
                 + self.connection.egress_poll(&mut self.response_reader);
+            // The cached-clock liveness duty: samples the real clock only on the CLOCK_REFRESH_CYCLES
+            // cadence (busy or idle — the cadence both bounds a saturated stream's reads and advances the
+            // cache during idle so an idle timeout is detected) PLUS one fresh read per valid keep-alive; a
+            // COMMAND never reads the clock. It closes the connection on an idle-timeout — the LOCAL,
+            // unlogged close decision.
+            if self.liveness.on_cycle(ingress, &self.clock) == LivenessAction::Timeout {
+                self.connection.close();
+            }
             if stop.load(Ordering::Acquire) {
                 return;
             }

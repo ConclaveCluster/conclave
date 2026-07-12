@@ -8,7 +8,9 @@
 > fabricated numbers); cells that cannot yet be honest say so (**TBM** = to be
 > measured; **n-limited** = the sample count cannot support the percentile).
 >
-> Revision: v5 (L3.1a thin-client COMMAND layer over TCP — the recomposed-prior gate BUILT; 2026-07-11).
+> Revision: v6 (L3.1b thin-client LIVENESS layer — keep-alives + cached-clock session-timeout, the
+> committed `session-tcp-rt` baseline REUSED with NO re-record; 2026-07-12). (v5: L3.1a COMMAND layer +
+> the recomposed-prior gate BUILT.)
 > Source baselines: `inproc-ring-rt.json` · `udp-loopback-rt.json` ·
 > `fdatasync-page-write.json` · `shm-ipc-rt.json` · **`framed-ring-rt.json` (L1)** ·
 > **`log-apply-rt.json` (L2)** · **`tcp-loopback-rt.json` (L3.0 — TCP, D5)** ·
@@ -218,6 +220,17 @@ transport; Firecracker a further variant), with `--idle {spin, backoff}` varied 
 (the transport/ring probes ignore `--idle`). This heading is a written forward obligation (no forward
 obligation lives only in conversation): the numbers land here when L3.C runs.
 
+**L3.1b adds a liveness FREEZE-RECOVERY hypothesis to this obligation (Step-4.7 FIND-4.7-2).** The
+L3.1b cached-clock session-timeout samples the real clock on a **cycle-count** cadence
+(`CLOCK_REFRESH_CYCLES` duty cycles), NOT a wall-time interval, so under a **CFS quota** a throttled
+node samples the clock less often in wall-time and its timeout DETECTION slack grows with the throttle.
+The pre-registered hypotheses L3.C must characterize: (1) a **live-but-throttled** session is NOT
+false-timed-out (a period-bounded CFS throttle / interleaved vCPU-steal is far below the 10 s default —
+predicted safe; a ~10 s *continuous* off-CPU freeze, which would false-time-out a live client, means an
+effectively-dead node where timing out is arguably correct); (2) the real detection slack of the idle
+timeout under a quota (predicted sub-second under the product Backoff idle). These land here with the
+L3.C run; they do NOT gate L3.1b (the D10 pinned rig stays the frozen ruler).
+
 ## 1e. The L3.1a thin-client command LAYER over TCP — gated vs the RECOMPOSED PRIOR (D5)
 
 **Framed-session round-trip over TCP through the real `SessionNode`** (`session-tcp-rt`: a client↔node
@@ -279,6 +292,42 @@ FIND-1-9 cross-core traffic).
   floor slightly OVER-states the candidate's real ring cost ⇒ D12 is slightly FLATTERED. Immaterial: the
   ring term is ~2–3 % of the composed floor, D12 is the looser 3× envelope, and D4 (2×, vs `log-apply-rt`)
   is the binding gate.
+
+## 1f. The L3.1b thin-client LIVENESS layer — baseline REUSED, no re-record (structural drift oracle)
+
+**No new committed baseline.** L3.1b (keep-alives + a cached-clock session-timeout, all UNLOGGED, SPEC
+§9) was operator-sub-sliced OFF the measured hot path: the `SESSION_KEEPALIVE` typ and the timeout close
+run on the management/liveness duty, never on the command round-trip. So L3.1b **REUSES the committed
+`session-tcp-rt` baseline** (§1e) with **NO new D10 recording** — `just ci`'s recomposed-prior line is
+byte-for-byte the §1e verdict (PASS WithinBudget D4 + PASS D12WithinEnvelope at 10k/50k), unchanged.
+
+**Why the reuse is HONEST (the co-equal drift oracle is STRUCTURAL, not a re-record).** The only new
+per-cycle work a COMMAND incurs vs the recorded L3.1a node is a handful of integer ops (a cadence
+counter inc, a match, a conditional `last_activity` store, a `saturating_sub`+compare) — and, load-
+bearing, **NO per-command clock read**: the real clock is read only on the `CLOCK_REFRESH_CYCLES=1024`
+cadence (amortized ~1/1024 vDSO reads per command) and on a valid KEEPALIVE (off the measured path — the
+probe sends none). This is proven by TWO counting-clock oracles (`session_liveness_clock_drift.rs`),
+co-equal with the behavioral tests: (1) a saturated pipelined burst (backoff) — ~49–101 clock reads for
+50k commands; (2) **the MEASURED regime** — a synchronous ping-pong under BusySpin with a ~100 µs
+inter-command gap (the 10k open-loop rate the baseline was recorded in), asserting reads < N/2 for
+N=4000 commands, which is **RED against a per-command clock read** (a round-1 defect measured ~1.0
+reads/command ≈ 4000 in exactly this regime, caught by the Step-4.5 drift reviewer and fixed). **The
+correct-code read count is cadence/spin-driven and therefore LOAD- and BOX-sensitive** (≈ window ÷
+(duty-cycle-cost × 1024) — a faster non-blocking-`recv` cycle fits more cadence samples into each gap):
+measured ~0.10 reads/cmd (~390) under `just ci` parallel load (the gate condition) but ~0.34 reads/cmd
+(~1338, dev-box ISOLATED) at the fast-syscall end — so the honest design margin vs the 2000 budget is
+the isolated **~1.5×**, not the ~5× the under-load figure alone implies (the ~2× separation from the
+~4000 defect is the discriminator). The `session-tcp-rt.json` baseline artifact is byte-identical
+(absent from the diff), so the REUSE is honest regardless of the oracle margin. On a ~14 µs socket floor
+D4's multiplicative 2× is a weak oracle, so this forbidden-pattern trace + the structural oracle IS the
+load-bearing proof (the §1e note generalizes to L3.1b).
+
+**The first clock read.** L3.1b is where the node first reads a clock — a monotonic `Instant`
+(`SystemClock`, vDSO `clock_gettime(CLOCK_MONOTONIC)`, D11-clean under default seccomp / gVisor), read
+ONLY by the liveness duty. The apply path (`log.poll_apply`) is byte-for-byte UNCHANGED — the clock
+NEVER enters the log, a response, or the serialized state (determinism spine intact; byte-identical
+replay unchanged). The container-quota behavior of the cadence + timeout is the L3.C/D16 obligation
+(§1d).
 
 ## 2. The composition model (3-node leader-based replicated commit)
 

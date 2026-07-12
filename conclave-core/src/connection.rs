@@ -5,16 +5,20 @@
 //! response egress. It is composed on ONE thread by [`crate::session_node::SessionNode`] as three
 //! non-blocking `poll -> work_count` duties ([`ingress_poll`](ClientConnection::ingress_poll),
 //! `crate::log::Log::poll_apply`, [`egress_poll`](ClientConnection::egress_poll)); it reads NO clock
-//! (timeouts are L3.1b) and holds NO lock/CAS (single-writer `&mut`).
+//! itself (the L3.1b idle-timeout is decided by the [`crate::liveness`] duty, which drives
+//! [`close`](ClientConnection::close) here) and holds NO lock/CAS (single-writer `&mut`). L3.1b adds one
+//! client→node typ, `SESSION_KEEPALIVE` — pure UNLOGGED liveness, validated + consumed with no reply.
 //!
 //! # Fail-closed vs back-pressure (design §7)
 //!
 //! Two distinct error classes, both observable at the wire:
 //!  * **Fail-closed-LOUD (⇒ close):** any malformed / unauthorized / out-of-order wire input — a bad
 //!    frame `version`, an unknown `typ`, a non-zero header pad, a `len` above [`MAX_WIRE_FRAME`], a
-//!    non-`CONNECT` first frame, a rejected credential, a wrong `session_id`, a non-monotonic `seq`, an
-//!    undecodable command, or a second `CONNECT`. The connection is marked closed; the duty loop then
-//!    exits and drops the stream, and the client observes EOF. No command applies on a closed connection.
+//!    non-`CONNECT` first frame (a `SESSION_KEEPALIVE` as the first frame is NOT a handshake bypass), a
+//!    rejected credential, a wrong `session_id`, a non-monotonic `seq`, an undecodable command, a
+//!    mis-sized / mismatched `SESSION_KEEPALIVE`, or a second `CONNECT`. The connection is marked closed;
+//!    the duty loop then exits and drops the stream, and the client observes EOF. No command applies on a
+//!    closed connection. (The L3.1b idle-timeout closes the same way, driven by [`crate::liveness`].)
 //!  * **Back-pressure (⇒ ABORT/redeliver, NOT close):** a full in-flight FIFO, a full log, a full
 //!    response ring, or a `WouldBlock` on read/write. The frame's bytes are NOT consumed and no state
 //!    mutates, so it redelivers and applies EXACTLY ONCE once the pressure clears; the client's TCP
@@ -45,7 +49,8 @@ use crate::framing::{DecodeError, FrameReader};
 use crate::log::Log;
 use crate::session::{
     self, AuthOutcome, Authenticator, MAX_WIRE_FRAME, REASON_OPEN, REASON_REJECTED, SESSION_COMMAND_PAYLOAD_LEN,
-    SESSION_EVENT_FRAME_LEN, SESSION_RESPONSE_FRAME_LEN, TYP_SESSION_COMMAND, TYP_SESSION_CONNECT,
+    SESSION_EVENT_FRAME_LEN, SESSION_KEEPALIVE_PAYLOAD_LEN, SESSION_RESPONSE_FRAME_LEN, TYP_SESSION_COMMAND,
+    TYP_SESSION_CONNECT, TYP_SESSION_KEEPALIVE,
 };
 
 /// The node-local session id assigned to the (single) session on a connection — a plain monotonic
@@ -61,6 +66,38 @@ const FIRST_SESSION_ID: u64 = 1;
 /// steady-state ingress back-pressure knob — a full FIFO ABORTs the next command (redeliver), never
 /// drops or closes.
 pub(crate) const MAX_IN_FLIGHT: usize = 256;
+
+/// What the ingress duty ([`ClientConnection::ingress_poll`]) dispatched this cycle — the liveness
+/// ACTIVITY signal the [`crate::liveness::SessionLiveness`] duty consumes (L3.1b design §5/§6). It
+/// distinguishes a KEEPALIVE (a valid keep-alive keeping a silent session alive — OFF the measured
+/// command path; the `session-tcp-rt` probe sends none) from a COMMAND / CONNECT (the MEASURED command
+/// path) so the liveness duty can read the clock FRESH for a keep-alive yet refresh a command's deadline
+/// from the CACHED value with NO clock read — no per-command syscall on the measured path (SPEC §5
+/// forbidden-pattern-2/6), so the reused `session-tcp-rt` baseline stays honest. Its
+/// [`work_count`](IngressActivity::work_count) feeds the idle strategy exactly as the L3.1a `usize`
+/// return did (mirrors [`crate::log::ApplyPoll`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngressActivity {
+    /// No client frame was dispatched this cycle: a `WouldBlock` / partial frame, a back-pressure ABORT,
+    /// or a fail-closed close. No liveness activity and no work.
+    None,
+    /// A `SESSION_COMMAND` was appended, or a `SESSION_CONNECT` authenticated — the MEASURED command
+    /// path. The liveness duty refreshes the deadline from the CACHED clock (NO clock read).
+    Command,
+    /// A valid `SESSION_KEEPALIVE` was consumed — pure unlogged liveness, OFF the measured command path.
+    /// The liveness duty refreshes the deadline from a FRESH clock read (never measured, never flakes).
+    Keepalive,
+}
+
+impl IngressActivity {
+    /// The work this ingress poll did (0 or 1), for the duty loop's idle strategy: `1` when a client
+    /// frame was dispatched ([`Command`](IngressActivity::Command) or
+    /// [`Keepalive`](IngressActivity::Keepalive)), `0` for [`None`](IngressActivity::None) — the same 0/1
+    /// the L3.1a `ingress_poll` returned.
+    pub fn work_count(&self) -> usize {
+        matches!(self, IngressActivity::Command | IngressActivity::Keepalive) as usize
+    }
+}
 
 /// The established session state on an authenticated connection (design §3).
 struct Session {
@@ -153,30 +190,41 @@ impl ClientConnection {
         self.closed
     }
 
+    /// Mark the connection closed from the liveness duty (L3.1b design §3): an idle-timeout is a LOCAL
+    /// close decision (unlogged at L3.1b). The duty loop then returns and drops the stream, so the client
+    /// observes EOF — the SAME fail-closed observable as a protocol violation. Mirrors the internal
+    /// fail-closed marks; idempotent.
+    pub(crate) fn close(&mut self) {
+        self.closed = true;
+    }
+
     /// Ingress duty (controlledPoll-shaped, AT MOST ONE frame per call — Aeron rations ingress):
     /// non-blocking read available bytes, then if a COMPLETE frame is buffered, decode + dispatch it
-    /// (CONNECT → auth + reply; COMMAND → validate + append + push-seq). Returns `1` on a dispatched
-    /// frame, `0` on `WouldBlock` / partial frame / back-pressure ABORT. A malformed frame marks the
-    /// connection closed (fail-closed) and returns `0`.
-    pub fn ingress_poll(&mut self, log: &mut Log, authenticator: &impl Authenticator) -> usize {
+    /// (CONNECT → auth + reply; COMMAND → validate + append + push-seq; KEEPALIVE → validate + consume).
+    /// Returns the [`IngressActivity`] the duty loop threads to the liveness duty (design §5/§6): a valid
+    /// KEEPALIVE ⇒ [`IngressActivity::Keepalive`]; a COMMAND / CONNECT dispatch ⇒
+    /// [`IngressActivity::Command`]; no frame (`WouldBlock` / partial), a back-pressure ABORT, or any
+    /// fail-closed close ⇒ [`IngressActivity::None`]. A malformed frame marks the connection closed
+    /// (fail-closed) and returns [`IngressActivity::None`].
+    pub fn ingress_poll(&mut self, log: &mut Log, authenticator: &impl Authenticator) -> IngressActivity {
         if self.closed {
-            return 0;
+            return IngressActivity::None;
         }
         // Pull more bytes ONLY when we do not already hold a complete (or header-invalid) frame — so the
         // bounded receive buffer never grows past one frame beyond a drained tail (design §3/§5.5).
         if matches!(self.classify(), FrameStatus::NeedMore) {
             self.fill_recv();
             if self.closed {
-                return 0;
+                return IngressActivity::None;
             }
         }
         match self.classify() {
-            FrameStatus::NeedMore => 0,
+            FrameStatus::NeedMore => IngressActivity::None,
             FrameStatus::Invalid => {
                 // Malformed header (bad len/version/pad, or len > MAX_WIRE_FRAME): fail-closed close
                 // (design §5.4). The oversized-len case closes on the HEADER, never reading the payload.
                 self.closed = true;
-                0
+                IngressActivity::None
             }
             FrameStatus::Ready { frame_len, typ } => self.dispatch(frame_len, typ, log, authenticator),
         }
@@ -249,7 +297,13 @@ impl ClientConnection {
     }
 
     /// Dispatch a complete, header-valid frame by the connection's auth state.
-    fn dispatch(&mut self, frame_len: usize, typ: u8, log: &mut Log, authenticator: &impl Authenticator) -> usize {
+    fn dispatch(
+        &mut self,
+        frame_len: usize,
+        typ: u8,
+        log: &mut Log,
+        authenticator: &impl Authenticator,
+    ) -> IngressActivity {
         if self.session.is_none() {
             self.dispatch_connect(frame_len, typ, authenticator)
         } else {
@@ -261,11 +315,11 @@ impl ClientConnection {
     /// (design §1). Any other first frame closes with no reply. A `CONNECT` is authenticated
     /// fail-closed: an accepted credential OPENs a session (assigning a monotonic id) and replies
     /// `REASON_OPEN`; a rejected credential replies `REASON_REJECTED` then closes (admits nothing).
-    fn dispatch_connect(&mut self, frame_len: usize, typ: u8, authenticator: &impl Authenticator) -> usize {
+    fn dispatch_connect(&mut self, frame_len: usize, typ: u8, authenticator: &impl Authenticator) -> IngressActivity {
         if typ != TYP_SESSION_CONNECT {
             // Non-CONNECT first frame (e.g. an unauthenticated COMMAND): close, no reply (design §5.4).
             self.closed = true;
-            return 0;
+            return IngressActivity::None;
         }
         let outcome = authenticator.authenticate(&self.recv_buf[FRAME_HEADER_LEN..frame_len]);
         match outcome {
@@ -278,34 +332,73 @@ impl ClientConnection {
                 });
                 self.enqueue(&session::encode_event(session_id, REASON_OPEN));
                 self.consume_front(frame_len);
-                1
+                // A successful handshake is client activity on the MEASURED path (a cached-clock deadline
+                // refresh, NO clock read).
+                IngressActivity::Command
             }
             AuthOutcome::Rejected => {
                 // Reply REJECTED (session_id 0), then close — fail-closed, admit nothing (D15/§7).
                 self.enqueue(&session::encode_event(0, REASON_REJECTED));
                 self.consume_front(frame_len);
                 self.closed = true;
-                0
+                IngressActivity::None
             }
         }
     }
 
-    /// Handle a frame on an AUTHENTICATED connection: only `SESSION_COMMAND` is accepted. A second
-    /// `SESSION_CONNECT` closes (one session per connection). A command is validated fail-closed
-    /// (session-id match, strictly-monotonic seq, decodable D6 command) then, subject to back-pressure,
-    /// appended to the log with its `seq` pushed onto the pending FIFO.
-    fn dispatch_command(&mut self, frame_len: usize, typ: u8, log: &mut Log) -> usize {
-        if typ == TYP_SESSION_CONNECT {
-            self.closed = true; // one session per connection — the hard cap of 1 (design §1/§5.5)
-            return 0;
+    /// Handle a frame on an AUTHENTICATED connection, COMMAND-FIRST (L3.1b design §3): the measured hot
+    /// path is a SINGLE `typ == TYP_SESSION_COMMAND` compare — a hair FEWER than L3.1a's two-comparison
+    /// guard, never more. A `SESSION_COMMAND` is validated + appended ([`dispatch_command_frame`]); a
+    /// `SESSION_KEEPALIVE` is validated + consumed as pure UNLOGGED liveness ([`dispatch_keepalive`]); any
+    /// other typ (a second `SESSION_CONNECT` — one session per connection — or an unknown typ) fails
+    /// closed (design §1/§5.4/§5.5).
+    fn dispatch_command(&mut self, frame_len: usize, typ: u8, log: &mut Log) -> IngressActivity {
+        if typ == TYP_SESSION_COMMAND {
+            self.dispatch_command_frame(frame_len, log)
+        } else if typ == TYP_SESSION_KEEPALIVE {
+            self.dispatch_keepalive(frame_len)
+        } else {
+            self.closed = true; // a second SESSION_CONNECT or an unknown typ ⇒ close (design §5.4/§5.5)
+            IngressActivity::None
         }
-        if typ != TYP_SESSION_COMMAND {
-            self.closed = true; // unknown typ on an authenticated connection (design §5.4)
-            return 0;
+    }
+
+    /// Validate + consume a `SESSION_KEEPALIVE` on an authenticated connection (L3.1b design §3): the
+    /// payload must be EXACTLY the 8-byte assigned `session_id`. A wrong length or a mismatched id fails
+    /// closed (close ⇒ [`IngressActivity::None`]). A valid keep-alive is consumed as pure liveness — NO
+    /// log append, NO response, NO `seq` change (unlogged, SPEC §9) — and returns
+    /// [`IngressActivity::Keepalive`], the OFF-the-measured-path activity the liveness duty refreshes its
+    /// deadline from with a FRESH clock read ([`crate::session_node`]).
+    fn dispatch_keepalive(&mut self, frame_len: usize) -> IngressActivity {
+        if frame_len != FRAME_HEADER_LEN + SESSION_KEEPALIVE_PAYLOAD_LEN {
+            self.closed = true; // a KEEPALIVE payload must be EXACTLY the 8-byte session_id (design §3)
+            return IngressActivity::None;
         }
+        let payload = &self.recv_buf[FRAME_HEADER_LEN..frame_len];
+        let session_id = u64::from_le_bytes(payload[0..8].try_into().expect("8-byte session_id"));
+        let assigned_id = self
+            .session
+            .as_ref()
+            .expect("authenticated ⇒ session present")
+            .session_id;
+        if session_id != assigned_id {
+            self.closed = true; // wrong session id — session binding enforced on the keep-alive path too
+            return IngressActivity::None;
+        }
+        // Consume the frame (stale-byte hygiene: a fixed 8-byte payload, edge-parsed, never claimed into
+        // a ring — the L3.1a obligation-2 property holds). Unlogged: no append, no response, no seq change.
+        self.consume_front(frame_len);
+        IngressActivity::Keepalive
+    }
+
+    /// Validate + append a `SESSION_COMMAND` on an authenticated connection (the L3.1a command path,
+    /// UNCHANGED): fail-closed on a wrong length / session-id / non-monotonic seq / undecodable command,
+    /// then — subject to back-pressure (ABORT/redeliver, NOT close) — append to the log with its `seq`
+    /// pushed onto the pending FIFO.
+    fn dispatch_command_frame(&mut self, frame_len: usize, log: &mut Log) -> IngressActivity {
         if frame_len != FRAME_HEADER_LEN + SESSION_COMMAND_PAYLOAD_LEN {
             self.closed = true; // a COMMAND payload must be EXACTLY the 32-byte record
-            return 0;
+            return IngressActivity::None;
         }
 
         // Extract the fixed fields (owned) so the receive-buffer borrow ends before any mutation.
@@ -321,32 +414,34 @@ impl ClientConnection {
         };
         if session_id != assigned_id {
             self.closed = true; // wrong session id — session binding (design §1 step 3)
-            return 0;
+            return IngressActivity::None;
         }
         if seq <= last_seq {
             self.closed = true; // non-monotonic seq (replay/reorder) — exactly-once foundation
-            return 0;
+            return IngressActivity::None;
         }
         if Command::decode(&command16).is_err() {
             self.closed = true; // undecodable command (D6 codec) — fail-closed before any append
-            return 0;
+            return IngressActivity::None;
         }
 
         // BACK-PRESSURE (ABORT/redeliver, NOT close, design §3/§7): a full in-flight FIFO or a full log
         // leaves the frame buffered and last_seq unchanged, so it redelivers and applies EXACTLY ONCE
         // once the pressure clears (the client's TCP window fills, propagating back-pressure).
         if self.pending.len() >= MAX_IN_FLIGHT {
-            return 0;
+            return IngressActivity::None;
         }
         if log.append(&command16).is_err() {
-            return 0; // LogFull ⇒ ABORT/redeliver
+            return IngressActivity::None; // LogFull ⇒ ABORT/redeliver
         }
 
         // Committed: record the seq for correlation (NOT logged), advance last_seq, consume the frame.
         self.pending.push_back(seq);
         self.session.as_mut().expect("authenticated ⇒ session present").last_seq = seq;
         self.consume_front(frame_len);
-        1
+        // A committed command is client activity on the MEASURED path (a cached-clock deadline refresh,
+        // NO clock read — what keeps the reused session-tcp-rt baseline honest).
+        IngressActivity::Command
     }
 
     /// Non-blocking read of available bytes into the free tail of the receive buffer. EOF (`Ok(0)`) or a

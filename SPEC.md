@@ -1,6 +1,6 @@
 # Conclave — Specification
 
-> Status: **FROZEN v1.14** · D1–D16 · 2026-07-11 (**v1.14 (2026-07-11), operator-directed via the L3.1 Ambiguity Sweep:** §10 current-slice advanced L3.0→**L3.1a** (the thin-client COMMAND layer over TCP — the FIRST untrusted-input boundary). **D15 MECHANISM (partly) RESOLVED** — the fail-closed seam ships a `ConstantToken` node-held-token authenticator (a length-bounded `credentials` compare; an empty configured token is refused fail-closed at construction; wrong/empty/mismatched ⇒ close; the mechanism DEPTH — rotation/timing-safe-compare/mTLS/challenge-response — stays OPEN → L9). **D5 recomposed-prior gate BUILT** — `drift::compose_prior` Σ-composes the transport floor (per offered rate) with the software floor's rate-independent lowest point, so the L3.1a LAYER is diffed D4 vs `log-apply-rt` ⊕ `tcp-loopback-rt` and D12 vs `inproc-ring-rt` ⊕ `tcp-loopback-rt` (the socket floor is credited, not gated on). L3.1a resolves via the operator 4-fork Ambiguity Sweep (sub-slice L3.1a now / one-thread composed duties / node-token fail-closed default / build tooling + record D10); keep-alives + liveness + session-timeout → L3.1b. **v1.13 (2026-07-11), operator-directed via the L3 Ambiguity Sweep:** §10 current-slice advanced L2→**L3.0** (the client↔node TRANSPORT floor). **D5 RESOLVED** — the same-host client↔node transport is **TCP** (the D9 null hypothesis; the D14 thin-client divergence from Aeron's shm-CnC media-driver path — a single bidirectional connection, connect-from-any-pod, TLS-ready; the ~10 µs kernel-socket price vs shm's ~1 µs is RECORDED, not hidden; UDS/UDP rejected-with-reasons; "same-host" in §12 rung 3 now means the FLOOR VENUE — loopback = the transport's speed-of-light — not a product constraint, the product edge is any-pod TCP). L3 is sliced into an ordered sub-series **L3.0** (the `tcp-loopback-rt` floor + this §8 batch) / **L3.1** (the thin-client layer + the five L2→L3 obligation discharges) / **L3.C** (the containerized characterization, parallel + non-gating). **D15 NEW** — auth/confidentiality (the §7 client↔node edge, the FIRST untrusted-input boundary): a fail-closed SEAM at L3.1 (a credentials field + an injected authenticator hook + a CLOSED default = a self-managed node-generated token, k8s-secret-mountable — zero-config AND closed) with the mechanism DEPTH left OPEN; until resolved the edge fails closed. **D16 NEW** — the containerized characterization: run the floor binaries in a real EKS pod (default seccomp, CFS quota, unpinned) as a DISCLOSED, non-gating artifact (the D10 rig stays the frozen ruler), the ONLY venue the D13 spin-vs-park CFS-quota THROTTLE delta is measurable (L2 disclosed only the quiet-box park-wake); a pre-registered D13 hypothesis. Ratified via the operator Ambiguity Sweep (TCP / sub-series / fail-closed-token / EKS-L3.C). **v1.12 (2026-07-11), operator-directed:** D14 amended — **thin client** added as commitment (6): the Conclave client connects over a standard transport (no media-driver dependency), a single bidirectional connection, and does NOT participate in consensus (as Aeron's client already doesn't — Conclave sheds the transport/ops weight, not consensus); connect-to-any-node the default; leader-routing/transport/idempotency-depth bind at L3/L4/L9, measured. **v1.11 (2026-07-11), operator-directed:** D14 amended — **auto-discovering membership** added as low-ops commitment (5): cluster members discover each other via cloud-native UNICAST service discovery (k8s DNS/API-driven, no hand-maintained static member list; multicast banned by D11). Discovery is liveness (unlogged, §9); membership *admission* stays a logged consensus decision, preserving determinism. Binds the L4 membership/discovery §8 decision (k8s-native DNS the D11-presumptive default). **v1.10 (2026-07-11):** §10 current-slice advanced L1→L2 — **single-node log append+apply+respond** DONE + within budget: the runtime crate `conclave-core` (framing lifted in + the append-only position-indexed log + the controlledPoll apply loop + the register-file state machine + the injected idle strategy + the node duty-cycle runner), the `log-apply-rt` floor, and the **FIRST D12-GATING cumulative verdict** (`PASS WithinBudget` D4 vs framed + `PASS D12WithinEnvelope` D12 vs the composed ring floor, on the D10 recording). **D6 RESOLVED** (the opaque-payload apply contract + a `[u64;8]` order-sensitive SET/ADD register file); **D13 bound** (BusySpin committed baseline + disclosed Backoff sweep); determinism spine goes live. Ratified via the operator Ambiguity Sweep. **v1.9 (2026-07-11), operator-directed:** **D14 NEW** — operational simplicity / low-ops / approachability as a first-class product objective: Conclave must impose materially less operational burden, required expertise, and config surface than Aeron-Cluster (self-managing snapshots, self-managing log/segment files, safe zero-config defaults, no distributed-systems expertise for the default experience). It is the get-out-the-way spine applied to OPERATION, reconciled with D11 and the D7/D13 "safe default + available advanced knob" pattern; binds L6/L8/L10. **v1.8 (2026-07-11):** §10 current-slice advanced S0→L1 — the FIRST product-code rung landed: the Aeron-lineage commit-latch framing ring + the `framed-ring-rt` floor probe + the first REAL cross-layer drift verdict (`diff_cross_layer` / `drift-gate --prior-layer`), `PASS WithinBudget` vs the `inproc-ring-rt` ring floor after the FIND-1-9 measure-first fix (a cached consumer index + a 128-byte `CachePadded` that removed the cross-core traffic a session-1 recording measured as a 2.11× → 1.23× 1M breach); **D12 cumulative disclosure begins** (disclosed at L1). L1 ratified via the operator Ambiguity Sweep (Aeron Option A framing / RT + cross-layer diff / minimal 8-byte header). **v1.7 (2026-07-10), operator-directed, informed by `AERON_REFERENCE.md` + the legacy consensus evidence: **D7 reframed** — durability is a runtime *knob* on a durable-position watermark, not an architectural fork; Branch B = replication-as-durability is the **presumptive default** (gate-confirmed), parallel to D8's Raft-presumptive. **D8 sharpened** — a Raft library covers only the ~10% safety-critical control core; the data plane is Conclave's regardless and the comparison is made AT the data plane; **openraft DEMOTED** on prior measured evidence (the legacy ripped it out as a performance dog); a **FRESH Aeron-lineage integrated build leads** with Aeron-Cluster the PRIMARY teacher; the **legacy native consensus is a CAUTIONARY reference + test-harvest source, NOT a transplant** (consistent with "code is not carried"). **D13 NEW** — idle strategy = bounded-backoff default, injectable per duty, measured spin-vs-park under CFS quota. **§9 refined** — the log is one artifact viewed many ways; positions are monotonic u64; back-pressure is a non-blocking return code.) · v1.6: D12 cumulative drift envelope · operator sign-off recorded
+> Status: **FROZEN v1.15** · D1–D16 · 2026-07-12 (**v1.15 (2026-07-12), operator-directed via the L3.1b Ambiguity Sweep:** §10 current-slice advanced L3.1a→**L3.1b** (the thin-client LIVENESS layer — a client→node `SESSION_KEEPALIVE` typ + a cached-clock session-timeout, all UNLOGGED per §9). It is the node's FIRST clock read, confined to the management/liveness duty — the apply path (`log.poll_apply`) stays byte-for-byte UNCHANGED, so the L2/L3.1a byte-identical-replay determinism spine and the committed `session-tcp-rt` baseline are untouched. Operator-sub-sliced OFF the measured hot path, so it **REUSES the `session-tcp-rt` baseline with NO new D10 recording**; the co-equal drift oracle is STRUCTURAL — a counting-clock proves a COMMAND incurs NO clock read (Aeron cached-clock: the real clock is sampled on a bounded `CLOCK_REFRESH_CYCLES` cadence + one fresh read per off-path KEEPALIVE), verified in the MEASURED ping-pong-under-BusySpin regime the baseline was recorded in. No new §8 decision (L3.1b was pre-ratified in the v1.14 sweep; it discharges §9 keep-alives-not-logged + the D14 safe zero-config default timeout + the D15 no-keep-alive-auth-bypass). The 3 design forks resolved via the operator Ambiguity Sweep: Aeron cached-clock / connection-level timeout (a silent pre-auth squatter also times out — a DoS defense) / client→node keep-alive with no reply. **v1.14 (2026-07-11), operator-directed via the L3.1 Ambiguity Sweep:** §10 current-slice advanced L3.0→**L3.1a** (the thin-client COMMAND layer over TCP — the FIRST untrusted-input boundary). **D15 MECHANISM (partly) RESOLVED** — the fail-closed seam ships a `ConstantToken` node-held-token authenticator (a length-bounded `credentials` compare; an empty configured token is refused fail-closed at construction; wrong/empty/mismatched ⇒ close; the mechanism DEPTH — rotation/timing-safe-compare/mTLS/challenge-response — stays OPEN → L9). **D5 recomposed-prior gate BUILT** — `drift::compose_prior` Σ-composes the transport floor (per offered rate) with the software floor's rate-independent lowest point, so the L3.1a LAYER is diffed D4 vs `log-apply-rt` ⊕ `tcp-loopback-rt` and D12 vs `inproc-ring-rt` ⊕ `tcp-loopback-rt` (the socket floor is credited, not gated on). L3.1a resolves via the operator 4-fork Ambiguity Sweep (sub-slice L3.1a now / one-thread composed duties / node-token fail-closed default / build tooling + record D10); keep-alives + liveness + session-timeout → L3.1b. **v1.13 (2026-07-11), operator-directed via the L3 Ambiguity Sweep:** §10 current-slice advanced L2→**L3.0** (the client↔node TRANSPORT floor). **D5 RESOLVED** — the same-host client↔node transport is **TCP** (the D9 null hypothesis; the D14 thin-client divergence from Aeron's shm-CnC media-driver path — a single bidirectional connection, connect-from-any-pod, TLS-ready; the ~10 µs kernel-socket price vs shm's ~1 µs is RECORDED, not hidden; UDS/UDP rejected-with-reasons; "same-host" in §12 rung 3 now means the FLOOR VENUE — loopback = the transport's speed-of-light — not a product constraint, the product edge is any-pod TCP). L3 is sliced into an ordered sub-series **L3.0** (the `tcp-loopback-rt` floor + this §8 batch) / **L3.1** (the thin-client layer + the five L2→L3 obligation discharges) / **L3.C** (the containerized characterization, parallel + non-gating). **D15 NEW** — auth/confidentiality (the §7 client↔node edge, the FIRST untrusted-input boundary): a fail-closed SEAM at L3.1 (a credentials field + an injected authenticator hook + a CLOSED default = a self-managed node-generated token, k8s-secret-mountable — zero-config AND closed) with the mechanism DEPTH left OPEN; until resolved the edge fails closed. **D16 NEW** — the containerized characterization: run the floor binaries in a real EKS pod (default seccomp, CFS quota, unpinned) as a DISCLOSED, non-gating artifact (the D10 rig stays the frozen ruler), the ONLY venue the D13 spin-vs-park CFS-quota THROTTLE delta is measurable (L2 disclosed only the quiet-box park-wake); a pre-registered D13 hypothesis. Ratified via the operator Ambiguity Sweep (TCP / sub-series / fail-closed-token / EKS-L3.C). **v1.12 (2026-07-11), operator-directed:** D14 amended — **thin client** added as commitment (6): the Conclave client connects over a standard transport (no media-driver dependency), a single bidirectional connection, and does NOT participate in consensus (as Aeron's client already doesn't — Conclave sheds the transport/ops weight, not consensus); connect-to-any-node the default; leader-routing/transport/idempotency-depth bind at L3/L4/L9, measured. **v1.11 (2026-07-11), operator-directed:** D14 amended — **auto-discovering membership** added as low-ops commitment (5): cluster members discover each other via cloud-native UNICAST service discovery (k8s DNS/API-driven, no hand-maintained static member list; multicast banned by D11). Discovery is liveness (unlogged, §9); membership *admission* stays a logged consensus decision, preserving determinism. Binds the L4 membership/discovery §8 decision (k8s-native DNS the D11-presumptive default). **v1.10 (2026-07-11):** §10 current-slice advanced L1→L2 — **single-node log append+apply+respond** DONE + within budget: the runtime crate `conclave-core` (framing lifted in + the append-only position-indexed log + the controlledPoll apply loop + the register-file state machine + the injected idle strategy + the node duty-cycle runner), the `log-apply-rt` floor, and the **FIRST D12-GATING cumulative verdict** (`PASS WithinBudget` D4 vs framed + `PASS D12WithinEnvelope` D12 vs the composed ring floor, on the D10 recording). **D6 RESOLVED** (the opaque-payload apply contract + a `[u64;8]` order-sensitive SET/ADD register file); **D13 bound** (BusySpin committed baseline + disclosed Backoff sweep); determinism spine goes live. Ratified via the operator Ambiguity Sweep. **v1.9 (2026-07-11), operator-directed:** **D14 NEW** — operational simplicity / low-ops / approachability as a first-class product objective: Conclave must impose materially less operational burden, required expertise, and config surface than Aeron-Cluster (self-managing snapshots, self-managing log/segment files, safe zero-config defaults, no distributed-systems expertise for the default experience). It is the get-out-the-way spine applied to OPERATION, reconciled with D11 and the D7/D13 "safe default + available advanced knob" pattern; binds L6/L8/L10. **v1.8 (2026-07-11):** §10 current-slice advanced S0→L1 — the FIRST product-code rung landed: the Aeron-lineage commit-latch framing ring + the `framed-ring-rt` floor probe + the first REAL cross-layer drift verdict (`diff_cross_layer` / `drift-gate --prior-layer`), `PASS WithinBudget` vs the `inproc-ring-rt` ring floor after the FIND-1-9 measure-first fix (a cached consumer index + a 128-byte `CachePadded` that removed the cross-core traffic a session-1 recording measured as a 2.11× → 1.23× 1M breach); **D12 cumulative disclosure begins** (disclosed at L1). L1 ratified via the operator Ambiguity Sweep (Aeron Option A framing / RT + cross-layer diff / minimal 8-byte header). **v1.7 (2026-07-10), operator-directed, informed by `AERON_REFERENCE.md` + the legacy consensus evidence: **D7 reframed** — durability is a runtime *knob* on a durable-position watermark, not an architectural fork; Branch B = replication-as-durability is the **presumptive default** (gate-confirmed), parallel to D8's Raft-presumptive. **D8 sharpened** — a Raft library covers only the ~10% safety-critical control core; the data plane is Conclave's regardless and the comparison is made AT the data plane; **openraft DEMOTED** on prior measured evidence (the legacy ripped it out as a performance dog); a **FRESH Aeron-lineage integrated build leads** with Aeron-Cluster the PRIMARY teacher; the **legacy native consensus is a CAUTIONARY reference + test-harvest source, NOT a transplant** (consistent with "code is not carried"). **D13 NEW** — idle strategy = bounded-backoff default, injectable per duty, measured spin-vs-park under CFS quota. **§9 refined** — the log is one artifact viewed many ways; positions are monotonic u64; back-pressure is a non-blocking return code.) · v1.6: D12 cumulative drift envelope · operator sign-off recorded
 > Mantra: **get out the way.** The hardware's capability is the target; software's only job is to stay out of its way.
 
 ---
@@ -91,79 +91,79 @@ The eventual core: a replicated log in total order; each node runs a single-thre
 
 ## 10. Scope — current thin vertical slice
 
-**Slice L3.1a — the thin-client COMMAND layer over TCP** (§12 rung 3, sub-slice L3.1a; the second sub-slice
-of the L3 sub-series L3.0 floor / **L3.1a layer** / L3.1b liveness / L3.C characterization). This slice
-builds the FIRST real client↔node **command** layer over the committed TCP floor and drift-gates it against
-the **recomposed prior** — and it is the **FIRST untrusted-input boundary** (§7): every wire byte is
-adversary-shaped. It **(partly) resolves D15** (the auth MECHANISM = a `ConstantToken` fail-closed default;
-depth → L9) and **builds the D5 recomposed-prior gate** (`drift::compose_prior`). Operator-sub-sliced:
-**keep-alives + the management/liveness duty + the session-timeout decision are L3.1b** (off the measured
-hot path — they reuse this slice's baseline). A real cross-PROCESS **framed-session round-trip over TCP**
-(SESSION_CONNECT handshake with the node token → SESSION_EVENT{OPEN}; then SESSION_COMMAND{session_id, seq,
-ADD} → SESSION_RESPONSE{seq, post-apply value}, to a separate `conclave-node` child running the real
-`SessionNode`, state-entangled and identity-verified) is measured as the `session-tcp-rt` LAYER; its D4/D12
-verdict is against the recomposed prior (a raw diff vs the sub-µs `log-apply-rt` would gate on the socket's
-hardware floor, not the layer — D5). Ratified via the operator 4-fork Ambiguity Sweep (sub-slice L3.1a now
-/ one-thread composed duties / node-token fail-closed default / build tooling + record D10). Consulted
-`AERON_REFERENCE.md` Cluster §1.5 (ClusterSession lifecycle / authenticator / keep-alives-not-logged), §1.2
-(ingress → log, ABORT back-pressure), Concurrency §1.1 (composable duties).
+**Slice L3.1b — the thin-client LIVENESS layer** (§12 rung 3, sub-slice L3.1b; the third sub-slice of the
+L3 sub-series L3.0 floor / L3.1a layer / **L3.1b liveness** / L3.C characterization). This slice builds the
+UNLOGGED liveness surface OVER the committed L3.1a command layer: a client→node `SESSION_KEEPALIVE` typ
+(refreshes a node-local `last_activity` — NOT logged, §9; no reply), a **cached-clock management/liveness
+duty** (the node's FIRST clock read — Aeron's CachedNanoClock: a cached `u64` on the hot loop, the real
+clock sampled on a bounded cadence), and a **session-timeout DECISION** (an idle connection closes; a
+LOCAL close at single-node — NOT yet a logged `SessionCloseEvent`, which becomes a consensus decision at
+L5/L9 per Aeron Cluster §1.5). Operator-sub-sliced OFF the measured hot path, so it **REUSES the committed
+`session-tcp-rt` baseline with NO new D10 recording** — the apply path (`log.poll_apply`) is byte-for-byte
+UNCHANGED (the L2/L3.1a byte-identical-replay determinism spine intact; the clock NEVER enters the log, a
+response, or the serialized state), so the co-equal drift oracle is **STRUCTURAL**: a counting-clock proves
+a COMMAND incurs NO clock read (the load-bearing proof of the baseline reuse, since on a ~14 µs socket floor
+D4's 2× is a weak oracle). No new §8 decision (L3.1b was pre-ratified in the v1.14 sweep; it discharges §9
+keep-alives-not-logged + the D14 safe zero-config default timeout + the D15 no-keep-alive-auth-bypass). The
+3 design forks resolved via the operator Ambiguity Sweep: **Aeron cached-clock** (the real clock on a
+`CLOCK_REFRESH_CYCLES` cadence + one fresh read per off-path KEEPALIVE — a COMMAND never reads it) / a
+**connection-level timeout** (seeded at construction — a silent PRE-AUTH squatter also times out, a DoS
+defense for the hard-cap-of-1 session slot) / **client→node keep-alive with no reply** (fire-and-forget
+liveness, node death detected client-side via TCP RST/EOF). Consulted `AERON_REFERENCE.md` Cluster §1.5
+(sessions are replicated state, keep-alives are not — `onSessionKeepAlive` refreshes a `transient`
+`timeOfLastActivityNs`, only the timeout DECISION is logged) + Concurrency §1.1 (CachedNanoClock — read the
+clock once per duty cycle, share the cached value).
 
-**Slices 0 + L1 + L2 + L3.0 — COMPLETE** (the ruler engine + the ring / UDP-loopback / `fdatasync-page-write`
-/ `shm-ipc-rt` hardware floors + the commit-latch framing ring + the single-node log/apply/respond runtime
-`conclave-core` + the `tcp-loopback-rt` transport floor + the first cross-layer / first D12-GATING / first
-PEER-floor drift verdicts; see PLAN). Their ACs remain the standing floor L3.1a builds on: **S0 AC1–AC7**
-(open-loop CO-corrected tail-only harness + `RUN VALID`/`RUN INVALID`; ring/UDP/fdatasync/shm floors) · **L1**
-the commit-latch framing ring + the `framed-ring-rt` floor + `diff_cross_layer` · **L2** the `conclave-core`
+**Slices 0 + L1 + L2 + L3.0 + L3.1a — COMPLETE** (the ruler engine + the ring / UDP-loopback /
+`fdatasync-page-write` / `shm-ipc-rt` hardware floors + the commit-latch framing ring + the single-node
+log/apply/respond runtime `conclave-core` + the `tcp-loopback-rt` transport floor + the thin-client COMMAND
+layer over TCP; the first cross-layer / first D12-GATING / first PEER-floor / first recomposed-prior drift
+verdicts; see PLAN). Their ACs remain the standing floor L3.1b builds on: **S0 AC1–AC7** (open-loop
+CO-corrected tail-only harness + `RUN VALID`/`RUN INVALID`; ring/UDP/fdatasync/shm floors) · **L1** the
+commit-latch framing ring + the `framed-ring-rt` floor + `diff_cross_layer` · **L2** the `conclave-core`
 log/apply/respond runtime + the `log-apply-rt` floor + `diff_cumulative` (D6 resolved; determinism spine
-live) · **L3.0** the committed `tcp-loopback-rt` floor (D5 = TCP) + the recomposed-prior gate BASIS.
+live) · **L3.0** the committed `tcp-loopback-rt` floor (D5 = TCP) + the recomposed-prior gate BASIS · **L3.1a**
+the thin-client `SessionNode` COMMAND layer + the D15 `ConstantToken` fail-closed auth + the committed
+`session-tcp-rt` LAYER baseline + the `drift::compose_prior` recomposed-prior gate BUILT (in `just ci`).
 
-L3.1a acceptance criteria:
-- **L3.1a-AC1 (D5/D14 — the layer)** — a one-thread, composed-duty `conclave_core::SessionNode` over a
-  single bidirectional connected `TcpStream` (non-blocking): a connection-servicing duty (TCP read → decode
-  → auth/append) + the UNCHANGED L2 apply duty (`log.poll_apply`) + an egress duty (drain the response ring,
-  pair the pending `seq`, TCP write). The wire IS the L1/L2 8-byte header (all fields LITTLE-ENDIAN,
-  require-zero header pad) + new typs `SESSION_CONNECT=3` / `SESSION_EVENT=4` / `SESSION_COMMAND=5` /
-  `SESSION_RESPONSE=6`; NO fragmentation over the stream. Single-writer `&mut`, no lock/CAS, no clock/RNG on
-  any path. Pure `std` — no new dependency.
-- **L3.1a-AC2 (D15 — fail-closed auth, the FIRST untrusted-input boundary)** — a length-bounded
-  `credentials` field in SESSION_CONNECT + an injected `Authenticator` + a CLOSED default `ConstantToken`
-  (a node-held token; **an empty configured token is refused fail-closed at construction**, and empty
-  credentials never authenticate). Until authenticated the ONLY accepted typ is SESSION_CONNECT; a
-  wrong/empty credential ⇒ SESSION_EVENT{REJECTED, session_id=0} + close (no command applies); any other
-  first frame ⇒ close. A fail-open default is a BLOCKER (Aeron's shipped allow-all default is forbidden,
-  §7). Mechanism DEPTH (rotation, timing-safe compare, mTLS/TLS, challenge-response) is OPEN → L9. Sessions
-  are NOT logged at L3.1a (§9 — the register file has no session-dependent state).
-- **L3.1a-AC3 (correlation + back-pressure + the 5 L2→L3 obligations)** — a node-local monotonic
-  `session_id` counter (NOT RNG) + per-session strictly-monotonic `seq` (the exactly-once foundation; a
-  replay/reorder/wrong-session ⇒ close) correlate each RESPONSE. Non-blocking end-to-end back-pressure is
-  ABORT/redeliver (log/ring/send-buffer full ⇒ do not consume the frame, redeliver — exactly-once
-  preserved; NEVER close, NEVER lose a command). The five L2→L3 obligations are discharged: **max-frame
-  bound** (reject `len > MAX_WIRE_FRAME` on the header before any payload read/alloc — a huge-length DoS
-  defense), **stale-byte hygiene**, **Claim-`Drop`-abort** (a dropped-uncommitted claim rewrites to
-  PADDING; `commit` defeats it), **decode-halt-close** (a malformed wire frame ⇒ close + is countable),
-  **cgroup-bounded** buffers + a hard session cap of 1 (auto-derivation from `memory.max` → L10). Plus the
-  wire pins: LITTLE-ENDIAN command operand + require-zero command pad bytes (byte-no-ops on the LE targets).
-- **L3.1a-AC4 (D10 — the measured layer)** — the `session-tcp-rt` LAYER probe (`SessionTcpProbe` client
-  driving a real cross-PROCESS `conclave-node` child; distinct `child_pid()`, SIGKILL ⇒ LostSample,
-  `--corrupt` node ⇒ LostSample; state-entangled anti-phantom) via `floor --probe session`, and the
-  committed two-stage baseline `bench/baselines/session-tcp-rt.json` (N=7×M=3 median-of-medians on the
-  ephemeral pinned `c7g.xlarge`, linux/aarch64, BusySpin), recorded via
-  `just record-baseline session bench/baselines/session-tcp-rt.json`; the grid (mirrors tcp's
-  `[10k,50k,400k,800k]`) is validated by the first D10 recording, non-reproducible/unsustainable points
-  dropped (the S0.2/L3.0 precedent). In-band D10-authenticity teeth.
-- **L3.1a-AC5 (D5 — the recomposed-prior gate, GATING)** — `drift::compose_prior(transport, software)`
-  Σ-composes per offered rate: `composed(R).percentile = transport(R).percentile + software.lowest.percentile`
-  (the software floor is rate-independent in its band, so its lowest-rate point is the conservative Σ term),
-  `max_throughput = transport`'s (the bottleneck). `just ci` gains the L3.1a line: `drift-gate
-  --recomposed-transport tcp-loopback-rt --recomposed-software log-apply-rt --recomposed-floor
-  inproc-ring-rt --candidate session-tcp-rt` — D4 = `diff_cross_layer(compose_prior(tcp, log), session)`,
-  D12 = `diff_cumulative(compose_prior(tcp, ring), session)`; exit 0 iff BOTH pass; D12 disclosure printed.
-  The gate has teeth (a fabricated over-budget candidate FAILS). NOTE: on a ~14 µs socket floor, D4's
-  multiplicative 2× is a weak oracle — the SPEC §5 forbidden-pattern trace is the load-bearing review.
-- **L3.1a-AC6 (the ENVELOPE update)** — `bench/baselines/ENVELOPE.md` gains §1e (the L3.1a LAYER, MEASURED
-  recomposed cumulative) and updates §2 (the recomposed-prior gate BUILT; the honesty notes: the require-zero
-  pad-check is a sub-noise conservative-direction code↔baseline skew; the D12 ring term is a round-trip floor
-  vs the candidate's one-way response ring, so D12 is slightly flattered — immaterial, D4 binds).
+L3.1b acceptance criteria:
+- **L3.1b-AC1 (§9/D14 — the KEEPALIVE wire typ + the liveness duty)** — an additive client→node
+  `SESSION_KEEPALIVE=7` typ (payload = the 8-byte `session_id`, LE; NO seq, NO reply — the node never
+  encodes one), validated + consumed as pure UNLOGGED liveness (NO log append, NO response, NO seq change),
+  and a `SessionLiveness` cached-clock management duty polled once per duty cycle. An injected monotonic
+  `Clock` (`SystemClock` = `Instant`-based, vDSO `CLOCK_MONOTONIC`, D11-clean; NOT `SystemTime`); the apply
+  path stays byte-for-byte UNCHANGED. Pure `std` — no new dependency. `MAX_WIRE_FRAME` unchanged (8B < 32B
+  command). The `dispatch_command` branches are command-first so the hot COMMAND path keeps a single `typ`
+  compare (a hair fewer than L3.1a).
+- **L3.1b-AC2 (Aeron cached-clock — the node's FIRST clock read, OFF the measured path)** — the real clock
+  is sampled into a cached `u64` ONLY on a bounded cadence (`CLOCK_REFRESH_CYCLES` duty cycles, busy or
+  idle) PLUS one fresh read per valid KEEPALIVE (off the measured command path — the `session-tcp-rt` probe
+  sends none). A COMMAND / CONNECT (the MEASURED path) refreshes its liveness deadline from the CACHED value
+  with **NO clock read** — so a saturated command stream reads the clock ~once per `CLOCK_REFRESH_CYCLES`
+  commands (amortized ~0), never a per-command syscall (SPEC §5 forbidden-pattern-2/6). No `HashMap`/RNG; no
+  wall-clock/RNG anywhere on the apply path (determinism).
+- **L3.1b-AC3 (the session-timeout DECISION — a DoS defense, connection-level, unlogged)** — a `last_activity`
+  anchor seeded at construction (connection-level: a silent connection times out whether or not it
+  authenticated — a silent PRE-AUTH squatter cannot hold the hard-cap-of-1 slot); any dispatched client
+  frame (COMMAND / KEEPALIVE / CONNECT) refreshes it; when `now - last_activity >= timeout` the connection
+  is CLOSED (drop → client EOF). The default timeout is the **D14 safe zero-config default** (`DEFAULT_SESSION_TIMEOUT`
+  = 10 s; injected/config, no tuning), a large timeout injected for a measurement run so liveness never
+  fires mid-sweep. The close is a LOCAL decision at L3.1b — NOT logged (§9); a logged `SessionCloseEvent`
+  is L5/L9. KEEPALIVE fail-closed: a wrong `session_id`, a mis-sized payload, or a KEEPALIVE as a
+  fresh-connection first frame ⇒ close (a keep-alive is NOT a D15 auth bypass).
+- **L3.1b-AC4 (the co-equal STRUCTURAL drift oracle — baseline reuse is HONEST)** — NO new D10 recording
+  (operator directive); the committed `session-tcp-rt` recomposed-prior `just ci` line is UNCHANGED and
+  still PASSES (D4 WithinBudget + D12WithinEnvelope). The co-equal oracle is a counting-clock proof that a
+  COMMAND incurs NO clock read: (i) a saturated pipelined burst (backoff) and (ii) the **MEASURED regime** —
+  a synchronous ping-pong under BusySpin with a ~100 µs inter-command gap (the 10k rate the baseline was
+  recorded in) — both assert real clock reads ≪ commands (RED against a per-command read, GREEN against the
+  cadence-only mechanism). Plus a determinism regression: interleaved keep-alives do not change the
+  byte-identical applied-state projection.
+- **L3.1b-AC5 (the ENVELOPE update + the L3.C obligation)** — `bench/baselines/ENVELOPE.md` gains §1f (the
+  L3.1b liveness layer: baseline reused, no re-record; the structural drift oracle; the first clock read is
+  D11-clean vDSO `Instant`) and the L3.C/D16 stub (§1d) registers the liveness FREEZE-RECOVERY hypothesis
+  (a live-but-throttled session is not false-timed-out under a CFS quota; the cycle-count cadence's detection
+  slack under throttling) — a written forward obligation, characterized (non-gating) at L3.C.
 
 ## 11. Permanent non-goals (definitional — true NEVER)
 

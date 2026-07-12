@@ -14,11 +14,12 @@
 //!
 //! # Identity (production) vs `--corrupt` (the anti-phantom test seam)
 //!
-//! Absent `--corrupt`, the child is the CURRENT L3.1a production entry point: it constructs the REAL
-//! [`conclave_core::session_node::SessionNode`] over the stream (the known [`SESSION_TOKEN`] injected as
-//! the D15 [`ConstantToken`], BusySpin idle — a parked node would inflate the round-trip tail) and runs
-//! its duty loop until the connection closes. `--log-capacity` sizes the child's non-wrapping log to the
-//! whole sweep workload (the driver passes it; default otherwise).
+//! Absent `--corrupt`, the child is the CURRENT L3.1a/L3.1b production entry point: it constructs the
+//! REAL [`conclave_core::session_node::SessionNode`] over the stream (the known [`SESSION_TOKEN`] injected
+//! as the D15 [`ConstantToken`], a monotonic [`SystemClock`] for the L3.1b liveness duty, BusySpin idle —
+//! a parked node would inflate the round-trip tail — and a LARGE measurement timeout so liveness never
+//! fires mid-sweep) and runs its duty loop until the connection closes. `--log-capacity` sizes the child's
+//! non-wrapping log to the whole sweep workload (the driver passes it; default otherwise).
 //!
 //! `--corrupt` instead runs a SEPARATE, bench-local corrupting session-serve loop
 //! ([`corrupting_session_serve`]) that authenticates + handshakes normally but responds with the
@@ -47,8 +48,10 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use conclave_bench::probes::session_tcp::SESSION_TOKEN;
+use conclave_core::clock::SystemClock;
 use conclave_core::command::{Command, State};
 use conclave_core::frame::FRAME_HEADER_LEN;
 use conclave_core::idle::IdleStrategy;
@@ -62,6 +65,11 @@ use conclave_core::session_node::SessionNode;
 /// Default child-log capacity when `--log-capacity` is absent (the crossing tests / a bare invocation).
 /// 8 MiB (≈ 349k round-trips) — the driver's `floor` path passes the workload-sized value instead.
 const DEFAULT_LOG_CAPACITY_BYTES: usize = 8 * 1024 * 1024;
+
+/// The L3.1b session idle-timeout the production node injects for a MEASUREMENT run: 1 day — far longer
+/// than any sweep, so the liveness duty never closes a session mid-recording (design §12). The timeout is
+/// a product feature exercised behaviorally in the `conclave-core` tests, not a measurement variable.
+const MEASUREMENT_SESSION_TIMEOUT: Duration = Duration::from_secs(86_400);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -99,11 +107,21 @@ fn main() -> ExitCode {
             }
         }
     } else {
-        // Production: the REAL SessionNode with the known token + identity apply, BusySpin idle. Runs
-        // until the connection closes (the driver's shutdown ⇒ ingress EOF ⇒ the duty loop returns).
+        // Production: the REAL SessionNode with the known token + identity apply, BusySpin idle, an
+        // injected monotonic SystemClock, and a LARGE measurement timeout so the L3.1b liveness duty
+        // NEVER fires during a recording (the measured path still EXERCISES the per-cycle liveness
+        // overhead — proving it sub-noise vs the reused session-tcp-rt baseline — but never closes
+        // mid-sweep; the timeout is a product feature tested behaviorally, not a measurement variable).
+        // Runs until the connection closes (the driver's shutdown ⇒ ingress EOF ⇒ the duty loop returns).
         let log = Log::with_capacity(cli.log_capacity);
-        let mut node =
-            SessionNode::new(stream, log, ConstantToken::new(SESSION_TOKEN.to_vec())).with_idle(IdleStrategy::BusySpin);
+        let mut node = SessionNode::new(
+            stream,
+            log,
+            ConstantToken::new(SESSION_TOKEN.to_vec()),
+            SystemClock::new(),
+        )
+        .with_idle(IdleStrategy::BusySpin)
+        .with_timeout(MEASUREMENT_SESSION_TIMEOUT);
         let stop = AtomicBool::new(false);
         node.run(&stop);
         ExitCode::SUCCESS

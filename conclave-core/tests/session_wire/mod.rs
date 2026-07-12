@@ -1,38 +1,46 @@
-//! Shared wire-protocol harness for the L3.1a SessionNode behavioral tests (SPEC §12 L3.1a).
+//! Shared wire-protocol harness for the L3.1a/L3.1b SessionNode behavioral tests (SPEC §12).
 //!
-//! Every L3.1a correctness proof drives the REAL `conclave_core::session_node::SessionNode`
-//! composition root over a REAL connected loopback `TcpStream` (the same surface the bench
-//! `conclave-node` child instantiates), and asserts ONLY on what a client observes over the wire:
-//! the `SESSION_EVENT` / `SESSION_RESPONSE` frames the node sends back, and whether the node
-//! CLOSES the connection (the client's read returns EOF). No node internal is inspected — the
-//! prime directive. The test acts as a raw wire client so it can shape adversarial bytes (a
-//! malformed frame, a wrong session_id, a non-monotonic seq, a wrong credential) the way an
-//! untrusted client would — L3.1a is the FIRST untrusted-input boundary (design §0, SPEC §7).
+//! Every correctness proof drives the REAL `conclave_core::session_node::SessionNode` composition
+//! root over a REAL connected loopback `TcpStream` (the same surface the bench `conclave-node` child
+//! instantiates), and asserts ONLY on what a client observes over the wire: the `SESSION_EVENT` /
+//! `SESSION_RESPONSE` frames the node sends back, whether the node CLOSES the connection (the client's
+//! read returns EOF), or — for L3.1b — injected-clock read counts / byte-identical serialized state.
+//! No node internal is inspected — the prime directive. The test acts as a raw wire client so it can
+//! shape adversarial bytes (a malformed frame, a wrong session_id, a KEEPALIVE with a wrong id, a
+//! silent connection) the way an untrusted client would (design §0, SPEC §7).
 //!
-//! INTENDED RED until Step 3 lands `conclave_core::session_node::SessionNode` and
-//! `conclave_core::session::ConstantToken`. The exact constructor/method NAMES here are a
-//! coordination point with the implementer (as in the sibling `framing_ring.rs` /
-//! `command_state_machine.rs` files); the un-fakeable SEMANTICS the tests assert are
-//! design-mandated (design §1–§4, §11). Coordination seams:
-//!   * `SessionNode::new(stream: TcpStream, log: Log, authenticator) -> SessionNode<_>` — the
-//!     composition root over a connected stream; sets the stream non-blocking internally (design
-//!     §3), replies to a valid handshake, applies commands, and CLOSES on any protocol violation.
-//!   * `SessionNode::with_idle(self, IdleStrategy) -> Self`, `SessionNode::run(&mut self, &AtomicBool)`.
+//! INTENDED RED until Step 3 lands `conclave_core::clock::{Clock, SystemClock}`,
+//! `conclave_core::liveness::{SessionLiveness, LivenessAction, DEFAULT_SESSION_TIMEOUT}`, the
+//! `TYP_SESSION_KEEPALIVE` wire typ, and the L3.1b `SessionNode::new(stream, log, auth, clock)` /
+//! `.with_timeout(Duration)` seams. The exact NAMES here are the coordination point with the
+//! implementer; the un-fakeable SEMANTICS the tests assert are design-mandated (L3.1a design §1–§4,
+//! L3.1b design §1–§12). Coordination seams:
+//!   * `SessionNode::new(stream: TcpStream, log: Log, authenticator, clock) -> SessionNode<_, _>` —
+//!     the composition root over a connected stream; sets the stream non-blocking internally, replies
+//!     to a valid handshake, applies commands, refreshes liveness on any dispatched client frame, and
+//!     CLOSES on any protocol violation OR on an idle-timeout (L3.1b design §3/§5/§6).
+//!   * `SessionNode::with_idle(self, IdleStrategy) -> Self`,
+//!     `SessionNode::with_timeout(self, Duration) -> Self`, `SessionNode::run(&mut self, &AtomicBool)`.
 //!   * `ConstantToken::new(expected: Vec<u8>)` — the D15 closed-default authenticator (design §2).
+//!   * `conclave_core::clock::Clock::now_nanos(&self) -> u64` — the injected monotonic clock (L3.1b
+//!     design §4). The production node injects `SystemClock`; the harness injects a `ManualClock`
+//!     (test-advanced) and a read-`CountingClock`, both impl'ing the PUBLIC trait (no test-only variant
+//!     pollutes production).
 //!
-//! The wire grammar this harness encodes/decodes is design §1 (all fields LITTLE-ENDIAN; the
-//! header's two pad bytes are require-zero on the wire). Literals (not imported consts) so the
-//! test does not couple to a const's name; the values are design-pinned for this slice.
+//! The wire grammar this harness encodes/decodes is design §1 (all fields LITTLE-ENDIAN; the header's
+//! two pad bytes are require-zero on the wire). Literals (not imported consts) so the test does not
+//! couple to a const's name; the values are design-pinned for these slices.
 
 #![allow(dead_code)]
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use conclave_core::clock::{Clock, SystemClock};
 use conclave_core::idle::IdleStrategy;
 use conclave_core::log::Log;
 use conclave_core::session::ConstantToken;
@@ -48,6 +56,12 @@ pub const TYP_SESSION_EVENT: u8 = 4;
 pub const TYP_SESSION_COMMAND: u8 = 5;
 /// Wire typ: `SESSION_RESPONSE` (node → client), design §1.
 pub const TYP_SESSION_RESPONSE: u8 = 6;
+/// Wire typ: `SESSION_KEEPALIVE` (client → node), L3.1b design §1. Payload is the 8-byte `session_id`
+/// (LE); no seq, no reply — pure unlogged liveness. Design-pinned literal (not coupled to the const's
+/// name), matching `conclave_core::session::TYP_SESSION_KEEPALIVE`.
+pub const TYP_SESSION_KEEPALIVE: u8 = 7;
+/// `SESSION_KEEPALIVE` payload length (L3.1b design §1): exactly the 8-byte `session_id`.
+pub const SESSION_KEEPALIVE_PAYLOAD_LEN: usize = 8;
 /// `SESSION_EVENT` reason: session established, `session_id` valid (design §1).
 pub const REASON_OPEN: u8 = 0;
 /// `SESSION_EVENT` reason: auth failed / bad connect; `session_id == 0`, node then closes (design §1).
@@ -56,14 +70,101 @@ pub const REASON_REJECTED: u8 = 1;
 pub const OP_SET: u8 = 1;
 /// The register-file `ADD` opcode (design §4 / `command.rs`).
 pub const OP_ADD: u8 = 2;
-/// The node's constant token — the D15 closed default (design §2). The client must present
-/// EXACTLY these bytes to authenticate; any other credential is rejected fail-closed.
+/// The node's constant token — the D15 closed default (design §2). The client must present EXACTLY
+/// these bytes to authenticate; any other credential is rejected fail-closed.
 pub const NODE_TOKEN: &[u8] = b"conclave-l31a-node-secret-token";
 
 /// Bound on how long a wire read waits before it is treated as "no frame / still open" — turns a
 /// would-be hang (a node that neither replies nor closes) into a loud test failure with a deadline,
 /// never a fixed sleep as synchronization.
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// A large liveness timeout the L3.1a tests inject so the L3.1b liveness duty NEVER fires during them
+/// (L3.1b design §12 uses the same "large measurement timeout" posture for the bench recording): the
+/// liveness path is exercised every cycle but never closes a healthy or slow session. Any L3.1a test
+/// that never advances a clock is thereby unaffected by the new layer.
+const LARGE_TIMEOUT: Duration = Duration::from_secs(86_400);
+
+/// Bounded deadline for an "is it STILL open?" probe (`assert_still_open`): a BusySpin node that is
+/// going to time out does so within microseconds of the clock crossing, so a quarter-second of quiet
+/// reliably means "open". A deterministic deadline, never a fixed sleep used as synchronization.
+const OPEN_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+// ------------------------------------------------------------------------------------------------
+// Injected clocks (impl the PUBLIC `conclave_core::clock::Clock` trait; no test-only production seam).
+// ------------------------------------------------------------------------------------------------
+
+/// A test clock whose monotonic value the TEST sets/advances (shared with the node via an `Arc`), so a
+/// timeout is driven by LOGICAL time the test controls — no wall-clock, no fixed sleep (L3.1b design
+/// §4, "tests inject their own `Clock` impls"). Cloning shares the same underlying value: the test
+/// keeps one handle, the node gets another.
+#[derive(Clone)]
+pub struct ManualClock {
+    nanos: Arc<AtomicU64>,
+}
+
+impl ManualClock {
+    /// A manual clock seeded to `start` nanoseconds.
+    pub fn new(start: u64) -> ManualClock {
+        ManualClock {
+            nanos: Arc::new(AtomicU64::new(start)),
+        }
+    }
+
+    /// Set the clock to an absolute nanosecond value (must be monotonic non-decreasing — the caller's
+    /// contract, matching a real monotonic clock).
+    pub fn set(&self, nanos: u64) {
+        self.nanos.store(nanos, Ordering::Release);
+    }
+
+    /// Advance the clock by `by` nanoseconds.
+    pub fn advance(&self, by: u64) {
+        self.nanos.fetch_add(by, Ordering::AcqRel);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_nanos(&self) -> u64 {
+        self.nanos.load(Ordering::Acquire)
+    }
+}
+
+/// A test clock that COUNTS every `now_nanos()` call and returns a FIXED value (below any timeout, so
+/// the node never times out mid-burst). The count — shared with the test via an `Arc` — is the
+/// observable for the L3.1b structural drift oracle (design §11): the node must read the real clock
+/// FAR fewer times than it processes commands, proving no per-command clock read on the measured
+/// command path. Cloning shares the same counter.
+#[derive(Clone)]
+pub struct CountingClock {
+    reads: Arc<AtomicU64>,
+    value: u64,
+}
+
+impl CountingClock {
+    /// A counting clock that always reports `value` nanoseconds and starts with a zero read count.
+    pub fn new(value: u64) -> CountingClock {
+        CountingClock {
+            reads: Arc::new(AtomicU64::new(0)),
+            value,
+        }
+    }
+
+    /// The number of times the node has called `now_nanos()` so far (the observable count).
+    pub fn read_count(&self) -> u64 {
+        self.reads.load(Ordering::Acquire)
+    }
+}
+
+impl Clock for CountingClock {
+    fn now_nanos(&self) -> u64 {
+        self.reads.fetch_add(1, Ordering::AcqRel);
+        self.value
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wire encoding helpers.
+// ------------------------------------------------------------------------------------------------
 
 /// Encode a well-formed frame: header `len` = `8 + payload.len()` (LE i32), version = `FRAME_VERSION`,
 /// the given `typ`, require-zero pad, then the payload (design §1).
@@ -104,6 +205,53 @@ pub fn command_payload(session_id: u64, seq: u64, cmd16: [u8; 16]) -> Vec<u8> {
     p
 }
 
+/// The canonical 8-byte `SESSION_KEEPALIVE` payload: `session_id` only, little-endian (L3.1b design §1).
+pub fn keepalive_payload(session_id: u64) -> Vec<u8> {
+    session_id.to_le_bytes().to_vec()
+}
+
+// ------------------------------------------------------------------------------------------------
+// Node spawning (the composition root under test, over a real loopback connection).
+// ------------------------------------------------------------------------------------------------
+
+/// Spawn the real `SessionNode` (built FROM the accepted server stream — exactly the design §0 model)
+/// on its own duty-loop thread, with an injected `Clock` and idle strategy. `timeout == None` leaves
+/// the CONSTRUCTOR default (`DEFAULT_SESSION_TIMEOUT`) in force — the seam the D14 default-timeout
+/// proof needs; `Some(t)` overrides it via `with_timeout` (L3.1b design §6). Returns the join handle;
+/// the caller owns the `stop` flag and the client end.
+fn spawn_node<C: Clock + Send + 'static>(
+    server: TcpStream,
+    token: Vec<u8>,
+    log_capacity: usize,
+    clock: C,
+    timeout: Option<Duration>,
+    idle: IdleStrategy,
+    node_stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let log = Log::with_capacity(log_capacity);
+        let mut node = SessionNode::new(server, log, ConstantToken::new(token), clock).with_idle(idle);
+        if let Some(t) = timeout {
+            node = node.with_timeout(t);
+        }
+        node.run(&node_stop);
+    })
+}
+
+/// Bind a loopback listener, connect a client, accept the server end, and configure the client
+/// (nodelay + bounded read timeout). Returns `(client, server)`.
+fn loopback_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener local addr");
+    let client = TcpStream::connect(addr).expect("client connect");
+    let (server, _peer) = listener.accept().expect("accept the server end");
+    client.set_nodelay(true).expect("client set_nodelay");
+    client
+        .set_read_timeout(Some(CLIENT_READ_TIMEOUT))
+        .expect("client read timeout");
+    (client, server)
+}
+
 /// A running SessionNode plus the client end of its connection. The node runs its duty loop on a
 /// dedicated thread; the test drives the client end as a raw wire peer. Dropping the harness stops
 /// and joins the node thread so nothing leaks across the many nodes a test run creates.
@@ -114,33 +262,79 @@ pub struct SessionHarness {
 }
 
 impl SessionHarness {
-    /// Start a `SessionNode` (injected `ConstantToken(token)`, BusySpin idle) over a fresh loopback
-    /// connection and return the client end (with a bounded read timeout). The node is constructed
-    /// FROM the accepted server stream — exactly the design §0 model (the connect-back handshake lives
-    /// in the caller/child, not `SessionNode`).
+    /// Start a `SessionNode` (injected `ConstantToken(token)`, BusySpin idle, a monotonic `SystemClock`
+    /// and a LARGE timeout so the liveness duty never fires) over a fresh loopback connection. This is
+    /// the L3.1a default: the new L3.1b clock/liveness are wired but never close a healthy session, so
+    /// every existing L3.1a proof is unaffected.
     pub fn start(token: &[u8], log_capacity: usize) -> SessionHarness {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
-        let addr = listener.local_addr().expect("listener local addr");
-        let client = TcpStream::connect(addr).expect("client connect");
-        let (server, _peer) = listener.accept().expect("accept the server end");
-        client.set_nodelay(true).expect("client set_nodelay");
-        client
-            .set_read_timeout(Some(CLIENT_READ_TIMEOUT))
-            .expect("client read timeout");
+        Self::start_with_clock(
+            token,
+            log_capacity,
+            SystemClock::new(),
+            LARGE_TIMEOUT,
+            IdleStrategy::BusySpin,
+        )
+    }
 
+    /// Start a `SessionNode` with an explicit injected `Clock`, timeout, and idle strategy — the
+    /// L3.1b entry point for the liveness/timeout proofs.
+    pub fn start_with_clock<C: Clock + Send + 'static>(
+        token: &[u8],
+        log_capacity: usize,
+        clock: C,
+        timeout: Duration,
+        idle: IdleStrategy,
+    ) -> SessionHarness {
+        let (client, server) = loopback_pair();
         let stop = Arc::new(AtomicBool::new(false));
-        let node_stop = Arc::clone(&stop);
-        let token = token.to_vec();
-        let handle = std::thread::spawn(move || {
-            let log = Log::with_capacity(log_capacity);
-            let mut node = SessionNode::new(server, log, ConstantToken::new(token)).with_idle(IdleStrategy::BusySpin);
-            node.run(&node_stop);
-        });
+        let handle = spawn_node(
+            server,
+            token.to_vec(),
+            log_capacity,
+            clock,
+            Some(timeout),
+            idle,
+            Arc::clone(&stop),
+        );
         SessionHarness {
             client,
             stop,
             handle: Some(handle),
         }
+    }
+
+    /// Start a `SessionNode` driven by a test-controlled [`ManualClock`], returning the harness plus a
+    /// clock HANDLE the test advances to drive the (logical-time) idle timeout. BusySpin idle so the
+    /// node samples the manual clock every idle cycle and reacts to an advance within microseconds.
+    pub fn start_manual(token: &[u8], log_capacity: usize, timeout: Duration) -> (SessionHarness, ManualClock) {
+        let clock = ManualClock::new(0);
+        let harness = Self::start_with_clock(token, log_capacity, clock.clone(), timeout, IdleStrategy::BusySpin);
+        (harness, clock)
+    }
+
+    /// Start a `SessionNode` driven by a [`ManualClock`] but with NO `with_timeout` override, so the
+    /// CONSTRUCTOR default (`DEFAULT_SESSION_TIMEOUT`) governs — the seam for the D14 safe-default proof.
+    pub fn start_manual_default(token: &[u8], log_capacity: usize) -> (SessionHarness, ManualClock) {
+        let clock = ManualClock::new(0);
+        let (client, server) = loopback_pair();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_node(
+            server,
+            token.to_vec(),
+            log_capacity,
+            clock.clone(),
+            None, // no override → the constructor's DEFAULT_SESSION_TIMEOUT is in force
+            IdleStrategy::BusySpin,
+            Arc::clone(&stop),
+        );
+        (
+            SessionHarness {
+                client,
+                stop,
+                handle: Some(handle),
+            },
+            clock,
+        )
     }
 
     /// Write raw bytes to the node (a whole frame, or a deliberately partial/oversized header).
@@ -168,8 +362,7 @@ impl SessionHarness {
     }
 
     /// Send a `SESSION_CONNECT{credentials}` and read the node's `SESSION_EVENT` reply, returning
-    /// `(reason, session_id)`. Panics if the node fails to reply with a SESSION_EVENT (the design
-    /// mandates a reply — an OPEN on success, a REJECTED on failure — before any close).
+    /// `(reason, session_id)`. Panics if the node fails to reply with a SESSION_EVENT.
     pub fn connect(&mut self, creds: &[u8]) -> (u8, u64) {
         self.send(&frame(TYP_SESSION_CONNECT, creds));
         let (version, typ, payload) = self
@@ -212,6 +405,18 @@ impl SessionHarness {
         self.send(&frame(TYP_SESSION_COMMAND, &command_payload(session_id, seq, cmd16)));
     }
 
+    /// Send a well-formed `SESSION_KEEPALIVE{session_id}` (L3.1b design §1) — 8-byte LE payload, no seq,
+    /// no expected reply.
+    pub fn send_keepalive(&mut self, session_id: u64) {
+        self.send(&frame(TYP_SESSION_KEEPALIVE, &keepalive_payload(session_id)));
+    }
+
+    /// Send a `SESSION_KEEPALIVE` with a RAW (possibly wrong-length) payload — the adversarial seam for
+    /// the fail-closed length proof (L3.1b design §3).
+    pub fn send_keepalive_raw(&mut self, payload: &[u8]) {
+        self.send(&frame(TYP_SESSION_KEEPALIVE, payload));
+    }
+
     /// Read one `SESSION_RESPONSE{seq, value}` the node sent, or `None` on EOF/timeout.
     pub fn read_response(&mut self) -> Option<(u64, u64)> {
         let (_v, typ, payload) = self.read_frame()?;
@@ -228,8 +433,7 @@ impl SessionHarness {
 
     /// Assert the node has CLOSED the connection (the fail-closed observable): the client's next read
     /// returns EOF or a connection reset. A still-open connection (read times out with no data) is the
-    /// FAILURE — the node did not fail-closed. A stray frame (`Ok(>0)`) is also a failure (the node
-    /// admitted work it must have refused).
+    /// FAILURE. A stray frame (`Ok(>0)`) is also a failure (the node admitted work it must have refused).
     pub fn assert_closed(&mut self, ctx: &str) {
         let mut buf = [0u8; 1];
         match self.client.read(&mut buf) {
@@ -241,45 +445,51 @@ impl SessionHarness {
                     ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
                 ) => {}
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => panic!(
-                "{ctx}: the connection is still OPEN {}s after the violation — the node did NOT \
-                 fail-closed (no CLOSE observed by the client)",
+                "{ctx}: the connection is still OPEN {}s after the event — the node did NOT close",
                 CLIENT_READ_TIMEOUT.as_secs()
             ),
             Err(e) => panic!("{ctx}: unexpected read error while checking for a close: {e}"),
         }
     }
 
-    /// The raw client stream, for tests that need it directly (e.g. a bounded getsockopt query).
+    /// Assert the node has NOT closed the connection — a bounded, quiet probe: within
+    /// [`OPEN_PROBE_TIMEOUT`] the client sees NEITHER EOF nor an unexpected frame (an idle, healthy
+    /// session sends nothing). An EOF here means the node closed when it must have stayed open (the
+    /// counterweight to `assert_closed`; without it a close-always node would pass the timeout proofs).
+    /// Uses a bounded read deadline, never a fixed sleep as synchronization.
+    pub fn assert_still_open(&mut self, ctx: &str) {
+        self.client
+            .set_read_timeout(Some(OPEN_PROBE_TIMEOUT))
+            .expect("set open-probe read timeout");
+        let mut buf = [0u8; 1];
+        let result = self.client.read(&mut buf);
+        // Restore the normal (longer) read timeout for any subsequent frame reads.
+        self.client
+            .set_read_timeout(Some(CLIENT_READ_TIMEOUT))
+            .expect("restore client read timeout");
+        match result {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Ok(0) => panic!(
+                "{ctx}: the node CLOSED the connection (EOF) when it must have stayed OPEN — the \
+                 liveness duty closed a session that was within its timeout"
+            ),
+            Ok(_) => panic!("{ctx}: the node sent an unexpected frame on a session that should be idle+open"),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+                ) =>
+            {
+                panic!("{ctx}: the node RESET the connection when it must have stayed OPEN")
+            }
+            Err(e) => panic!("{ctx}: unexpected read error while checking the session is still open: {e}"),
+        }
+    }
+
+    /// The raw client stream, for tests that need it directly.
     pub fn client(&mut self) -> &mut TcpStream {
         &mut self.client
     }
-}
-
-/// Start a `SessionNode` and return the RAW client stream plus a `SessionStopper` (which joins the
-/// node thread on drop) — for tests that need to split the client across a writer thread and a
-/// reader thread (the non-blocking back-pressure burst). Same node wiring as [`SessionHarness::start`].
-pub fn start_split(token: &[u8], log_capacity: usize) -> (TcpStream, SessionStopper) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
-    let addr = listener.local_addr().expect("listener local addr");
-    let client = TcpStream::connect(addr).expect("client connect");
-    let (server, _peer) = listener.accept().expect("accept the server end");
-    client.set_nodelay(true).expect("client set_nodelay");
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let node_stop = Arc::clone(&stop);
-    let token = token.to_vec();
-    let handle = std::thread::spawn(move || {
-        let log = Log::with_capacity(log_capacity);
-        let mut node = SessionNode::new(server, log, ConstantToken::new(token)).with_idle(IdleStrategy::BusySpin);
-        node.run(&node_stop);
-    });
-    (
-        client,
-        SessionStopper {
-            stop,
-            handle: Some(handle),
-        },
-    )
 }
 
 impl Drop for SessionHarness {
@@ -292,8 +502,63 @@ impl Drop for SessionHarness {
     }
 }
 
-/// Owns stop+join for a harness whose client stream was split out (the back-pressure test needs a
-/// writer thread and a reader thread over clones of the client stream). Dropping it stops the node.
+/// Start a `SessionNode` and return the RAW client stream plus a [`SessionStopper`] (which joins the
+/// node thread on drop) — for tests that split the client across a writer thread and a reader thread
+/// (the non-blocking back-pressure burst, the counting-clock drift oracle). L3.1a default wiring:
+/// `SystemClock` + a large timeout so liveness never interferes.
+pub fn start_split(token: &[u8], log_capacity: usize) -> (TcpStream, SessionStopper) {
+    start_split_with_clock(
+        token,
+        log_capacity,
+        SystemClock::new(),
+        LARGE_TIMEOUT,
+        IdleStrategy::BusySpin,
+    )
+}
+
+/// Split-client variant of [`SessionHarness::start_with_clock`].
+pub fn start_split_with_clock<C: Clock + Send + 'static>(
+    token: &[u8],
+    log_capacity: usize,
+    clock: C,
+    timeout: Duration,
+    idle: IdleStrategy,
+) -> (TcpStream, SessionStopper) {
+    let (client, server) = loopback_pair();
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = spawn_node(
+        server,
+        token.to_vec(),
+        log_capacity,
+        clock,
+        Some(timeout),
+        idle,
+        Arc::clone(&stop),
+    );
+    (
+        client,
+        SessionStopper {
+            stop,
+            handle: Some(handle),
+        },
+    )
+}
+
+/// Split-client variant driven by a read-[`CountingClock`] — the L3.1b structural drift oracle
+/// (design §11). Returns the client, the stopper, and the clock handle whose `read_count()` is the
+/// observable. The clock reports a fixed value below `timeout`, so the node never times out mid-burst.
+pub fn start_split_counting(
+    token: &[u8],
+    log_capacity: usize,
+    timeout: Duration,
+    idle: IdleStrategy,
+) -> (TcpStream, SessionStopper, CountingClock) {
+    let clock = CountingClock::new(1); // a fixed, small monotonic value — never crosses `timeout`.
+    let (client, stopper) = start_split_with_clock(token, log_capacity, clock.clone(), timeout, idle);
+    (client, stopper, clock)
+}
+
+/// Owns stop+join for a harness whose client stream was split out. Dropping it stops the node.
 pub struct SessionStopper {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
