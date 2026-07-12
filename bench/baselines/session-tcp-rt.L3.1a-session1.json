@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "metric": "session-tcp-rt",
+  "unit": "ns",
+  "valid": true,
+  "provenance": {
+    "harness": "conclave-bench floor open-loop CO-corrected probe",
+    "environment": "c7g.xlarge/AL2023 6.1.176-221.360.amzn2023.aarch64/taskset2,3 / linux aarch64 / p99_9-spread[10000:10015-11951 50000:11351-9740287] / p99_9-spread[10000:10095-13599 50000:11831-9732095]",
+    "run": "median-of-7 / median-of-3 / median-src-1-r1"
+  },
+  "max_throughput_ops_per_sec": 50000,
+  "curve": [
+    {
+      "offered_ops_per_sec": 10000,
+      "n": 300000,
+      "min": 6696,
+      "p99": 9791,
+      "p99_9": 10271,
+      "p99_99": 13679,
+      "p99_999": 16527,
+      "max": 41471
+    },
+    {
+      "offered_ops_per_sec": 50000,
+      "n": 1000000,
+      "min": 6300,
+      "p99": 9367,
+      "p99_9": 15351,
+      "p99_99": 5300223,
+      "p99_999": 6295551,
+      "max": 6377471
+    }
+  ]
+}

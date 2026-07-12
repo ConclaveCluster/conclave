@@ -46,6 +46,13 @@ test: check
 # The committed `log-apply-rt.json` is a D10 two-stage N=7xM=3 BusySpin recording (`just record-baseline
 # log`); it passes WithinBudget on both axes (D4 p99.9 0.81-1.15x framed / throughput 100%; D12 p99
 # 1.03-1.38x, p99.9 0.75-1.11x vs the ring floor / throughput 100%). Re-record via that recipe.
+#
+# L3.1a RECOMPOSED-PRIOR (thin-client command layer, SPEC §12 L3.1a, §8 D5, D4/D12): the `session-tcp-rt`
+# layer is TCP-dominated (~14 us), so a raw diff against the sub-us software floor would gate on the
+# socket's HARDWARE floor (D5). It is instead diffed against the RECOMPOSED PRIOR: the transport tail
+# (`tcp-loopback-rt`) composed with the software floor (`log-apply-rt`) under D4, and with the ring floor
+# (`inproc-ring-rt`) under D12 (both GATING). drift-gate exits non-zero iff EITHER breaches. The committed
+# `session-tcp-rt.json` is a D10 two-stage N=7xM=3 BusySpin recording (`just record-baseline session`).
 ci: test
     cargo run --quiet -p conclave-bench --bin drift-gate -- \
         --candidate bench/baselines/inproc-ring-rt.json
@@ -64,6 +71,11 @@ ci: test
         --prior-layer bench/baselines/framed-ring-rt.json \
         --composed-floor bench/baselines/inproc-ring-rt.json \
         --candidate bench/baselines/log-apply-rt.json
+    cargo run --quiet -p conclave-bench --bin drift-gate -- \
+        --recomposed-transport bench/baselines/tcp-loopback-rt.json \
+        --recomposed-software bench/baselines/log-apply-rt.json \
+        --recomposed-floor bench/baselines/inproc-ring-rt.json \
+        --candidate bench/baselines/session-tcp-rt.json
 
 # Record ONE authoritative floor measurement on an ephemeral, pinned ARM Graviton
 # box (SPEC §8 D10): the dev laptop's tail is not reproducible, so authoritative
@@ -100,6 +112,7 @@ measure-cloud out probe="ring" n="1000000":
 #   framed layer (L1):  just record-baseline framed bench/baselines/framed-ring-rt.json
 #   log   layer (L2):  just record-baseline log bench/baselines/log-apply-rt.json   # BusySpin (default --idle spin)
 #   TCP   floor (L3.0): just record-baseline tcp bench/baselines/tcp-loopback-rt.json
+#   session (L3.1a):   just record-baseline session bench/baselines/session-tcp-rt.json   # BusySpin (ships conclave-node)
 #   UDP   floor (AC3):  just record-baseline udp bench/baselines/udp-loopback-rt.json
 #   fsync floor (AC4):  just record-baseline fdatasync bench/baselines/fdatasync-page-write.json
 #   shm   floor (AC5):  just record-baseline shm bench/baselines/shm-ipc-rt.json
@@ -132,10 +145,11 @@ record-baseline $probe="ring" $out="bench/baselines/inproc-ring-rt.json" $n="7" 
       framed)    metric_stem="framed-ring-rt" ;;
       log)       metric_stem="log-apply-rt" ;;
       tcp)       metric_stem="tcp-loopback-rt" ;;
+      session)   metric_stem="session-tcp-rt" ;;
       udp)       metric_stem="udp-loopback-rt" ;;
       fdatasync) metric_stem="fdatasync-page-write" ;;
       shm)       metric_stem="shm-ipc-rt" ;;
-      *) echo "record-baseline: unknown probe $probe (ring|framed|log|tcp|udp|fdatasync|shm)" >&2; exit 2 ;;
+      *) echo "record-baseline: unknown probe $probe (ring|framed|log|tcp|session|udp|fdatasync|shm)" >&2; exit 2 ;;
     esac
     case "$out" in
       *"$metric_stem"*) : ;;
@@ -157,6 +171,12 @@ record-baseline $probe="ring" $out="bench/baselines/inproc-ring-rt.json" $n="7" 
     if [ "$probe" = tcp ]; then
       echo ">> pre-building the static tcp-echo once (the tcp floor's echo peer process)"
       cargo zigbuild --release --target aarch64-unknown-linux-musl -p conclave-bench --bin tcp-echo >/dev/null
+    fi
+    # The session floor (L3.1a) spawns a separate `conclave-node` peer PROCESS (the real SessionNode);
+    # pre-build it once (same rationale). Additive — every other probe is byte-identical (skipped).
+    if [ "$probe" = session ]; then
+      echo ">> pre-building the static conclave-node once (the session floor's node peer process)"
+      cargo zigbuild --release --target aarch64-unknown-linux-musl -p conclave-bench --bin conclave-node >/dev/null
     fi
     echo ">> launching $n independent ephemeral $probe boxes x $m runs each in parallel -> $workdir"
     pids=()

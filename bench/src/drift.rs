@@ -894,6 +894,65 @@ pub fn diff_cumulative(composed_floor: &RunArtifact, candidate: &RunArtifact) ->
     }
 }
 
+/// Recompose a transport tail curve with a rate-independent software floor into the RECOMPOSED PRIOR
+/// a TCP-dominated layer is honestly diffed against (SPEC §12 L3.1a, §8 D5, ENVELOPE §2). A raw diff of
+/// a ~14 µs TCP-dominated layer against the sub-µs `log-apply-rt` software floor would gate on the
+/// socket's HARDWARE floor, not the layer's overhead (D5) — so the L3.1a candidate is diffed against
+/// the SUM of the transport tail and the software floor.
+///
+/// `transport` (tcp 10k–50k) and `software` (log-apply / ring 500k–2M) share NO offered rates, and the
+/// software term is ~rate-independent in its sustained band, so its committed FLOOR — its LOWEST-rate
+/// point, the conservative, honest Σ term — is added to EVERY transport point. For each transport rate
+/// R: `composed(R).percentile = transport(R).percentile + software.lowest.percentile` (per
+/// min/p99/p99.9/p99.99/p99.999/max), and `composed.max_throughput = transport.max_throughput` (the
+/// bottleneck governs — the recomposed prior can be no faster than the socket that dominates it, NOT the
+/// software's higher throughput, NOT a sum). The composition is the honesty seam: DOCUMENTED (design §9,
+/// ENVELOPE §2, the SPEC AC) and adversarially reviewed — an engineering ceiling, not a theorem, so it
+/// is diffed with D4/D12's existing margins.
+///
+/// Total: `saturating_add` so no percentile sum overflows. If `software` has no curve the result is an
+/// empty, `valid: false` artifact (the differ then rejects it) — never a silent zero-offset composition.
+pub fn compose_prior(transport: &RunArtifact, software: &RunArtifact) -> RunArtifact {
+    // The software's LOWEST-rate point is the conservative, rate-independent Σ term (design §9).
+    let software_floor = software.curve.iter().min_by_key(|point| point.offered_ops_per_sec);
+    let curve: Vec<CurvePoint> = match software_floor {
+        Some(floor) => transport
+            .curve
+            .iter()
+            .map(|t| CurvePoint {
+                offered_ops_per_sec: t.offered_ops_per_sec,
+                n: t.n,
+                min: t.min.saturating_add(floor.min),
+                p99: t.p99.saturating_add(floor.p99),
+                p99_9: t.p99_9.saturating_add(floor.p99_9),
+                p99_99: t.p99_99.saturating_add(floor.p99_99),
+                p99_999: t.p99_999.saturating_add(floor.p99_999),
+                max: t.max.saturating_add(floor.max),
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+
+    RunArtifact {
+        schema_version: transport.schema_version,
+        metric: format!("compose({}+{})", transport.metric, software.metric),
+        unit: transport.unit.clone(),
+        // A composition is usable only if BOTH terms are valid AND it produced a curve.
+        valid: transport.valid && software.valid && !curve.is_empty(),
+        provenance: Provenance {
+            harness: format!("compose_prior({} + {})", transport.metric, software.metric),
+            environment: format!(
+                "{} + {}",
+                transport.provenance.environment, software.provenance.environment
+            ),
+            run: format!("compose({} + {})", transport.provenance.run, software.provenance.run),
+        },
+        // The bottleneck governs: the composed layer can be no faster than the transport (design §9).
+        max_throughput_ops_per_sec: transport.max_throughput_ops_per_sec,
+        curve,
+    }
+}
+
 /// Reduce N independent runs to one committed baseline (SPEC §8 D10, the median-of-N
 /// reducer): for each offered rate SUSTAINED (present in the curve) by EVERY run, keep
 /// the whole `CurvePoint` from the run whose p99.9 at that rate is the upper-median

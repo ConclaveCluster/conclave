@@ -8,10 +8,11 @@
 > fabricated numbers); cells that cannot yet be honest say so (**TBM** = to be
 > measured; **n-limited** = the sample count cannot support the percentile).
 >
-> Revision: v4 (L3.0 client↔node TCP-loopback transport floor, D5 = TCP; 2026-07-11).
+> Revision: v5 (L3.1a thin-client COMMAND layer over TCP — the recomposed-prior gate BUILT; 2026-07-11).
 > Source baselines: `inproc-ring-rt.json` · `udp-loopback-rt.json` ·
 > `fdatasync-page-write.json` · `shm-ipc-rt.json` · **`framed-ring-rt.json` (L1)** ·
-> **`log-apply-rt.json` (L2)** · **`tcp-loopback-rt.json` (L3.0 — TCP, D5)**
+> **`log-apply-rt.json` (L2)** · **`tcp-loopback-rt.json` (L3.0 — TCP, D5)** ·
+> **`session-tcp-rt.json` (L3.1a — the framed session LAYER over TCP)**
 > (all D10 two-stage N×M median-of-medians, c7g.xlarge, linux/aarch64).
 
 ## 1. The committed floors (per-rate tail, D10 environment)
@@ -217,6 +218,68 @@ transport; Firecracker a further variant), with `--idle {spin, backoff}` varied 
 (the transport/ring probes ignore `--idle`). This heading is a written forward obligation (no forward
 obligation lives only in conversation): the numbers land here when L3.C runs.
 
+## 1e. The L3.1a thin-client command LAYER over TCP — gated vs the RECOMPOSED PRIOR (D5)
+
+**Framed-session round-trip over TCP through the real `SessionNode`** (`session-tcp-rt`: a client↔node
+SESSION_CONNECT handshake with the node token → SESSION_COMMAND{session_id, seq, ADD} → SESSION_RESPONSE
+over a single bidirectional connected `127.0.0.1` stream, `TCP_NODELAY` both ends, to a separate
+`conclave-node` child running the real one-thread composed-duty `SessionNode`; BusySpin; the grid mirrors
+tcp's `[10k, 50k, 400k, 800k]`, sustaining `[10k, 50k]`). Committed D10 two-stage N=7×M=3 median-of-medians
+(`bench/baselines/session-tcp-rt.json`, c7g.xlarge, linux/aarch64):
+
+| offered rt/s | p99 | p99.9 | p99.99 | p99.999 |
+|---|---|---|---|---|
+| 10k | 10.07 µs | 10.46 µs | 13.04 µs | 18.85 µs |
+| 50k | 9.56 µs | 12.34 µs | 14.79 µs | 24.29 µs |
+
+**Why the RECOMPOSED PRIOR (SPEC §8 D5).** A raw diff of this ~14 µs TCP-dominated layer against the sub-µs
+`log-apply-rt` would gate on the socket's HARDWARE floor, not the LAYER's overhead. So the candidate is
+diffed against `drift::compose_prior(transport, software)`: the transport floor per offered rate PLUS the
+software floor's **rate-independent lowest-rate point** (the honest, conservative Σ term — the transport
+`[10k,50k]` and software `[500k,2M]` grids share no rates, and the append+decode+apply+encode software cost
+is ~rate-independent in its band; `max_throughput` = the transport bottleneck). Gates (both, GATING):
+- **D4 (2× / 80%)** vs `compose_prior(tcp-loopback-rt, log-apply-rt)`: **PASS WithinBudget** — p99.9 ratios
+  10k **0.70×** / 50k **0.73×** (the candidate landed BELOW the recomposed prior: the framing/auth/log
+  overhead is ~0.7 µs of software, buried in the ±4 µs socket session-to-session noise — the recording drew
+  quieter boxes than the tcp-floor recording); throughput **100%** of the 50k bottleneck.
+- **D12 (3× / ½)** vs `compose_prior(inproc-ring-rt, tcp-loopback-rt)`: **PASS D12WithinEnvelope** — p99
+  ratios 10k 0.72× / 50k 0.76×, p99.9 10k 0.69× / 50k 0.72×; throughput 100%.
+Wired into `just ci`: `drift-gate --recomposed-transport tcp --recomposed-software log --recomposed-floor
+ring --candidate session` → exit 0 (both diffs pass) + a `DISCLOSE D12` line.
+
+**Reproducibility (D10 v1.5 — the committed median-of-medians VALUE across two independent sessions):** the
+GATED percentiles reproduce tightly — 10k p99 **1.03×** / p99.9 **1.02×**, 50k p99 **1.02×** / p99.9 **1.24×**
+(all inside D4's 2×; committed = session-2, session-1 preserved at
+`bench/baselines/session-tcp-rt.L3.1a-session1.json`). Nothing dropped. **The 50k EXTREME tails are noisy
+across sessions and DISCLOSED-not-gated** (session-1 50k p99.99 = **5.30 ms**, session-2 = **14.79 µs**): the
+`conclave-node` child runs the `SessionNode` under BusySpin, so the recording has TWO busy-spinners (driver +
+node) on the shared-mask cores {2,3} — the shm-floor CFS-placement lottery, which the two-stage median
+reliably rejects at the gated p99/p99.9 but which surfaces at the extreme tails when a session draws a
+majority of unlucky boxes. That the SAME committed grid gives a clean µs-scale 50k extreme tail in session-2
+confirms the ms-scale draw is placement noise, not a layer pathology (headline H2 — kernel-socket extreme
+tails are ms-scale, no sub-ms p99.999 promise). The PRODUCT default idle is Backoff (yields), so a real
+deployment does not carry the two-busy-spinner contention; the CFS-quota'd verdict is the L3.C/D16
+characterization.
+
+**The load-bearing-review note (Step 4.5).** On a ~14 µs kernel-socket floor, D4's *multiplicative* 2× leaves
+~14 µs of absolute overhead headroom, so the drift NUMBER is a **weak oracle** at this layer — an extra
+syscall/copy/lock would still pass 2×. The load-bearing review is therefore the SPEC §5 **forbidden-pattern
+trace** (verified clean: 2 syscalls/round-trip, zero steady-state heap alloc, single-writer `&mut`, no
+lock/CAS/clock/RNG; the reused L2 response ring is single-thread here — a few-ns same-core store/load, not
+FIND-1-9 cross-core traffic).
+
+**Two honesty notes (Step 4.5 calibration, both err CONSERVATIVE — the gate is if anything slightly tight):**
+- **Command pad-check skew.** L3.1a added a require-zero-pad check to `Command::decode`, which runs on the
+  L2 apply path; the committed `log-apply-rt` software term predates it. The LE-operand pin is a byte-no-op on
+  the LE targets; the pad check adds a few ns of NEW work the software floor does not include, so
+  `compose_prior` slightly UNDER-states software cost ⇒ the recomposed prior is slightly LOW ⇒ the gate is
+  slightly TIGHTER (never looser). Sub-noise; no re-record warranted (disclosed here per D3).
+- **D12 ring-term shape.** The D12 composed floor's software term is `inproc-ring-rt`, a full ring
+  ROUND-TRIP floor, while the L3.1a candidate's response ring is a ONE-WAY same-thread hand-off. So the D12
+  floor slightly OVER-states the candidate's real ring cost ⇒ D12 is slightly FLATTERED. Immaterial: the
+  ring term is ~2–3 % of the composed floor, D12 is the looser 3× envelope, and D4 (2×, vs `log-apply-rt`)
+  is the binding gate.
+
 ## 2. The composition model (3-node leader-based replicated commit)
 
 Critical path of one client command → majority-committed → response:
@@ -224,8 +287,9 @@ Critical path of one client command → majority-committed → response:
 ```
 T_client   client↔leader transport, one round trip     floor: **tcp-loopback-rt** (L3.0, D5 = TCP — the committed
            (same-host client↔node edge; L4 adds the       same-host transport floor, p99.9 ≈ 14–16 µs; supersedes the
-           cross-node leg)                                udp-loopback-rt proxy. L3.1 measures the real framed client↔node
-                                                          edge OVER it — the recomposed prior log-apply-rt ⊕ tcp-loopback-rt)
+           cross-node leg)                                udp-loopback-rt proxy. L3.1a MEASURED the real framed client↔node
+                                                          edge OVER it (`session-tcp-rt`), gated vs the recomposed prior
+                                                          log-apply-rt ⊕ tcp-loopback-rt — the gate is BUILT (compose_prior; §1e))
 S_sw       leader software: decode → append → apply →  floor proxy: 2× inproc-ring-rt ROUND TRIPS (≈4 ring crossings —
            respond enqueue                              deliberately generous until L1/L2 measure the real path)
 R_repl     replication majority: one cross-node RTT +  floor: **TBM-L4** — no committed cross-node floor exists;

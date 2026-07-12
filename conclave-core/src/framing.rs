@@ -451,16 +451,18 @@ impl FrameWriter {
 
 /// An outstanding frame reservation borrowing the ring's payload bytes (design §2.3). The `&mut`
 /// borrow on the [`FrameWriter`] keeps at most one claim in flight (INV-SW). Writing the payload
-/// then [`commit`](Claim::commit)ting publishes the frame; dropping without committing leaves the
-/// frame claimed (latch `< 0`) — L1/L2's cadence always commits.
+/// then [`commit`](Claim::commit)ting publishes the frame.
 ///
-/// L3 obligation: [`Claim`] has no `Drop`-abort, so a dropped-uncommitted claim wedges the ring
-/// (the offset stays `< 0` forever and the reader stops there). L1 AND L2 always commit — L2 holds
-/// NO fallible/panic-prone work between `try_claim` and `commit` (the apply loop decodes BEFORE the
-/// claim and does only infallible apply/encode after it, [`crate::log`] §5), so no L2 code path
-/// drops an uncommitted claim. L3 (a fallible/variable-length client encode held across a claim)
-/// needs a `Drop`-abort — rewrite the reservation as a PADDING frame, an Aeron `TermUnblocker`-style
-/// repair — so a bailed claim releases the ring instead of permanently blocking the reader.
+/// Drop-abort (design §5.3, discharged at L3.1a): dropping a [`Claim`] WITHOUT committing ABORTs
+/// the reservation — its [`Drop`] rewrites the frame header to `TYP_PADDING` and release-stores the
+/// positive (aligned) length, so a reader SKIPS exactly this frame's span instead of wedging forever
+/// at a permanently-claimed (`< 0`) latch (an Aeron `TermUnblocker`-style repair). [`commit`] DEFEATS
+/// the Drop ([`std::mem::ManuallyDrop`] — commit already published the positive DATA latch, so the
+/// Drop must not overwrite it with PADDING). L1 AND L2 hold NO fallible/panic-prone work between
+/// `try_claim` and `commit` (the apply loop decodes BEFORE the claim and does only infallible
+/// apply/encode after it, [`crate::log`] §5), so they never drop an uncommitted claim; the Drop-abort
+/// is belt-and-suspenders that also readies the ring for an L3 fallible/variable-length client encode
+/// held across a claim.
 pub struct Claim<'a> {
     shared: &'a Shared,
     latch_offset: usize,
@@ -491,7 +493,43 @@ impl Claim<'_> {
     /// The Release synchronizes with the reader's Acquire in [`FrameReader::poll`], making the
     /// header + payload written before it visible race-free. Consumes the claim, ending the writer
     /// borrow so the next frame can be claimed.
+    ///
+    /// [`ManuallyDrop`](std::mem::ManuallyDrop) DEFEATS the [`Claim`]'s Drop-abort: commit has already
+    /// published the positive DATA latch, so the Drop must NOT run and overwrite it with a PADDING
+    /// frame. (`commit` and the Drop are the only two exits of a claim; exactly one fires.)
     pub fn commit(self) {
+        // Publish, then suppress the Drop-abort — the frame is DATA, not aborted-to-PADDING.
+        let claim = std::mem::ManuallyDrop::new(self);
+        claim
+            .shared
+            .latch(claim.latch_offset)
+            .store(claim.frame_len, Ordering::Release);
+    }
+}
+
+impl Drop for Claim<'_> {
+    /// Abort an uncommitted claim (design §5.3): rewrite the reservation as a PADDING frame the
+    /// reader SKIPS, releasing the ring instead of wedging the reader at a permanently-claimed
+    /// (`< 0`) offset. `commit` suppresses this via [`ManuallyDrop`](std::mem::ManuallyDrop); a
+    /// dropped-without-commit claim (a bailed/panicked fallible encode) reaches here.
+    fn drop(&mut self) {
+        // SAFETY: the writer exclusively owns this reservation's header bytes until the latch is
+        // published (no reader reads them before a `> 0` latch is acquire-observed), so writing the
+        // PADDING `version`/`typ` here is unaliased. `latch_offset + TYP_OFFSET < latch_offset +
+        // FRAME_HEADER_LEN <= capacity` (bounds proved at claim time). The positive-length Release
+        // store below is the SAME publish discipline `commit` uses, so the reader either stops at the
+        // still-`<= 0` latch or acquire-observes this PADDING frame and skips its `align_up(frame_len)`
+        // span — never a torn read.
+        unsafe {
+            self.shared
+                .ptr
+                .add(self.latch_offset + VERSION_OFFSET)
+                .write(FRAME_VERSION);
+            self.shared.ptr.add(self.latch_offset + TYP_OFFSET).write(TYP_PADDING);
+        }
+        // Positive length ⇒ the reader treats it as a committed PADDING frame (`align_up(frame_len)`
+        // is exactly the aligned span this claim reserved and advanced the writer past), skips it, and
+        // returns its latch to 0 — the ring is released, never wedged.
         self.shared
             .latch(self.latch_offset)
             .store(self.frame_len, Ordering::Release);

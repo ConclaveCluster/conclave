@@ -16,6 +16,7 @@ pub mod fdatasync;
 pub mod framed;
 pub mod log_apply;
 pub mod ring;
+pub mod session_tcp;
 pub mod shm;
 pub mod tcp;
 pub mod udp;

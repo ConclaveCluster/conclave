@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "metric": "log-apply-rt",
+  "unit": "ns",
+  "valid": true,
+  "provenance": {
+    "harness": "L3.1a-fixture",
+    "environment": "L3.1a-fixture / c7g.xlarge / linux aarch64",
+    "run": "L3.1a-fixture-software-log-0001"
+  },
+  "max_throughput_ops_per_sec": 2000000,
+  "curve": [
+    {
+      "offered_ops_per_sec": 500000,
+      "n": 1000000,
+      "min": 200,
+      "p99": 600,
+      "p99_9": 700,
+      "p99_99": 2900,
+      "p99_999": 8300,
+      "max": 12800
+    },
+    {
+      "offered_ops_per_sec": 1000000,
+      "n": 1000000,
+      "min": 240,
+      "p99": 500,
+      "p99_9": 1400,
+      "p99_99": 3500,
+      "p99_999": 10000,
+      "max": 16000
+    },
+    {
+      "offered_ops_per_sec": 2000000,
+      "n": 1000000,
+      "min": 235,
+      "p99": 490,
+      "p99_9": 2500,
+      "p99_99": 5900,
+      "p99_999": 8800,
+      "max": 10200
+    }
+  ]
+}

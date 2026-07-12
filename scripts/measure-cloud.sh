@@ -107,14 +107,15 @@ cargo zigbuild --release --target "$TARGET" -p conclave-bench --bin floor >/dev/
 BIN="target/$TARGET/release/floor"
 [ -f "$BIN" ] || { echo "build produced no binary" >&2; exit 1; }
 
-# shm + tcp floors ONLY: each spawns a separate echo peer PROCESS (`shm-echo` / `tcp-echo`),
-# so cross-build that too and ship it NEXT TO floor (below) under its own name, so floor's
-# current_exe()-relative resolution finds it. ECHO_NAME/ECHO_BIN stay empty for every other
+# shm + tcp + session floors ONLY: each spawns a separate peer PROCESS (`shm-echo` / `tcp-echo` /
+# `conclave-node`), so cross-build that too and ship it NEXT TO floor (below) under its own name, so
+# floor's current_exe()-relative resolution finds it. ECHO_NAME/ECHO_BIN stay empty for every other
 # probe ⇒ ring/udp/fdatasync/log are byte-identical to before.
 ECHO_NAME=""; ECHO_BIN=""
 case "$PROBE" in
   shm) ECHO_NAME="shm-echo" ;;
   tcp) ECHO_NAME="tcp-echo" ;;
+  session) ECHO_NAME="conclave-node" ;;
 esac
 if [ -n "$ECHO_NAME" ]; then
   cargo zigbuild --release --target "$TARGET" -p conclave-bench --bin "$ECHO_NAME" >/dev/null

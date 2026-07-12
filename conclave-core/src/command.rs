@@ -2,8 +2,14 @@
 //!
 //! D6 (resolved this slice): the state machine is a fixed `[u64; 8]` **register file** with
 //! order-sensitive `SET`/`ADD`. A command is a 16-byte `#[repr(C)]`-shaped wire record
-//! `{opcode: u8 @0, key: u8 @1, _pad: [u8; 6] @2, operand: u64 @8}` (native-endian — the L4
-//! endianness pin is a deferred obligation); the response is the 8-byte post-apply register value.
+//! `{opcode: u8 @0, key: u8 @1, _pad: [u8; 6] @2, operand: u64 @8}`. The operand is **little-endian**
+//! and the reserved `_pad[2..8]` bytes are **require-zero** (both pinned at L3.1a — the wire is now
+//! public). Baseline impact, stated precisely: the LE change is a byte-no-op on the LE targets Conclave
+//! ships to (`from_le == from_ne`); the require-zero-pad check DOES add a few ns the committed
+//! `log-apply-rt` baseline predates, but CONSERVATIVELY — it makes the recomposed-prior software floor
+//! term slightly UNDER-state cost, so the L3.1a gate is slightly TIGHTER (never looser). No re-record is
+//! warranted; the code↔baseline skew is disclosed (the ENVELOPE note). A non-canonical non-zero pad is
+//! rejected fail-closed; the response is the 8-byte post-apply register value.
 //!
 //! # Determinism (SPEC §1/§5/§6 — the correctness spine)
 //!
@@ -70,9 +76,10 @@ pub struct Command {
 }
 
 impl Command {
-    /// Decode a 16-byte native-endian wire record into a validated [`Command`], or [`DecodeError`]
-    /// fail-closed. Rejects `payload.len() != 16`, an opcode outside `{SET=1, ADD=2}`, and a `key`
-    /// `>= 8`. No clock/RNG/allocation — a pure, deterministic parse.
+    /// Decode a 16-byte little-endian wire record into a validated [`Command`], or [`DecodeError`]
+    /// fail-closed. Rejects `payload.len() != 16`, an opcode outside `{SET=1, ADD=2}`, a `key`
+    /// `>= 8`, and (the L3.1a canonical-wire pin) any non-zero reserved `_pad[2..8]` byte. No
+    /// clock/RNG/allocation — a pure, deterministic parse.
     pub fn decode(payload: &[u8]) -> Result<Command, DecodeError> {
         if payload.len() != COMMAND_WIRE_LEN {
             return Err(DecodeError);
@@ -86,8 +93,18 @@ impl Command {
         if key as usize >= REGISTERS {
             return Err(DecodeError);
         }
-        // Native-endian operand @8..16 (the L4 endianness pin is deferred; same-host at L2).
-        let operand = u64::from_ne_bytes([
+        // Require-zero reserved pad bytes @2..8 (the canonical public wire — design §5). L2's decode
+        // ignored the pad; now the wire is public, non-zero pad is a non-canonical encoding rejected
+        // fail-closed (the only valid form has `_pad == 0`), closing a wire-ambiguity abuse surface.
+        if payload[2..8].iter().any(|&byte| byte != 0) {
+            return Err(DecodeError);
+        }
+        // Little-endian operand @8..16 (the L4 endianness pin pulled forward at L3.1a — the wire is now
+        // public; `from_le == from_ne` on the LE targets Conclave ships to, so this LE read is a byte-
+        // no-op there while the byte order is now pinned against a `from_be`). The require-zero-pad check
+        // above is the only added work vs the committed `log-apply-rt` baseline, and it is conservative
+        // (it under-states the recomposed-prior software floor ⇒ a tighter gate — see the module doc).
+        let operand = u64::from_le_bytes([
             payload[8],
             payload[9],
             payload[10],

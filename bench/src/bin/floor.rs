@@ -21,9 +21,10 @@
 //! (`--probe log [--idle spin|backoff]`, SPEC §12 L2), diffed cross-layer against the framed prior
 //! layer AND (D12 GATING) the composed ring floor. L3.0 adds the client↔node TCP-loopback transport
 //! floor (`--probe tcp`, SPEC §12 L3.0, §8 D5 = TCP) — a cross-PROCESS peer floor diffed on the
-//! honest `NoBaseline` path (the real drift verdict belongs to the L3.1 layer above it). Each
-//! dispatches to its concrete probe type and grid — the generic [`run_probe`] is monomorphized per
-//! probe, no trait object.
+//! honest `NoBaseline` path (the real drift verdict belongs to the L3.1 layer above it). L3.1a adds the
+//! thin-client command layer (`--probe session`, SPEC §12 L3.1a) — a cross-PROCESS framed-session
+//! round-trip through the real `SessionNode`, diffed against the recomposed prior. Each dispatches to
+//! its concrete probe type and grid — the generic [`run_probe`] is monomorphized per probe, no trait object.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -37,6 +38,9 @@ use conclave_bench::probes::fdatasync::{FDATASYNC_OFFERED_RATES_OPS_PER_SEC, Fda
 use conclave_bench::probes::framed::{FRAMED_OFFERED_RATES_OPS_PER_SEC, FramedRingProbe};
 use conclave_bench::probes::log_apply::{LOG_OFFERED_RATES_OPS_PER_SEC, LogApplyProbe, log_capacity_for_sweep};
 use conclave_bench::probes::ring::{RING_OFFERED_RATES_OPS_PER_SEC, RingProbe};
+use conclave_bench::probes::session_tcp::{
+    SESSION_TCP_OFFERED_RATES_OPS_PER_SEC, SessionTcpProbe, session_log_capacity_for_sweep,
+};
 use conclave_bench::probes::shm::{SHM_OFFERED_RATES_OPS_PER_SEC, ShmProbe};
 use conclave_bench::probes::tcp::{TCP_OFFERED_RATES_OPS_PER_SEC, TcpProbe};
 use conclave_bench::probes::udp::{UDP_OFFERED_RATES_OPS_PER_SEC, UdpProbe};
@@ -64,7 +68,7 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("floor: {message}");
             eprintln!(
-                "usage: floor --probe <ring|framed|log|tcp|udp|fdatasync|shm> --out <path> --n <N> [--warmup <N>] \
+                "usage: floor --probe <ring|framed|log|tcp|session|udp|fdatasync|shm> --out <path> --n <N> [--warmup <N>] \
                  [--idle <spin|backoff>] [--scratch-dir <path>] --env-note <s> --run <id>"
             );
             return ExitCode::FAILURE;
@@ -185,9 +189,31 @@ fn main() -> ExitCode {
             };
             run_probe(&mut probe, TCP_OFFERED_RATES_OPS_PER_SEC, cli.n, cli.warmup, provenance)
         }
+        "session" => {
+            // The L3.1a thin-client command layer (SPEC §12 L3.1a). Constructing it spawns the real
+            // `conclave-node` child PROCESS running the real `SessionNode`, binds the driver's loopback
+            // listener, and completes the accept + SESSION_CONNECT handshake; a missing binary, a child
+            // that never connects, or a rejected handshake is a hard error (no stub). The child's
+            // non-wrapping log is sized to the WHOLE sweep workload (L2 lineage) so it never wedges.
+            let log_capacity = session_log_capacity_for_sweep(SESSION_TCP_OFFERED_RATES_OPS_PER_SEC, cli.n, cli.warmup);
+            let mut probe = match SessionTcpProbe::with_log_capacity(log_capacity) {
+                Ok(probe) => probe,
+                Err(error) => {
+                    eprintln!("floor: failed to create the session-tcp probe: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            run_probe(
+                &mut probe,
+                SESSION_TCP_OFFERED_RATES_OPS_PER_SEC,
+                cli.n,
+                cli.warmup,
+                provenance,
+            )
+        }
         other => {
             eprintln!(
-                "floor: unknown probe {other:?} (floor provides `ring`, `framed`, `log`, `tcp`, `udp`, `fdatasync`, and `shm`)"
+                "floor: unknown probe {other:?} (floor provides `ring`, `framed`, `log`, `tcp`, `session`, `udp`, `fdatasync`, and `shm`)"
             );
             return ExitCode::FAILURE;
         }
