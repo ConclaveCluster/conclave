@@ -103,13 +103,18 @@ pub const TCP_METRIC: &str = "tcp-loopback-rt";
 /// rates by construction (the emitter side of the disjoint-grid guard).
 pub const TCP_OFFERED_RATES_OPS_PER_SEC: &[u64] = &[10_000, 50_000, 400_000, 800_000];
 
-/// Upper bound on how long one round-trip waits for its reply before recording a lost sample.
+/// DEFAULT upper bound on how long one round-trip waits for its reply before recording a lost sample.
 /// A same-host loopback reply arrives in microseconds, so this is only ever reached if the
 /// echo is dead (e.g. after the kill test SIGKILLs the child and the kernel does not reset the
 /// connection immediately) — it turns a would-be hang into a `LostSample` (which invalidates
 /// the rate and triggers a re-run) rather than wedging the whole sweep. Mirrors
 /// [`super::udp`]'s `CLIENT_READ_TIMEOUT`.
-const READ_TIMEOUT: Duration = Duration::from_secs(1);
+///
+/// The committed `tcp-loopback-rt` baseline was recorded under THIS value, so it is the default
+/// whenever `floor --read-timeout` is absent. The flag exists for the L3.C pod venue (M3): under a CFS
+/// quota one throttle stall can exceed a second, and a lost sample voids the WHOLE rate — deleting the
+/// exact tail the cell was run to measure.
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long [`TcpProbe::new`] waits for the freshly spawned echo child to `connect` back
 /// before failing construction closed. Generous so a cold box under heavy parallel test load
@@ -212,11 +217,18 @@ pub struct TcpProbe {
 
 impl TcpProbe {
     /// Production constructor: an identity echo (the `tcp-echo` child reflects each token
-    /// UNCHANGED). This is what `floor --probe tcp` instantiates. Fallible because locating
-    /// the child binary, binding the listener, spawning the child, and completing the accept
-    /// handshake can each fail (like [`super::shm::ShmProbe::new`]).
+    /// UNCHANGED), with the [`DEFAULT_READ_TIMEOUT`]. Fallible because locating the child binary,
+    /// binding the listener, spawning the child, and completing the accept handshake can each fail
+    /// (like [`super::shm::ShmProbe::new`]).
     pub fn new() -> io::Result<TcpProbe> {
-        Self::spawn_with(false)
+        Self::spawn_with(false, DEFAULT_READ_TIMEOUT)
+    }
+
+    /// Production constructor with an explicit client read deadline — what `floor --probe tcp`
+    /// instantiates, passing [`DEFAULT_READ_TIMEOUT`] unless `--read-timeout` moved it (M3: a >1 s
+    /// CFS-throttle stall in a pod would otherwise become a lost sample that voids the whole rate).
+    pub fn with_read_timeout(read_timeout: Duration) -> io::Result<TcpProbe> {
+        Self::spawn_with(false, read_timeout)
     }
 
     /// Test-seam constructor: spawns `tcp-echo --corrupt`, whose echo writes back `token + 1`
@@ -224,7 +236,7 @@ impl TcpProbe {
     /// and identity-verifies the reply, every sample mismatches and the run is a lost sample —
     /// the anti-phantom proof that the round-trip genuinely crosses the connection.
     pub fn with_corrupt_echo() -> io::Result<TcpProbe> {
-        Self::spawn_with(true)
+        Self::spawn_with(true, DEFAULT_READ_TIMEOUT)
     }
 
     /// The OS process id of the spawned echo child. Distinct from the driver's
@@ -242,11 +254,11 @@ impl TcpProbe {
         &self.stream
     }
 
-    /// The single place construction actually happens; `new`/`with_corrupt_echo` delegate here.
+    /// The single place construction actually happens; the constructors delegate here.
     /// Resolves the echo binary FIRST (so a missing binary fails closed before any socket is
     /// bound), binds the driver's listener, spawns the child, completes the bounded accept
-    /// handshake, and sets `TCP_NODELAY` + a bounded read timeout on the accepted stream.
-    fn spawn_with(corrupt: bool) -> io::Result<TcpProbe> {
+    /// handshake, and sets `TCP_NODELAY` + the bounded `read_timeout` on the accepted stream.
+    fn spawn_with(corrupt: bool, read_timeout: Duration) -> io::Result<TcpProbe> {
         // Fail closed on a missing echo binary BEFORE binding anything (no stub, no silent
         // no-op — a real construction error). Mirrors [`super::shm`]'s resolve-first discipline.
         let echo_bin = resolve_echo_binary()?;
@@ -308,7 +320,7 @@ impl TcpProbe {
         // Anti-Nagle on the driver's end (§ module doc), and a bounded read timeout so a
         // lost/late reply becomes a LostSample, never a hang (the udp lineage).
         probe.stream.set_nodelay(true)?;
-        probe.stream.set_read_timeout(Some(READ_TIMEOUT))?;
+        probe.stream.set_read_timeout(Some(read_timeout))?;
         Ok(probe)
     }
 }

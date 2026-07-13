@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "metric": "session-tcp-rt",
+  "unit": "ns",
+  "valid": true,
+  "provenance": {
+    "harness": "conclave-bench floor open-loop CO-corrected probe",
+    "environment": "L3.C eks c7g.xlarge runc LABELLED cpu=0.5 but the kubelet removed the quota (M5) / linux aarch64",
+    "run": "l3c-fixture-no-quota",
+    "env_facts": {
+      "cpu_max": "max",
+      "cpu_stat_delta": {
+        "nr_periods": 0,
+        "nr_throttled": 0,
+        "throttled_usec": 0
+      },
+      "kernel_version": "Linux version 6.1.176-221.360.amzn2023.aarch64 (mockbuild@ip-10-0-0-1) (gcc 11.4.1) #1 SMP Wed Jun 4 00:00:00 UTC 2025"
+    }
+  },
+  "max_throughput_ops_per_sec": 50000,
+  "curve": [
+    {
+      "offered_ops_per_sec": 10000,
+      "n": 300000,
+      "min": 11000,
+      "p99": 21000,
+      "p99_9": 34000,
+      "p99_99": 61000,
+      "p99_999": 120000,
+      "max": 380000
+    },
+    {
+      "offered_ops_per_sec": 50000,
+      "n": 1000000,
+      "min": 10800,
+      "p99": 24000,
+      "p99_9": 39000,
+      "p99_99": 74000,
+      "p99_999": 150000,
+      "max": 420000
+    }
+  ]
+}

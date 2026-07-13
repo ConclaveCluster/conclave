@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "metric": "node-cadence-idle",
+  "valid": true,
+  "invalid_reason": null,
+  "idle": "spin",
+  "requested_duration_secs": 20,
+  "wall_ns": 20000481233,
+  "clock_reads": 53800,
+  "clock_refresh_cycles": 1024,
+  "iterations": 55091200,
+  "iterations_per_sec": 2754560,
+  "cycle_cost_ns": 363,
+  "cpu_cycle_cost_ns": 511,
+  "identity_residual_ns": -8150000000,
+  "identity_closes": false,
+  "provenance": {
+    "harness": "conclave-bench floor node-cadence idle duty-loop probe",
+    "environment": "L3.C eks c7g.xlarge gvisor cpu=0.5 idle=spin / linux aarch64",
+    "run": "l3c-fixture-cadence-identity-open",
+    "env_facts": {
+      "cpu_max": "50000 100000",
+      "cpu_stat_delta": {
+        "nr_periods": 200,
+        "nr_throttled": 190,
+        "throttled_usec": 9800000,
+        "usage_usec": 28150000
+      },
+      "kernel_version": "Linux version 4.4.0 #1 SMP Sun Jan 10 15:06:54 PST 2016"
+    }
+  }
+}

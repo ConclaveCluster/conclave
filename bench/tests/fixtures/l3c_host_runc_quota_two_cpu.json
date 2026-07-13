@@ -1,0 +1,13 @@
+{
+  "cell": "runc-cpu2.0-session-spin",
+  "runtime_handler": "runc",
+  "cpu_max": "200000 100000",
+  "cpu_stat_delta": {
+    "nr_periods": 299,
+    "nr_throttled": 12,
+    "throttled_usec": 41000,
+    "usage_usec": 9900000
+  },
+  "source": "l3c-host-facts DaemonSet (hostPath /sys/fs/cgroup) on ip-10-0-1-29.eu-west-1.compute.internal",
+  "pod": "l3c-runc-cpu2.0-session-spin"
+}

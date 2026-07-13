@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "metric": "session-tcp-rt",
+  "unit": "ns",
+  "valid": true,
+  "provenance": {
+    "harness": "conclave-bench floor open-loop CO-corrected probe",
+    "environment": "L3.C eks c7g.xlarge runc LABELLED cpu=0.5 but measured under the 2.0 reference quota / linux aarch64",
+    "run": "l3c-fixture-quota-value-mismatch",
+    "env_facts": {
+      "cpu_max": "200000 100000",
+      "cpu_stat_delta": {
+        "nr_periods": 299,
+        "nr_throttled": 12,
+        "throttled_usec": 41000
+      },
+      "kernel_version": "Linux version 6.1.176-221.360.amzn2023.aarch64 (mockbuild@ip-10-0-0-1) (gcc 11.4.1) #1 SMP Wed Jun 4 00:00:00 UTC 2025"
+    }
+  },
+  "max_throughput_ops_per_sec": 50000,
+  "curve": [
+    {
+      "offered_ops_per_sec": 10000,
+      "n": 300000,
+      "min": 11200,
+      "p99": 23000,
+      "p99_9": 44000,
+      "p99_99": 91000,
+      "p99_999": 210000,
+      "max": 640000
+    },
+    {
+      "offered_ops_per_sec": 50000,
+      "n": 1000000,
+      "min": 11000,
+      "p99": 27000,
+      "p99_9": 51000,
+      "p99_99": 105000,
+      "p99_999": 240000,
+      "max": 720000
+    }
+  ]
+}

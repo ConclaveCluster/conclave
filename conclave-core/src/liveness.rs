@@ -68,7 +68,12 @@ pub const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// window, never fired early. That window is ≪ the seconds-scale timeout in wall time, and the wall-time
 /// interval between samples varying with load is the correct COARSE-liveness behavior (a precise timer
 /// through the log is L9).
-const CLOCK_REFRESH_CYCLES: u64 = 1024;
+///
+/// PUBLIC because it is the conversion factor between the only observable a duty loop exposes from
+/// outside — its clock reads — and the thing being measured: its ITERATIONS. The L3.C cadence probe
+/// (DEBT-7's `cycle_cost`) counts reads with an injected clock and multiplies by this; duplicating the
+/// literal in the harness would let the two silently diverge the day this changes.
+pub const CLOCK_REFRESH_CYCLES: u64 = 1024;
 
 /// The liveness verdict for one duty cycle (design §5). [`Timeout`](LivenessAction::Timeout) is the
 /// signal for [`crate::session_node::SessionNode`] to close the idle connection.

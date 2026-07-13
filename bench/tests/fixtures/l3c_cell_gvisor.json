@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "metric": "session-tcp-rt",
+  "unit": "ns",
+  "valid": true,
+  "provenance": {
+    "harness": "conclave-bench floor open-loop CO-corrected probe",
+    "environment": "L3.C eks c7g.xlarge gvisor/systrap cpu=0.5 idle=spin / linux aarch64",
+    "run": "l3c-fixture-gvisor",
+    "env_facts": {
+      "cpu_max": "50000 100000",
+      "cpu_stat_delta": {
+        "nr_periods": 298,
+        "nr_throttled": 290,
+        "throttled_usec": 13900000
+      },
+      "kernel_version": "Linux version 4.4.0 #1 SMP Sun Jan 10 15:06:54 PST 2016 gVisor systrap"
+    }
+  },
+  "max_throughput_ops_per_sec": 50000,
+  "curve": [
+    {
+      "offered_ops_per_sec": 10000,
+      "n": 300000,
+      "min": 31000,
+      "p99": 96000,
+      "p99_9": 12200000,
+      "p99_99": 25000000,
+      "p99_999": 39000000,
+      "max": 54000000
+    },
+    {
+      "offered_ops_per_sec": 50000,
+      "n": 1000000,
+      "min": 30500,
+      "p99": 110000,
+      "p99_9": 13900000,
+      "p99_99": 28000000,
+      "p99_999": 42000000,
+      "max": 61000000
+    }
+  ]
+}

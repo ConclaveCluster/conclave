@@ -9,7 +9,7 @@
 //! It instantiates the requested floor probe, sweeps it over the probe's fixed
 //! offered-rate grid through the open-loop CO-corrected [`run_probe`] engine, prints
 //! every `RUN VALID` / `RUN INVALID` machine line verbatim plus a one-line summary,
-//! writes the [`RunArtifact`] JSON to `--out`, and exits `0` iff the recorded run is
+//! writes the [`RunArtifact`](conclave_bench::drift::RunArtifact) JSON to `--out`, and exits `0` iff the recorded run is
 //! valid (derived from `artifact.valid`, never hard-coded).
 //!
 //! Four peer floors are wired: the in-process SPSC ring (`--probe ring`, SPEC §10 AC2),
@@ -28,23 +28,30 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
-use conclave_bench::drift::{Provenance, RunArtifact};
+use conclave_bench::drift::Provenance;
+use conclave_bench::env;
 use conclave_bench::fmt::render_curve_table;
 use conclave_bench::harness::run_probe;
+use conclave_bench::probes::cadence::{CADENCE_METRIC, kernel_witness, measure_idle_cadence};
 use conclave_bench::probes::fdatasync::{FDATASYNC_OFFERED_RATES_OPS_PER_SEC, FdatasyncProbe};
 use conclave_bench::probes::framed::{FRAMED_OFFERED_RATES_OPS_PER_SEC, FramedRingProbe};
 use conclave_bench::probes::log_apply::{LOG_OFFERED_RATES_OPS_PER_SEC, LogApplyProbe, log_capacity_for_sweep};
 use conclave_bench::probes::ring::{RING_OFFERED_RATES_OPS_PER_SEC, RingProbe};
 use conclave_bench::probes::session_tcp::{
-    SESSION_TCP_OFFERED_RATES_OPS_PER_SEC, SessionTcpProbe, session_log_capacity_for_sweep,
+    DEFAULT_READ_TIMEOUT as SESSION_DEFAULT_READ_TIMEOUT, SESSION_TCP_OFFERED_RATES_OPS_PER_SEC, SessionTcpListener,
+    SessionTcpProbe, session_log_capacity_for_sweep,
 };
 use conclave_bench::probes::shm::{SHM_OFFERED_RATES_OPS_PER_SEC, ShmProbe};
-use conclave_bench::probes::tcp::{TCP_OFFERED_RATES_OPS_PER_SEC, TcpProbe};
+use conclave_bench::probes::tcp::{
+    DEFAULT_READ_TIMEOUT as TCP_DEFAULT_READ_TIMEOUT, TCP_OFFERED_RATES_OPS_PER_SEC, TcpProbe,
+};
 use conclave_bench::probes::udp::{UDP_OFFERED_RATES_OPS_PER_SEC, UdpProbe};
 use conclave_core::idle::IdleStrategy;
+use conclave_core::liveness::CLOCK_REFRESH_CYCLES;
 
 /// DEFAULT unrecorded round-trips fired before each rate is measured — warms caches and
 /// the echo peer so the recorded curve reflects steady state, not thread-startup cost.
@@ -60,6 +67,22 @@ const WARMUP: u64 = 512;
 /// numbers).
 const HARNESS_NAME: &str = "conclave-bench floor open-loop CO-corrected probe";
 
+/// The probe name of the idle-cadence capture — the one probe that is NOT a rate sweep, so it needs no
+/// `--n` and writes no latency curve.
+const CADENCE_PROBE: &str = "cadence";
+
+/// The `--idle` value naming the Backoff ladder. Two of the cadence probe's numbers (`max_read_gap_ns` and
+/// the conservation identity) are SPIN-cell instruments, so a backoff run discloses the regime beside them.
+const IDLE_BACKOFF: &str = "backoff";
+
+/// DEFAULT time `--listen` waits for the EXTERNAL node to connect before failing CLOSED. Generous
+/// enough for a second container's image pull, short enough that a stuck pod fails visibly.
+const LISTEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// DEFAULT root the kernel's environment facts are read under: the real kernel. `--env-root` overrides
+/// it (which is what makes the capture natively testable on a box that has no cgroup at all).
+const DEFAULT_ENV_ROOT: &str = "/";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -68,66 +91,85 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("floor: {message}");
             eprintln!(
-                "usage: floor --probe <ring|framed|log|tcp|session|udp|fdatasync|shm> --out <path> --n <N> [--warmup <N>] \
-                 [--idle <spin|backoff>] [--scratch-dir <path>] --env-note <s> --run <id>"
+                "usage: floor --probe <ring|framed|log|tcp|session|udp|fdatasync|shm|cadence> --out <path> \
+                 --n <N> [--warmup <N>] [--rates <r1,r2,…>] [--read-timeout <secs>] [--idle <spin|backoff>] \
+                 [--listen <port>] [--listen-timeout <secs>] [--duration <secs>] [--scratch-dir <path>] \
+                 [--env-root <dir>] --env-note <s> --run <id>"
             );
             return ExitCode::FAILURE;
         }
     };
 
+    // The PRE-sweep kernel reading. Taken BEFORE any probe is constructed, so the `cpu.stat` delta
+    // spans everything the measurement did — and taken from the KERNEL, never from a flag the operator
+    // typed (the whole point: a number that cannot prove where it ran is a label, not evidence).
+    let pre = env::capture(&cli.env_root);
+
     let provenance = Provenance {
         harness: HARNESS_NAME.to_string(),
         environment: format!("{} / {} {}", cli.env_note, std::env::consts::OS, std::env::consts::ARCH),
-        run: cli.run,
+        run: cli.run.clone(),
+        // Stamped after the run, when the POST reading exists (see `env::facts`). `floor` ALWAYS stamps
+        // a facts object — even one whose every field is null (the dev box, where the kernel exposes no
+        // cgroup at all). "The capture ran and found nothing" is a different fact from "no capture ran",
+        // which is what an artifact predating this slice records, and `l3c-verify` refuses both.
+        env_facts: None,
+        instrument_env_facts: None,
     };
 
-    // Dispatch to the requested floor probe with its concrete type and fixed grid.
+    if cli.probe == CADENCE_PROBE {
+        return run_cadence(&cli, &pre, provenance);
+    }
+
+    // Every SWEEP probe needs the per-rate sample ceiling; `Cli::parse` already required it, so this
+    // cannot fail — but it is checked, never `unwrap`ed.
+    let Some(n) = cli.n else {
+        eprintln!("floor: --n <N> is required");
+        return ExitCode::FAILURE;
+    };
+
+    // Dispatch to the requested floor probe with its concrete type and offered-rate grid.
     // Each arm monomorphizes the generic `run_probe` for its probe — no trait object.
     // An unknown probe is a hard error, not a silent no-op.
-    let (artifact, lines) = match cli.probe.as_str() {
+    //
+    // `grid(cli, committed)` is the probe's COMMITTED grid unless `--rates` replaced it. Absent the
+    // flag every sweep is byte-identical to before it existed — which is what keeps the committed D10
+    // baselines, and every `just ci` diff against them, meaning what they meant.
+    let (mut artifact, lines) = match cli.probe.as_str() {
         "ring" => {
+            let rates = grid(&cli, RING_OFFERED_RATES_OPS_PER_SEC);
             let mut probe = RingProbe::new();
-            run_probe(
-                &mut probe,
-                RING_OFFERED_RATES_OPS_PER_SEC,
-                cli.n,
-                cli.warmup,
-                provenance,
-            )
+            run_probe(&mut probe, rates, n, cli.warmup, provenance)
         }
         "framed" => {
             // The L1 product-code probe: a framed round-trip through the commit-latch ring
             // (SPEC §12 L1). Thread-based like `ring` (no separate binary, no scratch dir);
             // construction is infallible.
+            let rates = grid(&cli, FRAMED_OFFERED_RATES_OPS_PER_SEC);
             let mut probe = FramedRingProbe::new();
-            run_probe(
-                &mut probe,
-                FRAMED_OFFERED_RATES_OPS_PER_SEC,
-                cli.n,
-                cli.warmup,
-                provenance,
-            )
+            run_probe(&mut probe, rates, n, cli.warmup, provenance)
         }
         "log" => {
             // The L2 product-code probe: a log/apply/respond round-trip through the node composition
             // root (SPEC §12 L2). The `--idle` flag injects the node's idle strategy — `spin`
             // (BusySpin) records the committed gated baseline (regime-matched to framed's spinning
             // echo), `backoff` records the disclosed non-gating Backoff sweep for ENVELOPE.md.
-            let idle = match cli.idle.as_str() {
-                "spin" => IdleStrategy::BusySpin,
-                "backoff" => IdleStrategy::backoff(),
-                other => {
-                    eprintln!("floor: unknown --idle {other:?} (log accepts `spin` or `backoff`)");
+            let idle = match idle_strategy(&cli.idle) {
+                Ok(idle) => idle,
+                Err(message) => {
+                    eprintln!("floor: {message}");
                     return ExitCode::FAILURE;
                 }
             };
+            let rates = grid(&cli, LOG_OFFERED_RATES_OPS_PER_SEC);
             // Size the retained (never-wrapping) log to the WHOLE workload (Step-1.5): the sweep
             // fires millions of round-trips, each a 24-byte append, so the log must hold every one.
-            let log_capacity = log_capacity_for_sweep(LOG_OFFERED_RATES_OPS_PER_SEC, cli.n, cli.warmup);
+            let log_capacity = log_capacity_for_sweep(rates, n, cli.warmup);
             let mut probe = LogApplyProbe::with_log_capacity_and_idle(log_capacity, idle);
-            run_probe(&mut probe, LOG_OFFERED_RATES_OPS_PER_SEC, cli.n, cli.warmup, provenance)
+            run_probe(&mut probe, rates, n, cli.warmup, provenance)
         }
         "udp" => {
+            let rates = grid(&cli, UDP_OFFERED_RATES_OPS_PER_SEC);
             let mut probe = match UdpProbe::new() {
                 Ok(probe) => probe,
                 Err(error) => {
@@ -135,12 +177,13 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            run_probe(&mut probe, UDP_OFFERED_RATES_OPS_PER_SEC, cli.n, cli.warmup, provenance)
+            run_probe(&mut probe, rates, n, cli.warmup, provenance)
         }
         "fdatasync" => {
             // `--scratch-dir` overrides the probe's durable default (`/var/tmp`); absent it,
             // `new()` uses that default (single source of truth in the probe, not duplicated
             // here). The dir MUST be block-backed storage — a tmpfs makes fdatasync a no-op.
+            let rates = grid(&cli, FDATASYNC_OFFERED_RATES_OPS_PER_SEC);
             let created = match &cli.scratch_dir {
                 Some(dir) => FdatasyncProbe::new_in(dir),
                 None => FdatasyncProbe::new(),
@@ -152,19 +195,14 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            run_probe(
-                &mut probe,
-                FDATASYNC_OFFERED_RATES_OPS_PER_SEC,
-                cli.n,
-                cli.warmup,
-                provenance,
-            )
+            run_probe(&mut probe, rates, n, cli.warmup, provenance)
         }
         "shm" => {
             // The shm arm does NOT read `--scratch-dir` (the region lives in the system temp
             // dir; tmpfs backing is correct for a shared-memory floor — no durability is
             // measured). Constructing it spawns the real `shm-echo` child and completes the
             // ready handshake; a missing binary or a failed map is a hard error (no stub).
+            let rates = grid(&cli, SHM_OFFERED_RATES_OPS_PER_SEC);
             let mut probe = match ShmProbe::new() {
                 Ok(probe) => probe,
                 Err(error) => {
@@ -172,7 +210,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            run_probe(&mut probe, SHM_OFFERED_RATES_OPS_PER_SEC, cli.n, cli.warmup, provenance)
+            run_probe(&mut probe, rates, n, cli.warmup, provenance)
         }
         "tcp" => {
             // The L3.0 client↔node transport floor (SPEC §12 L3.0, §8 D5 = TCP). Constructing it
@@ -180,44 +218,82 @@ fn main() -> ExitCode {
             // listener, and completes the bounded accept handshake; a missing binary or a child
             // that never connects is a hard error (no stub). It reads no `--scratch-dir`/`--idle`
             // (TCP has no backing file and no injected idle strategy).
-            let mut probe = match TcpProbe::new() {
+            let rates = grid(&cli, TCP_OFFERED_RATES_OPS_PER_SEC);
+            let mut probe = match TcpProbe::with_read_timeout(read_timeout(&cli, TCP_DEFAULT_READ_TIMEOUT)) {
                 Ok(probe) => probe,
                 Err(error) => {
                     eprintln!("floor: failed to create the tcp-loopback probe: {error}");
                     return ExitCode::FAILURE;
                 }
             };
-            run_probe(&mut probe, TCP_OFFERED_RATES_OPS_PER_SEC, cli.n, cli.warmup, provenance)
+            run_probe(&mut probe, rates, n, cli.warmup, provenance)
         }
         "session" => {
-            // The L3.1a thin-client command layer (SPEC §12 L3.1a). Constructing it spawns the real
-            // `conclave-node` child PROCESS running the real `SessionNode`, binds the driver's loopback
-            // listener, and completes the accept + SESSION_CONNECT handshake; a missing binary, a child
-            // that never connects, or a rejected handshake is a hard error (no stub). The child's
-            // non-wrapping log is sized to the WHOLE sweep workload (L2 lineage) so it never wedges.
-            let log_capacity = session_log_capacity_for_sweep(SESSION_TCP_OFFERED_RATES_OPS_PER_SEC, cli.n, cli.warmup);
-            let mut probe = match SessionTcpProbe::with_log_capacity(log_capacity) {
+            // The L3.1a thin-client command layer (SPEC §12 L3.1a), in one of TWO topologies:
+            //
+            //  * DEFAULT (no `--listen`) — spawn the real `conclave-node` child PROCESS on an ephemeral
+            //    loopback port, exactly as today. This is the topology the committed `session-tcp-rt`
+            //    baseline was recorded through, so it must stay byte-identical.
+            //  * `--listen <port>` — bind a KNOWN port, ANNOUNCE it, and await a node somebody ELSE
+            //    started (the L3.C two-container pod: the quota is on the node's container, the
+            //    busy-spinning driver is generous alongside it, and a driver cannot spawn a process in
+            //    another container). Fails CLOSED if no node arrives.
+            //
+            // A missing binary, a node that never connects, or a rejected handshake is a hard error in
+            // both (no stub, and never an unmeasured cell reported as a run).
+            let rates = grid(&cli, SESSION_TCP_OFFERED_RATES_OPS_PER_SEC);
+            let deadline = read_timeout(&cli, SESSION_DEFAULT_READ_TIMEOUT);
+            let created = match cli.listen {
+                Some(port) => match SessionTcpListener::bind(port) {
+                    Ok(listener) => {
+                        // The rendezvous line, printed BEFORE the wait: an ephemeral port the node
+                        // container cannot otherwise discover. Stdout is this binary's DATA channel.
+                        println!("LISTEN addr={}", listener.local_addr());
+                        listener.await_external_node(cli.listen_timeout, deadline)
+                    }
+                    Err(error) => Err(error),
+                },
+                None => {
+                    // The child's non-wrapping log is sized to the WHOLE sweep workload (L2 lineage) so
+                    // it never wedges. In listen mode there is no child to size — the node container
+                    // passes its own `--log-capacity`.
+                    let log_capacity = session_log_capacity_for_sweep(rates, n, cli.warmup);
+                    SessionTcpProbe::spawning_node(log_capacity, deadline)
+                }
+            };
+            let mut probe = match created {
                 Ok(probe) => probe,
                 Err(error) => {
                     eprintln!("floor: failed to create the session-tcp probe: {error}");
                     return ExitCode::FAILURE;
                 }
             };
-            run_probe(
-                &mut probe,
-                SESSION_TCP_OFFERED_RATES_OPS_PER_SEC,
-                cli.n,
-                cli.warmup,
-                provenance,
-            )
+            run_probe(&mut probe, rates, n, cli.warmup, provenance)
         }
         other => {
             eprintln!(
-                "floor: unknown probe {other:?} (floor provides `ring`, `framed`, `log`, `tcp`, `session`, `udp`, `fdatasync`, and `shm`)"
+                "floor: unknown probe {other:?} (floor provides `ring`, `framed`, `log`, `tcp`, `session`, `udp`, `fdatasync`, `shm`, and `cadence`)"
             );
             return ExitCode::FAILURE;
         }
     };
+
+    // The POST-sweep kernel reading, and the DELTA it closes: what the kernel says the measurement
+    // actually ran under. Stamped into the artifact, never into the arithmetic — the differ must never
+    // read provenance.
+    // WHOSE CGROUP IS THIS? In `--listen` mode `floor` is the PACER of a two-container cell: the quota
+    // under test is on the `conclave-node` container and this process sits in its own generous cgroup (that
+    // separation IS the M1 fix). So what it just read from `/sys/fs/cgroup` is the INSTRUMENT's quota and
+    // the INSTRUMENT's throttle counters — NOT the subject's, whatever the cell is labelled. Recording it
+    // as the subject's would make every session cell's cross-check compare the driver's container against
+    // the node's host facts and report a DIVERGENCE that our own docs read as a gVisor finding. It is not a
+    // finding. It is a different container. The SUBJECT captures its own facts (`conclave-node --env-out`).
+    let facts = Some(env::facts(&pre, &env::capture(&cli.env_root)));
+    if cli.listen.is_some() {
+        artifact.provenance.instrument_env_facts = facts;
+    } else {
+        artifact.provenance.env_facts = facts;
+    }
 
     for line in &lines {
         println!("{line}");
@@ -229,6 +305,10 @@ fn main() -> ExitCode {
         artifact.curve.len(),
         artifact.max_throughput_ops_per_sec
     );
+    // D17's memory observable. Captured, serialized — and, until now, INVISIBLE: nothing printed it, so
+    // "the runtime stays memory-bounded under overload" was a claim nobody could read off a run. A new
+    // machine line (strictly after SUMMARY, which stays the parsed contract).
+    println!("{}", memory_line(whose_facts(&artifact.provenance)));
 
     // Additive operator display: the same recorded curve, auto-scaled through the tested
     // `fmt_ns`. Strictly after the machine lines above — which stay the parsed contract.
@@ -236,7 +316,7 @@ fn main() -> ExitCode {
         println!("{line}");
     }
 
-    if let Err(message) = write_artifact(&cli.out, &artifact) {
+    if let Err(message) = write_json(&cli.out, &artifact) {
         eprintln!("floor: failed to write artifact to {}: {message}", cli.out.display());
         return ExitCode::FAILURE;
     }
@@ -249,9 +329,272 @@ fn main() -> ExitCode {
     }
 }
 
-/// Serialize the artifact as pretty JSON (readable git diffs for the committed
-/// baseline) with a trailing newline.
-fn write_artifact(path: &PathBuf, artifact: &RunArtifact) -> Result<(), std::io::Error> {
+/// The facts of whichever cgroup this process actually ran in — the subject's on a single-container cell,
+/// the instrument's when `--listen` made it the pacer of a two-container one.
+fn whose_facts(provenance: &Provenance) -> Option<&conclave_bench::drift::EnvFacts> {
+    provenance
+        .env_facts
+        .as_ref()
+        .or(provenance.instrument_env_facts.as_ref())
+}
+
+/// The `MEMORY …` machine line — **D17's memory observable**, and the reason `memory.peak` is captured.
+///
+/// "The runtime bends but never breaks under load" includes *no unbounded memory*, and that was an
+/// assertion until the kernel's own high-water mark was read back. A peak means nothing without the limit
+/// it did not reach, so both are printed.
+///
+/// `null` is an honest answer, not a hole: no cgroup at all (the dev box), or **a gVisor cell — gVisor's
+/// cgroupfs is v1-only even on a v2 host, so `memory.peak` does not exist there.** The gate says so
+/// explicitly; see `l3c-verify`.
+fn memory_line(facts: Option<&conclave_bench::drift::EnvFacts>) -> String {
+    let (peak, max) = match facts {
+        Some(facts) => (facts.memory_peak_bytes, facts.memory_max.clone()),
+        None => (None, None),
+    };
+    format!(
+        "MEMORY peak_bytes={} max={}",
+        peak.map_or_else(|| "null".to_string(), |bytes| bytes.to_string()),
+        max.unwrap_or_else(|| "null".to_string())
+    )
+}
+
+/// The offered-rate grid this run sweeps: the probe's COMMITTED grid, or the `--rates` override.
+///
+/// The default is the co-equal oracle of the L3.C instrument work: absent `--rates`, every probe sweeps
+/// exactly what it swept before the flag existed, so every committed D10 baseline still means what it
+/// meant. The override exists because under a 0.5-CPU quota every point of a committed high-rate grid is
+/// unsustainable — the cell would mark every rate `RUN INVALID`, publish an EMPTY curve, and measure
+/// nothing at all (M2).
+fn grid<'a>(cli: &'a Cli, committed: &'a [u64]) -> &'a [u64] {
+    cli.rates.as_deref().unwrap_or(committed)
+}
+
+/// The client read deadline this run uses: the probe's committed default (the value ITS baseline was
+/// recorded under), or the `--read-timeout` override (M3 — a >1 s CFS-throttle stall must not become a
+/// lost sample that voids the whole rate).
+fn read_timeout(cli: &Cli, committed_default: Duration) -> Duration {
+    cli.read_timeout.unwrap_or(committed_default)
+}
+
+/// The idle strategy `--idle` names, fail-closed on anything else: a cell that asked for `backoff`,
+/// silently got BusySpin, and published a plausible curve is a result manufactured by the instrument.
+fn idle_strategy(idle: &str) -> Result<IdleStrategy, String> {
+    match idle {
+        "spin" => Ok(IdleStrategy::BusySpin),
+        IDLE_BACKOFF => Ok(IdleStrategy::backoff()),
+        other => Err(format!("unknown --idle {other:?} (accepts `spin` or `backoff`)")),
+    }
+}
+
+/// The `cadence` arm (DEBT-7): time the node's IDLE duty loop under this cell's quota and write the
+/// `cycle_cost` artifact. It sweeps no offered rates and records no latency curve — inventing
+/// percentiles for a loop that answered no request would be a fabricated figure (D3) — so it writes its
+/// OWN artifact schema, carrying the same kernel-read [`Provenance`] every cell must prove itself with.
+fn run_cadence(cli: &Cli, pre: &env::EnvSnapshot, mut provenance: Provenance) -> ExitCode {
+    let Some(duration) = cli.duration else {
+        eprintln!("floor: --duration <secs> is required by --probe cadence");
+        return ExitCode::FAILURE;
+    };
+    if duration == 0 {
+        eprintln!("floor: --duration must be at least 1 second");
+        return ExitCode::FAILURE;
+    }
+    let idle = match idle_strategy(&cli.idle) {
+        Ok(idle) => idle,
+        Err(message) => {
+            eprintln!("floor: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let report = match measure_idle_cadence(idle, Duration::from_secs(duration)) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("floor: the idle-cadence probe failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let facts = env::facts(pre, &env::capture(&cli.env_root));
+    // The SECOND WITNESS: the kernel's own account of the same window (`cpu.stat`'s `usage_usec`), so the
+    // self-witnessed `cycle_cost_ns` is not the only thing standing behind DEBT-7's number.
+    let witness = kernel_witness(&report, facts.cpu_stat_delta);
+    provenance.env_facts = Some(facts);
+
+    let artifact = CadenceArtifact {
+        schema_version: 1,
+        metric: CADENCE_METRIC.to_string(),
+        valid: report.valid,
+        invalid_reason: report.invalid_reason.clone(),
+        idle: cli.idle.clone(),
+        requested_duration_secs: duration,
+        wall_ns: report.wall_ns,
+        clock_reads: report.clock_reads,
+        clock_refresh_cycles: CLOCK_REFRESH_CYCLES,
+        iterations: report.iterations,
+        iterations_per_sec: report.iterations_per_sec,
+        cycle_cost_ns: report.cycle_cost_ns,
+        max_read_gap_ns: report.max_read_gap_ns,
+        cpu_cycle_cost_ns: witness.cpu_cycle_cost_ns,
+        identity_residual_ns: witness.identity_residual_ns,
+        identity_closes: witness.identity_closes,
+        provenance,
+    };
+    println!("{}", cadence_line(&artifact));
+    // D17's memory observable (see `memory_line`). The cadence probe runs in the SUBJECT's container, so
+    // its facts are the subject's.
+    println!("{}", memory_line(artifact.provenance.env_facts.as_ref()));
+
+    // WHICH REGIME PRODUCED THESE NUMBERS. Two of them are SPIN-cell instruments, and read off a backoff
+    // cell they manufacture findings out of the intended idle strategy — so the probe says so beside them
+    // rather than leaving it to a docstring nobody reads next to the artifact:
+    //  * `max_read_gap_ns` — under spin a cadence window is ~372 µs, so a ~50 ms throttle stall dominates
+    //    it and it measures the worst-case detection slack hypothesis (c) asks about. Under BACKOFF the
+    //    park ladder makes one window ~1.02 SECONDS, so it measures THE LADDER; a reader taking it at face
+    //    value would record a catastrophic detection slack that is entirely by design.
+    //  * the conservation identity — `wall ≈ cpu + throttled` can only close where voluntary park is zero.
+    if artifact.idle == IDLE_BACKOFF {
+        println!(
+            "REGIME backoff: max_read_gap_ns={} is THE PARK LADDER, not a stall — the Backoff ladder parks \
+             up to 1 ms per idle call, so ONE {}-cycle cadence window is ~1 SECOND. It is NOT the \
+             hypothesis-(c) detection slack (that is the SPIN cell's number), and the identity residual \
+             below is the INTENDED park, large and correct. Both are spin-cell instruments.",
+            artifact.max_read_gap_ns, artifact.clock_refresh_cycles
+        );
+    }
+
+    // The conservation law, DISCLOSED — and LOUD when it does not close. A residual is a FINDING, never an
+    // authenticity failure: under gVisor the Sentry burns CPU on our behalf, so the identity is EXPECTED
+    // not to close, and that non-closure is itself hypothesis-(b) evidence. Refusing on it would discard
+    // the anomaly the pod run exists to find. (A BACKOFF cell's residual is the INTENDED park — large,
+    // correct, expected. Interpreting the residual is the operator's job.)
+    if let (Some(residual), Some(closes)) = (artifact.identity_residual_ns, artifact.identity_closes) {
+        println!(
+            "IDENTITY-RESIDUAL metric={} idle={} wall_ns={} residual_ns={residual} closes={closes}",
+            artifact.metric, artifact.idle, artifact.wall_ns
+        );
+        if !closes {
+            println!(
+                "IDENTITY-RESIDUAL DOES NOT CLOSE: {residual} ns of the {} ns window is UNACCOUNTED \
+                 (wall - cpu - throttled). For a spin cell that is time the box took and did not account \
+                 for — vCPU steal, preemption, or a sandbox burning CPU on our behalf. Disclosed, never \
+                 gated: `we don't know where the time went` is a finding, not a failure.",
+                artifact.wall_ns
+            );
+        }
+    }
+
+    // The artifact is written EVEN when invalid — it is the evidence of what went wrong, and
+    // `l3c-verify` refuses it by its own `valid` field rather than by its absence.
+    if let Err(message) = write_json(&cli.out, &artifact) {
+        eprintln!("floor: failed to write artifact to {}: {message}", cli.out.display());
+        return ExitCode::FAILURE;
+    }
+
+    // Exit code is DERIVED from whether the run measured what it was asked to (the sweep arm's rule,
+    // applied to the cadence artifact's own validity).
+    if artifact.valid {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "floor: the cadence run is INVALID: {}",
+            artifact.invalid_reason.as_deref().unwrap_or("(no reason recorded)")
+        );
+        ExitCode::FAILURE
+    }
+}
+
+/// The `CADENCE …` machine line (this probe's parsed contract, the `RUN VALID …` analogue). The
+/// kernel-derived cost is printed as `null` when the kernel exposed no `cpu.stat` — never as `0`, which
+/// would read as "this loop consumed no CPU per iteration".
+fn cadence_line(artifact: &CadenceArtifact) -> String {
+    let cpu_cycle_cost = match artifact.cpu_cycle_cost_ns {
+        Some(cost) => cost.to_string(),
+        None => "null".to_string(),
+    };
+    let cycle_cost = match artifact.cycle_cost_ns {
+        Some(cost) => cost.to_string(),
+        None => "null".to_string(),
+    };
+    format!(
+        "CADENCE metric={} valid={} idle={} wall_ns={} clock_reads={} clock_refresh_cycles={} iterations={} \
+         iterations_per_sec={} cycle_cost_ns={cycle_cost} max_read_gap_ns={} cpu_cycle_cost_ns={cpu_cycle_cost}",
+        artifact.metric,
+        artifact.valid,
+        artifact.idle,
+        artifact.wall_ns,
+        artifact.clock_reads,
+        artifact.clock_refresh_cycles,
+        artifact.iterations,
+        artifact.iterations_per_sec,
+        artifact.max_read_gap_ns
+    )
+}
+
+/// The `cadence` probe's artifact (DEBT-7's evidence). A DIFFERENT schema from
+/// [`RunArtifact`](conclave_bench::drift::RunArtifact) on
+/// purpose: this run has no offered-rate curve and no tail percentiles, and dressing it up as one — with
+/// invented percentiles — would be exactly the fabricated figure D3 forbids. It carries the same
+/// kernel-read provenance, so `l3c-verify`'s discipline (an absent fact is a mismatch) applies to it too.
+#[derive(serde::Serialize)]
+struct CadenceArtifact {
+    /// Artifact schema version.
+    schema_version: u32,
+    /// The metric id (`node-cadence-idle`).
+    metric: String,
+    /// Whether this run may be published: it completed at least one cadence window AND really ran the
+    /// window it was asked for. The second clause is what makes the M7 self-truncation trap fail-closed:
+    /// a truncated run's `cycle_cost_ns` is IDENTICAL to a healthy cell's (the rate divides by real
+    /// elapsed time), so this field is the only thing between us and publishing half a window as a whole
+    /// one. `l3c-verify` refuses a cell whose `valid` is false.
+    valid: bool,
+    /// Names WHICH validity condition failed. A bare `false` read a year from now is a mystery.
+    invalid_reason: Option<String>,
+    /// The idle strategy the duty loop ran under (`spin` | `backoff`) — the variable under test.
+    idle: String,
+    /// The idle window the operator asked for, in seconds.
+    requested_duration_secs: u64,
+    /// The wall-clock nanoseconds the loop ACTUALLY ran (the divisor of every rate below).
+    wall_ns: u64,
+    /// Real clock reads the duty loop performed — the raw observable.
+    clock_reads: u64,
+    /// The liveness cadence: duty cycles per clock read. The factor that turns reads into iterations,
+    /// recorded so the number is self-describing even if the constant later moves.
+    clock_refresh_cycles: u64,
+    /// Duty-loop iterations (`clock_reads × clock_refresh_cycles`).
+    iterations: u64,
+    /// Duty-loop iterations per WALL-second.
+    iterations_per_sec: u64,
+    /// Nanoseconds per duty-loop iteration, from the probe's OWN wall clock — DEBT-7's `cycle_cost`.
+    /// `null` when the iteration rate rounds to zero (the run is then INVALID). NEVER `0`: "one iteration
+    /// costs zero nanoseconds" is a fabricated number, and `absent ≠ null ≠ 0` on evidence.
+    cycle_cost_ns: Option<u64>,
+    /// The LARGEST gap between two consecutive clock reads — the WORST-CASE liveness detection slack, which
+    /// is what hypothesis (c) actually asks. The AVERAGE gap is the wrong statistic: under a CFS quota one
+    /// ~50 ms throttle stall is ~68× the mean, and averaging hides precisely the excursion in question.
+    ///
+    /// **A SPIN-CELL INSTRUMENT.** Under `backoff` the park ladder makes one cadence window ~1.02 SECONDS,
+    /// so this measures THE LADDER, not any stall — see the `REGIME` line the probe prints beside it.
+    max_read_gap_ns: u64,
+    /// The SECOND WITNESS: nanoseconds per iteration as the KERNEL accounted them (`Δusage_usec × 1000 /
+    /// iterations`). Always PRESENT as a key, `null` when the kernel exposed no `cpu.stat` — an absent key
+    /// and a captured-and-empty fact are different things, and a reader must be able to tell them apart.
+    /// Never `0`, which would read as "this loop consumed no CPU per iteration".
+    cpu_cycle_cost_ns: Option<u64>,
+    /// The conservation law's residual: `wall_ns − cpu_ns − throttled_ns`. Where did the time go?
+    identity_residual_ns: Option<i64>,
+    /// Whether `wall ≈ cpu + throttled` CLOSES. DISCLOSED, never gated: under gVisor the Sentry burns CPU
+    /// on our behalf and the identity is EXPECTED not to close — that non-closure is itself the evidence.
+    identity_closes: Option<bool>,
+    /// Where/how/which run produced this — including the environment facts read FROM THE KERNEL.
+    provenance: Provenance,
+}
+
+/// Serialize an artifact as pretty JSON (readable git diffs for the committed baseline) with a
+/// trailing newline. Generic over the artifact type: a sweep writes a
+/// [`RunArtifact`](conclave_bench::drift::RunArtifact), the cadence
+/// probe writes a [`CadenceArtifact`].
+fn write_json<T: serde::Serialize>(path: &Path, artifact: &T) -> Result<(), std::io::Error> {
     let file = File::create(path)?;
     let mut writer = BufWriter::new(file);
     serde_json::to_writer_pretty(&mut writer, artifact)?;
@@ -263,29 +606,60 @@ fn write_artifact(path: &PathBuf, artifact: &RunArtifact) -> Result<(), std::io:
 struct Cli {
     probe: String,
     out: PathBuf,
-    n: u64,
+    /// Per-rate sample CEILING. Required for every SWEEP probe; the `cadence` probe measures no rates
+    /// and takes `--duration` instead, so it does not require this.
+    n: Option<u64>,
     /// Unrecorded warmup round-trips per rate. OPTIONAL on the command line; defaults to
     /// [`WARMUP`] when `--warmup` is absent.
     warmup: u64,
     /// Scratch directory for the `fdatasync` probe. OPTIONAL; `None` ⇒ the probe's durable
     /// default (`/var/tmp`). Read only by the fdatasync arm; ring/udp ignore it.
     scratch_dir: Option<PathBuf>,
-    /// Node idle strategy for the `log` probe (`spin` | `backoff`). OPTIONAL; defaults to `spin`
-    /// (the committed baseline regime). Read only by the log arm; the other probes ignore it.
+    /// Node idle strategy for the `log` and `cadence` probes (`spin` | `backoff`). OPTIONAL; defaults
+    /// to `spin` (the committed baseline regime). The other probes ignore it — a `session` sweep's node
+    /// runs in its own container and takes its own `--idle`.
     idle: String,
+    /// The offered-rate grid OVERRIDE (`--rates 10000,50000`). OPTIONAL; `None` ⇒ the probe's COMMITTED
+    /// grid, so every D10 baseline and every `just ci` diff means exactly what it meant before this flag
+    /// existed. L3.C needs it (M2): under a 0.5-CPU quota every point of the committed 500k–2M log grid
+    /// is unsustainable, so the cell would publish an EMPTY curve and measure nothing.
+    rates: Option<Vec<u64>>,
+    /// The socket client's read deadline OVERRIDE. OPTIONAL; `None` ⇒ each probe's committed default
+    /// (1 s — the value the committed `tcp-loopback-rt` / `session-tcp-rt` baselines were recorded
+    /// under). L3.C needs it (M3): a >1 s CFS-throttle stall would otherwise become a lost sample that
+    /// voids the WHOLE rate — deleting the exact tail the cell came to measure.
+    read_timeout: Option<Duration>,
+    /// EXTERNAL-NODE mode for the `session` probe: bind THIS port and await a node somebody else started
+    /// (the L3.C two-container pod, M1). OPTIONAL; `None` ⇒ spawn a child on `127.0.0.1:0`, exactly as
+    /// today — the topology the committed `session-tcp-rt` baseline was recorded through.
+    listen: Option<u16>,
+    /// How long external-node mode waits for that node before failing CLOSED. Defaults to
+    /// [`LISTEN_TIMEOUT`].
+    listen_timeout: Duration,
+    /// Wall-clock duration of the `cadence` probe's idle observation window, in seconds. Required by
+    /// that probe; ignored by every other.
+    duration: Option<u64>,
+    /// The root the kernel's environment facts are read under (`<root>/sys/fs/cgroup/cpu.max`, …).
+    /// Defaults to `/` — the real kernel. Injectable so the capture is a natively-executed, first-class
+    /// outcome on a dev box with no cgroup, instead of a `#[cfg]`-skipped phantom.
+    env_root: PathBuf,
     env_note: String,
     run: String,
 }
 
 impl Cli {
-    /// Parse `--probe <s> --out <path> --n <N> [--warmup <N>] [--idle <spin|backoff>]
-    /// [--scratch-dir <path>] --env-note <s> --run <id>`. Every flag except
-    /// `--warmup`/`--idle`/`--scratch-dir` is required; a missing required flag or any missing
-    /// value is a hard error (no defaults, no stubs). `--warmup` is OPTIONAL and defaults to
-    /// [`WARMUP`] when absent, so callers that never pass it (ring/udp, the D10 recording) are
-    /// byte-identical to before the flag existed. `--idle` is OPTIONAL, defaults to `spin`, and is
-    /// only meaningful for the `log` probe (the committed baseline regime). `--scratch-dir` is
-    /// OPTIONAL and only meaningful for the fdatasync probe (absent ⇒ its durable `/var/tmp` default).
+    /// Parse the `floor` command line (see [`main`]'s usage line). `--probe`, `--out`, `--env-note` and
+    /// `--run` are always required, and `--n` is required by every SWEEP probe; a missing required flag
+    /// or any missing value is a hard error (no defaults, no stubs).
+    ///
+    /// Every L3.C flag is ADDITIVE and DEFAULTS TO TODAY'S BEHAVIOUR — that is the co-equal oracle of
+    /// the slice, not a nicety. `just ci` diffs five peer floors and three layers against baselines
+    /// recorded on the D10 Graviton; if the offered-rate grid, the client read deadline, or the session
+    /// probe's spawn-a-child topology moved by default, every one of those committed numbers would
+    /// silently mean something else.
+    ///
+    /// Durations are INTEGER SECONDS (the repo's `--n` / `--warmup` idiom); a humantime-style `8s` is
+    /// REFUSED rather than parsed, because D9 does not license a new dependency for CLI sugar.
     fn parse(args: &[String]) -> Result<Cli, String> {
         let mut probe = None;
         let mut out = None;
@@ -293,6 +667,12 @@ impl Cli {
         let mut warmup = None;
         let mut scratch_dir = None;
         let mut idle = None;
+        let mut rates = None;
+        let mut read_timeout = None;
+        let mut listen = None;
+        let mut listen_timeout = None;
+        let mut duration = None;
+        let mut env_root = None;
         let mut env_note = None;
         let mut run = None;
 
@@ -318,6 +698,28 @@ impl Cli {
                 }
                 "--scratch-dir" => scratch_dir = Some(PathBuf::from(take_value(args, index, flag)?)),
                 "--idle" => idle = Some(take_value(args, index, flag)?),
+                "--rates" => rates = Some(parse_rates(&take_value(args, index, flag)?)?),
+                "--read-timeout" => {
+                    read_timeout = Some(parse_seconds(&take_value(args, index, flag)?, "--read-timeout")?)
+                }
+                "--listen" => {
+                    listen = Some(
+                        take_value(args, index, flag)?
+                            .parse::<u16>()
+                            .map_err(|e| format!("--listen must be a TCP port (0 = ephemeral): {e}"))?,
+                    )
+                }
+                "--listen-timeout" => {
+                    listen_timeout = Some(parse_seconds(&take_value(args, index, flag)?, "--listen-timeout")?)
+                }
+                "--duration" => {
+                    duration = Some(
+                        take_value(args, index, flag)?
+                            .parse::<u64>()
+                            .map_err(|e| format!("--duration must be an integer number of SECONDS: {e}"))?,
+                    )
+                }
+                "--env-root" => env_root = Some(PathBuf::from(take_value(args, index, flag)?)),
                 "--env-note" => env_note = Some(take_value(args, index, flag)?),
                 "--run" => run = Some(take_value(args, index, flag)?),
                 other => return Err(format!("unexpected argument: {other}")),
@@ -325,17 +727,80 @@ impl Cli {
             index += 2;
         }
 
+        let probe = probe.ok_or("--probe <name> is required")?;
+        // `--n` is the per-rate sample ceiling of a RATE SWEEP. The cadence probe sweeps no rates (it
+        // times an idle duty loop for `--duration`), so requiring it there would be a flag with nothing
+        // to mean. Every sweep probe still requires it, exactly as before.
+        if probe != CADENCE_PROBE && n.is_none() {
+            return Err("--n <N> is required".to_string());
+        }
+
         Ok(Cli {
-            probe: probe.ok_or("--probe <name> is required")?,
+            probe,
             out: out.ok_or("--out <path> is required")?,
-            n: n.ok_or("--n <N> is required")?,
+            n,
             warmup: warmup.unwrap_or(WARMUP),
             scratch_dir,
             idle: idle.unwrap_or_else(|| "spin".to_string()),
+            rates,
+            read_timeout,
+            listen,
+            listen_timeout: listen_timeout.unwrap_or(LISTEN_TIMEOUT),
+            duration,
+            env_root: env_root.unwrap_or_else(|| PathBuf::from(DEFAULT_ENV_ROOT)),
             env_note: env_note.ok_or("--env-note <s> is required")?,
             run: run.ok_or("--run <id> is required")?,
         })
     }
+}
+
+/// Parse the `--rates` CSV into a STRICTLY ASCENDING grid of positive offered rates.
+///
+/// Fail-closed on every grid the measurement engine cannot honestly sweep, because each one publishes a
+/// plausible number that means something else:
+///  * **`0`** — `harness::measure_rate` divides by the offered rate to schedule each sample; a zero rate
+///    is a divide-by-zero. The CLI is the only place it can be refused.
+///  * **empty / non-numeric** — a silent fallback to the committed grid would publish a cell measured at
+///    rates nobody asked for, labelled as if they were the ones requested.
+///  * **not strictly ascending** — `run_probe` derives `max_throughput_ops_per_sec` from `curve.last()`,
+///    so a descending or duplicated grid records a max throughput that is NOT its highest sustained
+///    rate, and the drift gate would then diff it as if it were.
+fn parse_rates(csv: &str) -> Result<Vec<u64>, String> {
+    let mut rates: Vec<u64> = Vec::new();
+    for field in csv.split(',') {
+        let field = field.trim();
+        let rate: u64 = field
+            .parse()
+            .map_err(|e| format!("--rates must be a comma-separated list of offered rates: {field:?}: {e}"))?;
+        if rate == 0 {
+            return Err("--rates must name POSITIVE offered rates (0 is not a schedulable rate)".to_string());
+        }
+        if let Some(&previous) = rates.last()
+            && rate <= previous
+        {
+            return Err(format!(
+                "--rates must be STRICTLY ASCENDING (max_throughput_ops_per_sec is taken from the \
+                 last sustained point); {rate} follows {previous}"
+            ));
+        }
+        rates.push(rate);
+    }
+    if rates.is_empty() {
+        return Err("--rates must name at least one offered rate".to_string());
+    }
+    Ok(rates)
+}
+
+/// Parse an INTEGER-SECONDS duration flag, refusing `0` (a zero read deadline errors every sample; a
+/// zero listen deadline never waits) and anything that is not a plain non-negative integer (`8s`, `-1`).
+fn parse_seconds(value: &str, flag: &str) -> Result<Duration, String> {
+    let seconds: u64 = value
+        .parse()
+        .map_err(|e| format!("{flag} must be an integer number of SECONDS (no unit suffix): {e}"))?;
+    if seconds == 0 {
+        return Err(format!("{flag} must be at least 1 second"));
+    }
+    Ok(Duration::from_secs(seconds))
 }
 
 /// The value following `flag` at `args[index]`, or a "requires a value" error.

@@ -1,0 +1,13 @@
+{
+  "cell": "runc-cpu0.5-session-backoff",
+  "runtime_handler": "runc",
+  "cpu_max": "50000 100000",
+  "cpu_stat_delta": {
+    "nr_periods": 300,
+    "nr_throttled": 214,
+    "throttled_usec": 8900000,
+    "usage_usec": 14200000
+  },
+  "source": "l3c-host-facts DaemonSet (hostPath /sys/fs/cgroup) on ip-10-0-1-27.eu-west-1.compute.internal",
+  "pod": "l3c-runc-cpu0.5-session-backoff"
+}

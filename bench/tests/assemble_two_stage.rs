@@ -56,6 +56,8 @@ fn raw_run(low_rate_p999: u64) -> RunArtifact {
             harness: "conclave-bench floor".to_string(),
             environment: "graviton".to_string(),
             run: "run0".to_string(),
+            env_facts: Default::default(),
+            instrument_env_facts: Default::default(),
         },
         max_throughput_ops_per_sec: RATE_HIGH,
         curve: vec![

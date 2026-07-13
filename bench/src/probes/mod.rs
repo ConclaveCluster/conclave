@@ -10,8 +10,13 @@
 //! the node composition root ([`log_apply`], SPEC §12 L2), diffed cross-layer against the framed
 //! prior layer AND (D12 GATING) the composed ring floor. L3.0 lands the client↔node TCP-loopback
 //! transport floor ([`tcp`], SPEC §12 L3.0, §8 D5 = TCP) — a cross-PROCESS peer floor
-//! (`NoBaseline`); the real drift verdict belongs to the L3.1 layer above it.
+//! (`NoBaseline`); the real drift verdict belongs to the L3.1 layer above it. L3.1a lands the
+//! thin-client command layer ([`session_tcp`]).
+//!
+//! L3.C adds the one probe that is NOT a rate sweep: [`cadence`] times the node's IDLE duty loop under
+//! a CFS quota (DEBT-7's `cycle_cost`). It records no latency curve and never enters a drift diff.
 
+pub mod cadence;
 pub mod fdatasync;
 pub mod framed;
 pub mod log_apply;

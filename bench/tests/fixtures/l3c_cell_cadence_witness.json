@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "metric": "node-cadence-idle",
+  "valid": true,
+  "invalid_reason": null,
+  "idle": "spin",
+  "requested_duration_secs": 20,
+  "wall_ns": 20000481233,
+  "clock_reads": 53800,
+  "clock_refresh_cycles": 1024,
+  "iterations": 55091200,
+  "iterations_per_sec": 2754560,
+  "cycle_cost_ns": 363,
+  "provenance": {
+    "harness": "conclave-bench floor node-cadence idle duty-loop probe",
+    "environment": "L3.C eks c7g.xlarge runc cpu=0.5 idle=spin / linux aarch64",
+    "run": "l3c-fixture-cadence-witness",
+    "env_facts": {
+      "cpu_max": "50000 100000",
+      "cpu_stat_delta": {
+        "nr_periods": 300,
+        "nr_throttled": 297,
+        "throttled_usec": 14500000,
+        "usage_usec": 9900000
+      },
+      "kernel_version": "Linux version 6.1.176-221.360.amzn2023.aarch64 (mockbuild@ip-10-0-0-1) (gcc 11.4.1) #1 SMP Wed Jun 4 00:00:00 UTC 2025"
+    }
+  }
+}

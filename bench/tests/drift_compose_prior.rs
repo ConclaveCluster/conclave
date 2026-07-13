@@ -44,6 +44,8 @@ fn artifact(metric: &str, max_throughput: u64, curve: Vec<CurvePoint>) -> RunArt
             harness: "L3.1a-compose-fixture".to_string(),
             environment: "L3.1a-fixture / c7g.xlarge / linux aarch64".to_string(),
             run: "L3.1a-compose-fixture".to_string(),
+            env_facts: Default::default(),
+            instrument_env_facts: Default::default(),
         },
         max_throughput_ops_per_sec: max_throughput,
         curve,

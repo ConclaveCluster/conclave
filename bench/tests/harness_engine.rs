@@ -202,6 +202,8 @@ fn a_run_that_sustains_no_rate_is_an_uncertifiable_baseline() {
         harness: "s0.1-harness-test".to_string(),
         environment: "controlled SlowProbe".to_string(),
         run: "s0.1-all-invalid".to_string(),
+        env_facts: Default::default(),
+        instrument_env_facts: Default::default(),
     };
     let mut probe = SlowProbe {
         per_call: Duration::from_micros(500),

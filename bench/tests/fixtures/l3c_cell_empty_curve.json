@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "metric": "session-tcp-rt",
+  "unit": "ns",
+  "valid": false,
+  "provenance": {
+    "harness": "conclave-bench floor open-loop CO-corrected probe",
+    "environment": "L3.C eks c7g.xlarge runc cpu=0.5 idle=spin — every offered rate RUN INVALID (M2) / linux aarch64",
+    "run": "l3c-fixture-empty-curve",
+    "env_facts": {
+      "cpu_max": "50000 100000",
+      "cpu_stat_delta": {
+        "nr_periods": 302,
+        "nr_throttled": 300,
+        "throttled_usec": 15100000
+      },
+      "kernel_version": "Linux version 6.1.176-221.360.amzn2023.aarch64 (mockbuild@ip-10-0-0-1) (gcc 11.4.1) #1 SMP Wed Jun 4 00:00:00 UTC 2025"
+    }
+  },
+  "max_throughput_ops_per_sec": 0,
+  "curve": []
+}

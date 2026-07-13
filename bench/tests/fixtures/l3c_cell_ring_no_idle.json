@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "metric": "inproc-ring-rt",
+  "unit": "ns",
+  "valid": true,
+  "provenance": {
+    "harness": "conclave-bench floor open-loop CO-corrected probe",
+    "environment": "L3.C eks c7g.xlarge runc cpu=0.5 idle=none / linux aarch64",
+    "run": "l3c-fixture-ring-none-idle",
+    "env_facts": {
+      "cpu_max": "50000 100000",
+      "cpu_stat_delta": {
+        "nr_periods": 301,
+        "nr_throttled": 297,
+        "throttled_usec": 14500000
+      },
+      "kernel_version": "Linux version 6.1.176-221.360.amzn2023.aarch64 (mockbuild@ip-10-0-0-1) (gcc 11.4.1) #1 SMP Wed Jun 4 00:00:00 UTC 2025"
+    }
+  },
+  "max_throughput_ops_per_sec": 50000,
+  "curve": [
+    {
+      "offered_ops_per_sec": 10000,
+      "n": 300000,
+      "min": 12000,
+      "p99": 41000,
+      "p99_9": 11800000,
+      "p99_99": 24000000,
+      "p99_999": 38000000,
+      "max": 52000000
+    },
+    {
+      "offered_ops_per_sec": 50000,
+      "n": 1000000,
+      "min": 11800,
+      "p99": 52000,
+      "p99_9": 13400000,
+      "p99_99": 27000000,
+      "p99_999": 41000000,
+      "max": 60000000
+    }
+  ]
+}

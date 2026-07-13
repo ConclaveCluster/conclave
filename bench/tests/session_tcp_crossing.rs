@@ -107,7 +107,9 @@ fn a_corrupting_node_is_detected_so_the_round_trip_really_crosses_apply() {
 fn the_node_runs_in_a_separate_os_process_with_a_distinct_pid() {
     let probe =
         SessionTcpProbe::new().expect("spawning the conclave-node child and completing the handshake must succeed");
-    let child = probe.child_pid();
+    let child = probe
+        .child_pid()
+        .expect("a SPAWN-mode probe owns its node child, so it must report that child's pid");
     let driver = std::process::id();
     assert_ne!(
         child, driver,
@@ -141,7 +143,9 @@ fn killing_the_node_process_makes_the_round_trip_fail_proving_it_is_a_real_proce
         "precondition: the live node process must round-trip cleanly before the kill"
     );
 
-    let child = probe.child_pid();
+    let child = probe
+        .child_pid()
+        .expect("a SPAWN-mode probe owns its node child, so it must report that child's pid");
     let driver = std::process::id();
     // Safety guard: NEVER signal ourselves — a fake returning the driver's own pid is caught here
     // BEFORE any kill, so this test can never SIGKILL the test runner.

@@ -57,6 +57,8 @@ fn run(max_throughput_ops_per_sec: u64, curve: Vec<CurvePoint>) -> RunArtifact {
             harness: "assemble-baseline-binary-test".to_string(),
             environment: "synthetic".to_string(),
             run: "synthetic".to_string(),
+            env_facts: Default::default(),
+            instrument_env_facts: Default::default(),
         },
         max_throughput_ops_per_sec,
         curve,

@@ -18,6 +18,14 @@
 //! the SESSION_CONNECT handshake. The child connects back and runs the REAL `SessionNode` over the
 //! stream (identity apply, BusySpin idle — a parked node would inflate the round-trip tail).
 //!
+//! # The EXTERNAL-NODE mode ([`SessionTcpListener`], L3.C M1)
+//!
+//! Spawning a child is impossible ACROSS A CONTAINER BOUNDARY — and the L3.C two-container pod is
+//! precisely what stops the busy-spinning driver from burning the node's CFS quota and manufacturing a
+//! false refutation of D13. So the driver can instead bind a KNOWN port, ANNOUNCE it, and await a node
+//! that the pod started: same handshake, same measured round-trip, no child. The SPAWN path stays the
+//! DEFAULT and is byte-identical — the committed `session-tcp-rt` baseline is recorded through it.
+//!
 //! # Anti-phantom contract (three axes a same-process/stub fake cannot satisfy)
 //!
 //! [`SessionTcpProbe::round_trip`] verifies the response against a driver-local running count ALWAYS —
@@ -36,7 +44,7 @@
 //! frame buffers, a `Copy` seq/counter).
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -69,10 +77,15 @@ pub const SESSION_TOKEN: &[u8] = b"conclave-l31a-node-secret-token";
 /// AC7 `RUN INVALID`). A fixed grid also guarantees the baseline and a candidate share offered rates.
 pub const SESSION_TCP_OFFERED_RATES_OPS_PER_SEC: &[u64] = &[10_000, 50_000, 400_000, 800_000];
 
-/// Upper bound on how long one round-trip waits for its reply before recording a lost sample — turns a
-/// dead/killed node into a `LostSample` rather than a hang (the L3.0/udp lineage). A same-host framed
-/// round-trip lands in microseconds, so this is only reached when the node is gone.
-const READ_TIMEOUT: Duration = Duration::from_secs(1);
+/// DEFAULT upper bound on how long one round-trip waits for its reply before recording a lost sample —
+/// turns a dead/killed node into a `LostSample` rather than a hang (the L3.0/udp lineage). A same-host
+/// framed round-trip lands in microseconds, so this is only reached when the node is gone.
+///
+/// The committed `session-tcp-rt` baseline was recorded under THIS value, so it is the default the
+/// `floor` binary uses whenever `--read-timeout` is absent. The flag exists for the L3.C pod venue
+/// (M3): under a CFS quota a single throttle stall can exceed one second, and a lost sample voids the
+/// WHOLE rate — deleting the exact tail the cell was run to measure (the histogram itself holds 60 s).
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long [`SessionTcpProbe::spawn_with`] waits for the freshly spawned child to `connect` back before
 /// failing construction closed. Generous so a cold box under heavy parallel load still connects in time.
@@ -142,25 +155,29 @@ pub struct SessionTcpProbe {
     command_buf: [u8; SESSION_COMMAND_FRAME_LEN],
     /// Reused response-frame receive buffer (24 bytes) — no per-op heap allocation.
     response_buf: [u8; SESSION_RESPONSE_FRAME_LEN],
-    /// The spawned `conclave-node` child, retired on `Drop`.
-    child: Child,
+    /// The `conclave-node` child this probe SPAWNED, retired on `Drop`. `None` in EXTERNAL-NODE mode
+    /// ([`SessionTcpListener`]), where the node is a process in another CONTAINER that this driver did
+    /// not spawn and must not reap.
+    child: Option<Child>,
 }
 
 impl SessionTcpProbe {
     /// Production constructor: an identity node (the `conclave-node` child runs the REAL `SessionNode`
-    /// with the default child-log capacity). Fallible because locating the binary, binding the listener,
-    /// spawning the child, completing the accept handshake, and the SESSION_CONNECT handshake can each
-    /// fail. This is what the direct-probe crossing tests instantiate.
+    /// with the default child-log capacity and the default read deadline). Fallible because locating the
+    /// binary, binding the listener, spawning the child, completing the accept handshake, and the
+    /// SESSION_CONNECT handshake can each fail. This is what the direct-probe crossing tests instantiate.
     pub fn new() -> io::Result<SessionTcpProbe> {
-        Self::spawn_with(false, DEFAULT_LOG_CAPACITY_BYTES)
+        Self::spawn_with(false, DEFAULT_LOG_CAPACITY_BYTES, DEFAULT_READ_TIMEOUT)
     }
 
-    /// Production constructor with a workload-SIZED child log: the `floor` session arm computes
-    /// `log_capacity` from the grid / `--n` / `--warmup` via [`session_log_capacity_for_sweep`] and
-    /// forwards it to the child, so a millions-of-round-trips sweep never wedges the child's non-wrapping
-    /// log. Identity node, BusySpin idle (the committed baseline regime).
-    pub fn with_log_capacity(log_capacity: usize) -> io::Result<SessionTcpProbe> {
-        Self::spawn_with(false, log_capacity)
+    /// Production constructor with a workload-SIZED child log and an explicit client read deadline: the
+    /// `floor` session arm computes `log_capacity` from the grid / `--n` / `--warmup` via
+    /// [`session_log_capacity_for_sweep`] and forwards it to the child, so a millions-of-round-trips
+    /// sweep never wedges the child's non-wrapping log; `read_timeout` is [`DEFAULT_READ_TIMEOUT`]
+    /// unless `--read-timeout` moved it (M3). Identity node, BusySpin idle (the committed baseline
+    /// regime).
+    pub fn spawning_node(log_capacity: usize, read_timeout: Duration) -> io::Result<SessionTcpProbe> {
+        Self::spawn_with(false, log_capacity, read_timeout)
     }
 
     /// Test-seam constructor (the anti-phantom mandatory negative): spawns `conclave-node --corrupt`,
@@ -168,20 +185,25 @@ impl SessionTcpProbe {
     /// perturbed applied value. Because [`round_trip`](SessionTcpProbe::round_trip) is transform-UNAWARE,
     /// every sample mismatches and the run is a lost sample — proof the round-trip crosses append + apply.
     pub fn with_corrupt_node() -> io::Result<SessionTcpProbe> {
-        Self::spawn_with(true, DEFAULT_LOG_CAPACITY_BYTES)
+        Self::spawn_with(true, DEFAULT_LOG_CAPACITY_BYTES, DEFAULT_READ_TIMEOUT)
     }
 
-    /// The OS process id of the spawned `conclave-node` child. Distinct from the driver's
-    /// `std::process::id()` — the proof that the node is a SEPARATE process (the S0.4 / L3.0 lineage).
-    pub fn child_pid(&self) -> u32 {
-        self.child.id()
+    /// The OS process id of the `conclave-node` child this probe SPAWNED — distinct from the driver's
+    /// `std::process::id()`, the proof that the node is a SEPARATE process (the S0.4 / L3.0 lineage).
+    ///
+    /// `None` in EXTERNAL-NODE mode ([`SessionTcpListener`]): there is no child, because the node runs in
+    /// another container. An honest `None` rather than a `0` sentinel — the anti-phantom tests feed this
+    /// pid to `kill(1)`, and a sentinel there would be a live footgun.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
     }
 
-    /// The single place construction happens; the constructors delegate here. Resolves the node binary
-    /// FIRST (fail closed before any socket is bound), binds the driver's listener, spawns the child,
-    /// completes the bounded accept handshake, sets `TCP_NODELAY` + a bounded read timeout, then
-    /// performs the SESSION_CONNECT handshake with the known token (session OPEN before measurement).
-    fn spawn_with(corrupt: bool, log_capacity: usize) -> io::Result<SessionTcpProbe> {
+    /// The single place SPAWN-mode construction happens; the spawn constructors delegate here. Resolves
+    /// the node binary FIRST (fail closed before any socket is bound), binds the driver's listener,
+    /// spawns the child, completes the bounded accept handshake, sets `TCP_NODELAY` + the bounded read
+    /// timeout, then performs the SESSION_CONNECT handshake with the known token (session OPEN before
+    /// measurement).
+    fn spawn_with(corrupt: bool, log_capacity: usize, read_timeout: Duration) -> io::Result<SessionTcpProbe> {
         let node_bin = resolve_node_binary()?;
 
         // The DRIVER owns the listener: bind loopback + an ephemeral port, learn it synchronously.
@@ -220,12 +242,22 @@ impl SessionTcpProbe {
 
         // The accepted stream is blocking by default; make it explicit (the bounded read timeout below
         // only has meaning in blocking mode), then anti-Nagle + the bounded timeout.
-        if let Err(error) = configure_stream(&stream) {
+        if let Err(error) = configure_stream(&stream, read_timeout) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(error);
         }
 
+        Self::handshake_over(stream, Some(child))
+    }
+
+    /// Finish construction over an accepted, configured `stream`: assemble the probe (owning `child` in
+    /// spawn mode, `None` in external-node mode) and complete the D15 SESSION_CONNECT handshake with the
+    /// KNOWN token — session OPEN before measurement. A rejected/absent OPEN fails construction CLOSED
+    /// (proving the fail-closed auth admitted the token, and refusing to measure a node that never
+    /// opened a session). Shared by BOTH modes, so the external node crosses the identical handshake the
+    /// committed baseline was recorded through.
+    fn handshake_over(stream: TcpStream, child: Option<Child>) -> io::Result<SessionTcpProbe> {
         let mut probe = SessionTcpProbe {
             stream,
             session_id: 0,
@@ -235,16 +267,8 @@ impl SessionTcpProbe {
             response_buf: [0u8; SESSION_RESPONSE_FRAME_LEN],
             child,
         };
-
-        // The D15 SESSION_CONNECT handshake with the KNOWN token — session OPEN before measurement. A
-        // rejected/absent OPEN fails construction closed (proving the fail-closed auth admitted the token).
-        match probe.handshake() {
-            Ok(session_id) => probe.session_id = session_id,
-            Err(error) => {
-                // Drop will reap the child; return the handshake failure.
-                return Err(error);
-            }
-        }
+        // Drop reaps any child, so an error here never leaks a process.
+        probe.session_id = probe.handshake()?;
         Ok(probe)
     }
 
@@ -335,17 +359,22 @@ impl Probe for SessionTcpProbe {
 
 impl Drop for SessionTcpProbe {
     fn drop(&mut self) {
-        // Close the connection so the node's ingress reads EOF and its duty loop returns.
+        // Close the connection so the node's ingress reads EOF and its duty loop returns. In
+        // EXTERNAL-NODE mode this is the ONLY shutdown signal the other container's node gets (we did
+        // not spawn it and must not signal it) — and it is enough: the node exits on ingress EOF.
         let _ = self.stream.shutdown(Shutdown::Both);
         // Bounded wait for a graceful exit, then SIGKILL as a last resort, so no node process leaks
         // across the many probes a sweep creates. Every operation is best-effort (a Drop must not panic).
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
         let deadline = Instant::now() + STOP_TIMEOUT;
         loop {
-            match self.child.try_wait() {
+            match child.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) if Instant::now() >= deadline => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
+                    let _ = child.kill();
+                    let _ = child.wait();
                     break;
                 }
                 Ok(None) => std::thread::sleep(STOP_POLL_INTERVAL),
@@ -355,13 +384,101 @@ impl Drop for SessionTcpProbe {
     }
 }
 
+/// The EXTERNAL-NODE rendezvous (`floor --probe session --listen <port>`) — the M1 prerequisite.
+///
+/// M1's remedy for "the busy-spinning DRIVER burns the node's CFS quota and manufactures a false
+/// refutation of D13" is a TWO-CONTAINER pod: the quota is applied to the `conclave-node` container
+/// ONLY, with the driver generous alongside it (same pod ⇒ shared netns ⇒ they meet over localhost).
+/// But a driver in container A **cannot spawn a process in container B**, so the driver needs a mode
+/// where it binds a KNOWN port and awaits a node somebody ELSE started. Without this, M1's quota
+/// isolation cannot be built at all.
+///
+/// Construction is TWO-PHASE on purpose: [`bind`](SessionTcpListener::bind) binds and learns the
+/// address, and only [`await_external_node`](SessionTcpListener::await_external_node) blocks. That lets
+/// `floor` ANNOUNCE the bound address (`LISTEN addr=…`) BEFORE it starts waiting — the node container
+/// has no other way to find an ephemeral port, and a listener that announced nothing would be a
+/// rendezvous nobody can keep.
+pub struct SessionTcpListener {
+    /// The bound listener the external node connects back to.
+    listener: TcpListener,
+    /// The address it actually bound (an ephemeral `port 0` resolves here, not at the caller).
+    local_addr: SocketAddr,
+}
+
+impl SessionTcpListener {
+    /// Bind the driver's listener on loopback at `port` (`0` ⇒ an ephemeral port, which
+    /// [`local_addr`](SessionTcpListener::local_addr) then reports).
+    ///
+    /// LOOPBACK, never a wildcard bind: the L3.C pod's two containers share a network namespace, so
+    /// `127.0.0.1` reaches the node container — and the driver never becomes reachable off-host. This
+    /// probe is a MEASUREMENT peer, never a trust boundary (SPEC §7).
+    pub fn bind(port: u16) -> io::Result<SessionTcpListener> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+        let local_addr = listener.local_addr()?;
+        Ok(SessionTcpListener { listener, local_addr })
+    }
+
+    /// The address the listener actually bound — what `floor` announces so the external node can find it.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Await the EXTERNAL `conclave-node`'s connection (bounded by `listen_timeout`), configure the
+    /// accepted stream with `read_timeout`, and complete the SESSION_CONNECT handshake — the same
+    /// handshake the spawn path performs, so the external node is measured through the identical
+    /// protocol the committed baseline was recorded through.
+    ///
+    /// FAIL-CLOSED, never a hang and never a fake success: a node that never connects times out
+    /// (`TimedOut`), and a peer that connects and vanishes without handshaking fails the handshake. Both
+    /// are construction errors, so `floor` exits non-zero and writes NO artifact — an unmeasured cell is
+    /// never reported as a run.
+    pub fn await_external_node(self, listen_timeout: Duration, read_timeout: Duration) -> io::Result<SessionTcpProbe> {
+        let stream = accept_external(&self.listener, listen_timeout)?;
+        drop(self.listener);
+        configure_stream(&stream, read_timeout)?;
+        SessionTcpProbe::handshake_over(stream, None)
+    }
+}
+
 /// Set the accepted stream blocking, anti-Nagle (`TCP_NODELAY`), and a bounded read timeout so a
 /// lost/late reply becomes a `LostSample`, never a hang (the udp/L3.0 lineage).
-fn configure_stream(stream: &TcpStream) -> io::Result<()> {
+fn configure_stream(stream: &TcpStream, read_timeout: Duration) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
+    stream.set_read_timeout(Some(read_timeout))?;
     Ok(())
+}
+
+/// Poll the listener for the EXTERNAL node's connection against an explicit deadline (the same bounded
+/// condition wait the spawn path uses, minus the `try_wait` — there is no child to reap). A node that
+/// never arrives is a `TimedOut` construction error: the pod's node container crashed, and an unmeasured
+/// cell must fail closed rather than hang the job or publish an empty curve.
+fn accept_external(listener: &TcpListener, listen_timeout: Duration) -> io::Result<TcpStream> {
+    listener.set_nonblocking(true)?;
+    let deadline = Instant::now() + listen_timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                // Back to blocking: the bounded read timeout only has meaning on a blocking socket.
+                stream.set_nonblocking(false)?;
+                return Ok(stream);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "no external conclave-node connected within {}s — the node container never \
+                             arrived, so this cell measured nothing",
+                            listen_timeout.as_secs()
+                        ),
+                    ));
+                }
+                std::thread::sleep(ACCEPT_POLL_INTERVAL);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Write an 8-byte frame header into `header` (`header.len() == FRAME_HEADER_LEN`): `len` (LE i32) @0,

@@ -58,7 +58,8 @@ pub struct RunArtifact {
 }
 
 /// Provenance for a run artifact (D3): every recorded number names its harness,
-/// environment, and run artifact id.
+/// environment, and run artifact id — and, from L3.C, the environment facts the
+/// emitter READ FROM THE KERNEL ([`EnvFacts`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Provenance {
     /// The harness that produced the run.
@@ -67,6 +68,110 @@ pub struct Provenance {
     pub environment: String,
     /// The run artifact id.
     pub run: String,
+    /// What the KERNEL said about the environment the run executed in (L3.C).
+    ///
+    /// `None` means NO CAPTURE RAN — which is every baseline committed before this field existed. It is
+    /// distinct from `Some(EnvFacts)` whose fields are all `None` ("the capture ran and the kernel
+    /// exposed nothing"), and the two must not be conflated: `#[serde(default)]` lets every committed
+    /// baseline still load (the D10 ruler IS those files, and `just ci` loads all of them on every
+    /// commit), and `skip_serializing_if` keeps a factless artifact BYTE-IDENTICAL through a
+    /// load/re-serialize round-trip instead of quietly acquiring an `env_facts: {null, null, null}`
+    /// object it never had.
+    ///
+    /// The DIFFER NEVER READS THIS. Provenance is evidence for humans and for the `l3c-verify`
+    /// authenticity gate; it must never reach the D4/D12 arithmetic.
+    ///
+    /// These are the facts of the cgroup THE SUBJECT ran in. When the pacer runs in a DIFFERENT container
+    /// from the subject (the two-container session cell — the whole point of the M1 fix), the emitter
+    /// cannot see the subject's cgroup at all, so this is `None` and the pacer's own facts go to
+    /// [`instrument_env_facts`] instead. It must never quietly hold the INSTRUMENT's numbers: they belong
+    /// to a different container, and cross-checking them against the subject's host facts would publish a
+    /// systematic misattribution as if it were a finding about the sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_facts: Option<EnvFacts>,
+    /// The facts of the cgroup the PACER ran in, when that is a DIFFERENT cgroup from the subject's.
+    ///
+    /// `floor --listen` is the driver of a two-container cell: it sits in its own generous cgroup (that is
+    /// the M1 fix — a busy-spinning pacer must never share the quota it is measuring), so what it can read
+    /// from `/sys/fs/cgroup` is ITS OWN quota, not the node's. Recording that under `env_facts` would mean
+    /// every session cell's "in-pod cross-check" compared the driver's container against the node's host
+    /// facts and reported a DIVERGENCE — which our own documentation calls a finding about gVisor's
+    /// `/proc` virtualization. It is not. It is a different container. So it is labelled for what it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_env_facts: Option<EnvFacts>,
+}
+
+/// The environment facts the emitter read FROM THE KERNEL, stamped into the artifact so a number can
+/// prove where it ran (L3.C; the S0.3 `/tmp`-on-tmpfs lesson generalized: *a number that cannot prove
+/// it ran under a quota, and actually throttled, is not evidence — it is a label*).
+///
+/// Every field is OPTIONAL and `None` means NOT CAPTURED — never a fabricated plausible value. A run
+/// outside a container (the dev box) legitimately captures nothing; the `l3c-verify` gate is where an
+/// absent fact becomes a REFUSAL, so absence is honest here and fatal there.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EnvFacts {
+    /// The raw cgroup-v2 `cpu.max` line: `"<quota_us> <period_us>"` (e.g. `"50000 100000"` = 0.5 CPU),
+    /// or the literal `"max"` when NO QUOTA IS ATTACHED (the M5 trap — a kubelet with
+    /// `cpuManagerPolicy: static` REMOVES the quota from an integer-limit Guaranteed pod). `None` ⇒
+    /// the kernel exposed no `cpu.max` at all.
+    #[serde(default)]
+    pub cpu_max: Option<String>,
+    /// The cgroup-v2 `cpu.stat` throttling counters, as the POST-sweep MINUS PRE-sweep DIFFERENCE —
+    /// never the raw lifetime counters. A container that throttled during start-up must not look like
+    /// the quota bit it during the MEASUREMENT (that would turn `l3c-verify`'s naive-cell trap into a
+    /// rubber stamp). `None` ⇒ `cpu.stat` was not readable both before and after the sweep.
+    #[serde(default)]
+    pub cpu_stat_delta: Option<CpuStatDelta>,
+    /// The raw `/proc/version` string — a DISCLOSED cross-check only. The authoritative sandbox
+    /// identity is the host's containerd runtime handler (`l3c-verify --host-facts`): gVisor
+    /// virtualizes `/proc`, so an in-pod marker is the sandbox's own alibi. `None` ⇒ not readable.
+    #[serde(default)]
+    pub kernel_version: Option<String>,
+    /// The cgroup's memory HIGH-WATER MARK during the run, in bytes (`memory.peak`) — **D17's memory
+    /// observable.** "The runtime stays memory-bounded under overload" is a first-class claim (bend, never
+    /// break), and without this it is an assertion; with it, it is a KERNEL-ATTESTED FACT, for the price of
+    /// one file read. Disclosed, never gated.
+    #[serde(default)]
+    pub memory_peak_bytes: Option<u64>,
+    /// The cgroup's memory LIMIT (`memory.max`; `"max"` ⇒ unlimited) — the ceiling the peak is read
+    /// against. A peak is only meaningful next to the limit it did not reach.
+    #[serde(default)]
+    pub memory_max: Option<String>,
+}
+
+/// The `cpu.stat` counters accrued ACROSS THE SWEEP (post minus pre).
+///
+/// `nr_throttled` is the sole evidence behind `l3c-verify`'s naive-cell trap (a spin-under-quota cell
+/// that recorded ZERO throttling proves nothing about D13), which is exactly why it is a delta.
+///
+/// `usage_usec` is the SECOND WITNESS: the kernel's own CPU accounting, which lets a measurement be
+/// cross-checked against something the process did not compute for itself (the cadence probe derives a
+/// kernel-attested `cpu_cycle_cost_ns` from it, and the `wall ≈ cpu + throttled` conservation identity).
+/// It is a delta for exactly the same reason the throttle counters are: a container's start-up CPU alone
+/// guarantees a large LIFETIME `usage_usec`, so stamping the raw counter would "validate" every cell
+/// against a number that has nothing to do with the measured window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuStatDelta {
+    /// CFS periods elapsed during the sweep.
+    pub nr_periods: u64,
+    /// CFS periods during the sweep in which the cgroup was THROTTLED (the quota bit).
+    pub nr_throttled: u64,
+    /// Total microseconds the cgroup spent throttled during the sweep.
+    pub throttled_usec: u64,
+    /// Total microseconds of CPU the kernel charged the cgroup during the sweep — the second witness's
+    /// NUMERATOR.
+    ///
+    /// `Option`, and the distinction is load-bearing: **absent is not zero.** The three throttling
+    /// counters may safely default to `0` (a zeroed counter can only ever make the authenticity gate
+    /// STRICTER — a cell that cannot show throttling is refused), but that rationale is FALSE here.
+    /// `usage_usec` is not gate evidence, it is a numerator: defaulted to `0`, a `cpu.stat` that simply
+    /// does not expose it — exactly what a virtualized cgroupfs may do — yields `cpu_cycle_cost_ns = 0`
+    /// and an identity residual of 100% of the window, which our own disclosure tells the operator to read
+    /// as "a sandbox burning CPU on our behalf". **A MISSING FIELD WOULD MANUFACTURE THE CAMPAIGN'S
+    /// HEADLINE FINDING.** So absence is recorded as absence, the witness is `null`, and the identity is
+    /// not computed at all.
+    #[serde(default)]
+    pub usage_usec: Option<u64>,
 }
 
 /// One point on the tail-vs-offered-rate curve. Percentiles are in the artifact's
@@ -946,6 +1051,10 @@ pub fn compose_prior(transport: &RunArtifact, software: &RunArtifact) -> RunArti
                 transport.provenance.environment, software.provenance.environment
             ),
             run: format!("compose({} + {})", transport.provenance.run, software.provenance.run),
+            // A COMPOSITION is not a measured run: it has no kernel environment of its own. Its terms'
+            // facts stay with their own artifacts (and the differ never reads them anyway).
+            env_facts: None,
+            instrument_env_facts: None,
         },
         // The bottleneck governs: the composed layer can be no faster than the transport (design §9).
         max_throughput_ops_per_sec: transport.max_throughput_ops_per_sec,
@@ -979,6 +1088,8 @@ pub fn assemble_median(runs: &[RunArtifact]) -> RunArtifact {
                 harness: "conclave-bench median-of-0 assembler".to_string(),
                 environment: "no input runs".to_string(),
                 run: "median-of-0".to_string(),
+                env_facts: None,
+                instrument_env_facts: None,
             },
             max_throughput_ops_per_sec: 0,
             curve: Vec::new(),
@@ -1027,6 +1138,11 @@ pub fn assemble_median(runs: &[RunArtifact]) -> RunArtifact {
             harness: first.provenance.harness.clone(),
             environment: format!("{} / {spread_note}", first.provenance.environment),
             run: format!("median-of-{} / {}", runs.len(), first.provenance.run),
+            // A two-stage median spans N INDEPENDENT boxes (D10), so no single box's kernel facts
+            // describe it — carrying one run's facts here would attribute them to a number they did
+            // not produce. The per-run artifacts keep their own facts, and the median stays byte-stable.
+            env_facts: None,
+            instrument_env_facts: None,
         },
         max_throughput_ops_per_sec,
         curve,

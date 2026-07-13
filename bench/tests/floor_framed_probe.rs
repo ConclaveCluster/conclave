@@ -60,38 +60,102 @@ const RING_METRIC: &str = "inproc-ring-rt";
 /// small n does not weaken the structural assertions.
 const N: u64 = 2000;
 
+/// The offered-rate grid the E2E PIPELINE tests sweep (`--rates`), and why it is NOT the committed grid.
+///
+/// These tests exist to prove *the pipeline produces a valid artifact* — not to prove anything about the
+/// dev box's throughput. Sweeping the COMMITTED grid made them do both by accident, and the second job was
+/// a coin flip: the committed grid's lowest rate is 500k against a framed ceiling of ~1.5–2M on this
+/// laptop, i.e. **~1.03× of headroom after the 2% sustain tolerance.** Any background load collapses it —
+/// and on macOS the reliable culprit is `XprotectService`/`syspolicyd` malware-scanning the binaries
+/// `cargo` has *just built*, which eats ~1.5 cores exactly when the tests start. The sweep then reports
+/// `RUN INVALID … Unsustainable`, the run is `valid:false`, `floor` exits non-zero — and the harness is
+/// RIGHT: the rate genuinely was not sustained. The test was asking the wrong box for a guarantee.
+///
+/// **This is not a weakening.** The dev laptop is explicitly NOT the authoritative venue (D10: baselines
+/// and drift runs happen on a pinned Graviton, because the laptop's tail is not reproducible within D4's
+/// 2×). And the committed grid is now pinned by its own LOAD-INDEPENDENT lock — see
+/// [`floor_framed_sweeps_the_committed_grid_unchanged_when_rates_is_absent`], which reads the printed rate
+/// list rather than any timing.
+///
+/// The two rates do two different jobs, and BOTH are needed:
+///  * **10k** — the LOADED-BOX low anchor, the same value the `udp` / `tcp` / `session` committed grids
+///    use for exactly this reason ("10k is the loaded-box low anchor: it sustains under a parallel
+///    `just test`"). It gives each round-trip a **100 µs budget** against a framed round-trip of ~1–2 µs,
+///    so it survives even a badly oversubscribed box. A 100k anchor is NOT enough: it budgets only 10 µs,
+///    and the framed probe's SPIN-based echo thread can lose its core for longer than that when the box is
+///    oversubscribed — measured, it still failed ~1 run in 6 under load. Headroom over the *loaded*
+///    ceiling is the thing that matters, not headroom over the idle one.
+///  * **8M** — 4× ABOVE the framed ceiling, so it can never sustain, on any box, under any load. It is
+///    what keeps the AC7 teeth: a real run must still print `RUN INVALID … reason=Unsustainable`, and an
+///    engine with a broken (or absent) sustain gate still fails these tests.
+const PIPELINE_RATES: &str = "10000,8000000";
+
+/// The COMMITTED framed offered-rate grid (`probes::framed::FRAMED_OFFERED_RATES_OPS_PER_SEC`), as
+/// LITERALS — the lock must not read the constant it is pinning, or a moved default would move the
+/// expectation along with it.
+const COMMITTED_FRAMED_GRID: &[u64] = &[
+    500_000, 1_000_000, 1_600_000, 1_800_000, 2_000_000, 4_000_000, 8_000_000,
+];
+
 /// A unique temp path for a `floor --out` artifact, keyed by test name + pid so parallel
 /// test binaries never collide. Dependency-free (no `tempfile`).
 fn out_path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("conclave-floor-framed-{}-{}-{tag}.json", std::process::id(), N))
 }
 
-/// Invokes `floor --probe framed` and returns `(success, stdout, stderr)`.
+/// Invokes `floor --probe framed` over the E2E [`PIPELINE_RATES`] and returns `(success, stdout, stderr)`.
 fn run_floor(out: &Path, env_note: &str, run_id: &str) -> (bool, String, String) {
+    run_floor_over(out, env_note, run_id, Some(PIPELINE_RATES))
+}
+
+/// Invokes `floor --probe framed`, optionally overriding the offered-rate grid. `rates: None` sweeps the
+/// probe's COMMITTED grid — which is what the load-independent additivity lock needs, and what the
+/// timing-sensitive pipeline tests deliberately avoid.
+fn run_floor_over(out: &Path, env_note: &str, run_id: &str, rates: Option<&str>) -> (bool, String, String) {
     // Serialize this floor spawn across the whole test suite (DEBT-3): the NAMED guard lives
     // until the helper returns, holding the cross-binary lock across `.output()` so no other
     // `floor` process runs concurrently and oversubscribes the box.
     let _serial = common::floor_serial();
-    let output = Command::new(env!("CARGO_BIN_EXE_floor"))
-        .args([
-            "--probe",
-            "framed",
-            "--out",
-            out.to_str().unwrap(),
-            "--n",
-            &N.to_string(),
-            "--env-note",
-            env_note,
-            "--run",
-            run_id,
-        ])
-        .output()
-        .expect("floor binary must be invocable");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_floor"));
+    command.args([
+        "--probe",
+        "framed",
+        "--out",
+        out.to_str().unwrap(),
+        "--n",
+        &N.to_string(),
+        "--env-note",
+        env_note,
+        "--run",
+        run_id,
+    ]);
+    if let Some(rates) = rates {
+        command.args(["--rates", rates]);
+    }
+    let output = command.output().expect("floor binary must be invocable");
     (
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     )
+}
+
+/// The offered rates named by the `RUN VALID` / `RUN INVALID` machine lines in `stdout`, in printed order.
+///
+/// `run_probe` emits exactly ONE line per swept rate whether or not it sustained, so this is the rate GRID
+/// the binary actually swept — a deterministic observable that **does not depend on how much headroom the
+/// box happened to have.** That is what makes the additivity lock below immune to the load that made the
+/// old timing-based version flaky.
+fn swept_rates(stdout: &str) -> Vec<u64> {
+    stdout
+        .lines()
+        .filter(|line| line.starts_with("RUN VALID ") || line.starts_with("RUN INVALID "))
+        .filter_map(|line| {
+            line.split_whitespace()
+                .find_map(|token| token.strip_prefix("offered_ops_per_sec="))
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+        .collect()
 }
 
 /// Extracts the value of `key=` from a whitespace-delimited machine line.
@@ -150,10 +214,10 @@ fn floor_framed_run_writes_a_valid_tail_ordered_ascending_curve() {
     let (success, stdout, stderr) = run_floor(&out, env_note, run_id);
     assert!(
         success,
-        "floor --probe framed must exit zero on a real framed run (the grid's lowest offered \
-         rate must sustain on the dev box); a non-zero exit means the pipeline is \
-         stubbed/incomplete OR the committed grid's lowest rate has no dev-box headroom. \
-         stdout: {stdout}\nstderr: {stderr}"
+        "floor --probe framed must exit zero on a real framed run. The sweep is deliberately anchored at \
+         the 10k LOADED-BOX low anchor (a 100 us budget per round-trip against ~1-2 us of real work), so \
+         this can no longer fail merely because the dev box was busy; a non-zero exit now means the \
+         pipeline is genuinely stubbed or incomplete. stdout: {stdout}\nstderr: {stderr}"
     );
 
     let artifact: RunArtifact = drift::load(&out).unwrap_or_else(|e| {
@@ -233,6 +297,44 @@ fn floor_framed_run_writes_a_valid_tail_ordered_ascending_curve() {
         "at least one RUN INVALID line for the framed-ring-rt metric must name \
          reason=Unsustainable (the high band cannot hold its offered rate); invalid lines: \
          {invalid_lines:?}"
+    );
+}
+
+/// PROVES (THE ADDITIVITY ORACLE for the framed grid): absent `--rates`, `floor --probe framed` sweeps
+/// EXACTLY the committed offered-rate grid — the same seven rates, in the same order — so the committed
+/// `framed-ring-rt` D10 baseline, and every `just ci` diff against it, keeps meaning what it meant.
+///
+/// This lock exists because the pipeline tests above no longer sweep the committed grid: they pass
+/// `--rates` (see [`PIPELINE_RATES`]) to get the load headroom the dev box cannot otherwise give them. If
+/// nothing replaced that coverage, the framed grid would have become the ONE committed grid that nothing
+/// pins — a silent hole in the D10 ruler, opened by a flake fix. So the coverage moves here, and it comes
+/// back STRONGER: the old version proved the grid only when the box happened to sustain it.
+///
+/// LOAD-INDEPENDENT BY CONSTRUCTION, which is the whole point. It asserts on the RATE LIST the sweep
+/// printed — `run_probe` emits one machine line per grid rate whether it sustained or not — and NEVER on
+/// timing, sustainability, or the exit code. No amount of background load can flip it, so it can be the
+/// grid's guard on a laptop that cannot be trusted to hit 500k.
+///
+/// ANTI-FAKE: the expected grid is a LITERAL, not a read of the constant being pinned, so an implementer
+/// who "helpfully" retunes the default grid (the tempting shortcut for the very flake this file just
+/// fixed) fails here — which is exactly the point: a moved default silently invalidates the committed
+/// baseline. The rates come from the machine lines the binary PRINTED, so a config echo cannot satisfy it.
+#[test]
+fn floor_framed_sweeps_the_committed_grid_unchanged_when_rates_is_absent() {
+    let out = out_path("committed-grid");
+    // NOTE: the exit code is deliberately IGNORED. Under load the committed grid's lowest rate may not
+    // sustain, making the run `valid:false` and `floor` exit non-zero — which is the harness being honest,
+    // not a defect, and is precisely the timing dependence this lock exists to avoid. The GRID is the
+    // observable; whether the box could keep up with it is a different question, asked elsewhere.
+    let (_success, stdout, _stderr) = run_floor_over(&out, "l1-committed-grid", "l1-framed-committed-grid", None);
+    let _ = std::fs::remove_file(&out);
+
+    assert_eq!(
+        swept_rates(&stdout),
+        COMMITTED_FRAMED_GRID.to_vec(),
+        "absent --rates, floor --probe framed MUST sweep the committed grid unchanged — a moved default \
+         silently invalidates the committed framed-ring-rt D10 baseline and every `just ci` diff against \
+         it; stdout:\n{stdout}"
     );
 }
 
