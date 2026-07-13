@@ -389,18 +389,58 @@ differential** above (`reads_A − reads_B < N/4`): the **dominant** cadence ter
 the box's per-cycle speed appears in BOTH windows and cancels in the subtraction, changing the residual
 box-sensitivity from an **absolute** (`1/c_idle`, the old budget's fragility) to a **bounded box-stable
 ratio** (`ρ = RTT/c_idle`, ~5.6× from the false-FAIL corner). It retains the **AC7-style
-environmental-validity guard** — now the cross-window comparability bound: the differential cancels only
-when both windows hit their shared paced `T`, so a window whose wall-time shows the client was starved (the
-10 k rate not being reproduced) is retried / disclosed rather than asserted, the same "a measurement taken
-under placement noise is not a measurement" discipline D10 applies to the floors. The guard preserves the
-arm's teeth (a genuine per-command read adds a decisive `+N/2` to the differential and FAILs it
-deterministically, box-independently) without gating on oversubscription noise. **DEBT-5 is RESOLVED** (the
-dominant fast-box scaling term is cancelled, not merely backstopped — the residual is a box-stable ratio,
-not an unbounded absolute): verified on the dev box — the strict differential passes with `reads_A − reads_B`
-≈ +100–260 vs the 1000 ceiling, and under 16 CPU / 12 `yes` spinners it environmental-skips cleanly (never a
-false-FAIL). **DEBT-6** tracks the residual's one narrow safe-direction corner (a direct `|T_A − T_B|`
-comparability bound would be more principled than the two independent per-window ceilings — Step-4.5
-DEBT5-003). The deterministic single-thread oracle remains the always-on backstop.
+environmental-validity guard**, which since **DEBT-6 (RESOLVED 2026-07-13)** is a pure function of WALL-TIMES
+(`admit_pair`) with **two complementary conditions** — a pair feeds the strict differential only if BOTH hold:
+
+- **SUSTAINED** — each window ≤ 1.8× its intended pacing time (720 ms). The **absolute-slowness cap**: it
+  bounds each window's stretch and with it `ρ = RTT/c_idle` (`T_A ≤ 720 ms` ⇒ `RTT ≤ 80 µs`, exactly the upper
+  edge of the `ρ > 512` corner above). Blind to A/B *asymmetry*. It also doubles as **slow-RTT coverage** (a
+  clean pair skips once `4000·RTT` eats its headroom), which is why it is not tightened — see DEBT-7.
+- **COMPARABLE** — `0 ≤ T_A − T_B ≤ 2.5 × [(T_B − paced_B) + PACING_GAP]`. The residual is driven by the A/B
+  wall-time **skew** and by nothing else (`≈ (T_A − T_B)/(c_idle·1024)`), and the two windows are NOT equal in
+  wall-time: window A runs **2× the round-trips**, so it is systematically **~50–60 ms longer**. This bounds
+  that skew against window B's OWN measured round-trip time (self-calibrating ⇒ the multiple stays a
+  dimensionless ratio, no new box-dependent absolute). Blind to a *symmetric* stretch.
+
+Neither subsumes the other — the ledger's first-pass sketch of "replace the per-window ceilings with a skew
+bound" would have been **WRONG**: the comparability ceiling is proportional to `round_trip_b`, so on its own
+it admits an unbounded skew (a long `T_B` licenses a long `T_A`); the per-window ceiling is what makes the
+admitted region finite at all. A pair failing either condition is retried, then **RUN INVALID**-disclosed —
+the same "a measurement taken under placement noise is not a measurement" discipline D10 applies to the
+floors. Because every input is a wall-time, a per-command clock read (~25 ns vDSO vs a ~27 µs round-trip)
+cannot move the guard: **a skip can never hide a defect of this class** — the defect always lands in the
+admitted region and always FAILs the strict differential (mutation-verified: injecting the round-1 per-command
+read yields `reads_A − reads_B` = 2000 = exactly `N/2`, the pair is still ADMITTED, and the oracle goes RED).
+
+**DEBT-5 is RESOLVED** (the dominant fast-box scaling term is cancelled, not merely backstopped — the residual
+is a box-stable ratio, not an unbounded absolute). **DEBT-6 is RESOLVED** (the guard now bounds the
+differential's actual driver). Verified on the dev box across **38 samples, isolated and under 6-spinner
+load**: **strict path taken every time (20/20 in the Step-4 seat's run, zero exclusions)**, with
+`reads_A − reads_B` ≈ **+29–213** vs the 1000 ceiling.
+
+**The residual, stated honestly (→ DEBT-7).** The guard's worst-case margin is now governed by the
+**STARVATION CEILING**, not by the comparability multiple. Optimising over the *joint* admissible region (not
+at a nominal point — that error is what DEBT-6 was) puts the widest admitted skew at **`T_A` = 720 ms /
+`T_B` = 491 ms ⇒ 228.8 ms**, a worst-admitted residual of **~550–710 vs the 1000 ceiling ⇒ a ≈1.4–1.8×
+margin** (the spread is the box's cadence coefficient, 2.6–3.1 reads/ms). That is a genuine improvement — the
+old independent-ceiling guard admitted a **320 ms** skew, whose residual lands *at* the ceiling (a REACHABLE
+false FAIL) — but it is **not** a wide margin. Tightening the comparability multiple does narrow it (K = 1.5 ⇒
+228.8 ms → 192.2 ms, margin 1.41× → 1.67×), but is rejected on the SKIP side: K = 1.5 leaves only **1.03×**
+headroom over the 1.45 worst ratio actually observed, so representative pairs would start being excluded and
+the oracle would stop asserting. The bulk of the remaining margin is the **starvation ceiling's** to give — but
+that ceiling ALSO carries slow-RTT coverage (1.8× ⇒ `RTT ≤ 80 µs`; 1.6× ⇒ only 60 µs), and **gVisor's
+userspace netstack is pre-registered in L3.C hypothesis (b) to inflate exactly that RTT**, so tightening it on
+dev-box data risks a PERMANENT skip in the very venue L3.C is about to measure. Deferred to **DEBT-7** / L3.C
+accordingly — and note the dev box's own jitter data provably fails the D10 bar for this purpose (two clean
+6-spinner runs gave non-overlapping `T_A` ranges, 492–540 ms vs 562–656 ms), which is itself a reason not to
+set a constant from it.
+
+**Post-DEBT-6 the operative false-FAIL corner has MOVED.** `ρ > 512` was derived for a pair whose skew is the
+SYSTEMATIC one. A maximally-admitted DISTURBED pair carries the 228.8 ms worst skew, whose residual is
+`skew/(c_idle·1024)` ⇒ it false-FAILs whenever **`c_idle < ~223 ns`, at ANY `ρ`** (~1.6× faster per duty cycle
+than this box's measured ~363 ns). That skew is JITTER-driven, not RTT-driven, so a fast box with a *fast* RTT
+(a LOW ρ) is equally exposed: the binding corner is now an absolute cycle-cost threshold, not a ρ band. The
+deterministic single-thread oracle remains the always-on backstop.
 
 ## 2. The composition model (3-node leader-based replicated commit)
 

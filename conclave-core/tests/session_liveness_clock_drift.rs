@@ -33,13 +33,20 @@
 //! SUBTRACT OUT. What survives `reads_A − reads_B` is purely the per-command term: correct code gives a
 //! SMALL residual ≪ N/4 (two near-cancelling effects — window A's larger command count gives it a bit more
 //! total wall-time ⇒ a few more cadence reads, while window B's higher idle-spin fraction gives it a higher
-//! read RATE; measured ≈ +100–260 (isolated & lightly-loaded) vs the N/4 = 1000 ceiling on the dev box, and box-STABLE because it is a
-//! round-trip-to-poll work ratio, not an absolute count), while a per-command read adds a decisive ≈ +N/2
-//! that no box speed cancels. Asserting `reads_A − reads_B < N/4` is therefore
-//! box-independent to first order — the DOMINANT box-scaling term (the unbounded 1/c_idle cadence-over-pacing term) cancels, leaving only a box-STABLE ratio residual (ρ=RTT/c_idle), ~5.6× from the narrow safe-direction false-FAIL corner. Both windows keep an
-//! AC7-style environmental-validity guard (a starved window RUN-INVALID-skips rather than false-FAILs, so
-//! the two windows are compared only when BOTH hit their shared paced `T` and the cadence term genuinely
-//! cancels). The always-on box-independent backstop remains the deterministic single-thread oracle
+//! read RATE; measured ≈ +29–213 across 38 samples on the dev box, isolated AND under 6-spinner load, vs the
+//! N/4 = 1000 ceiling — and box-STABLE because it is a round-trip-to-poll work ratio, not an absolute count),
+//! while a per-command read adds a decisive ≈ +N/2 that no box speed cancels. Asserting `reads_A − reads_B < N/4` is therefore
+//! box-independent to first order — the DOMINANT box-scaling term (the unbounded 1/c_idle cadence-over-pacing
+//! term) cancels, leaving only a box-STABLE ratio residual (ρ=RTT/c_idle), ~5.6× from the narrow
+//! safe-direction false-FAIL corner. The pair carries an AC7-style environmental-validity guard with TWO
+//! wall-time-only conditions (`admit_pair`) — SUSTAINED (neither window absolutely starved, which caps ρ) and,
+//! since DEBT-6, COMPARABLE (`0 ≤ T_A − T_B ≤ 2.5 × [(T_B − paced_B) + PACING_GAP]`, i.e. 2.5× window B's OWN
+//! measured round-trip time — a direct bound on the residual's sole driver, the A/B wall-time skew; the two
+//! windows are systematically ~50–60ms apart because A runs 2× the round-trips, and only EXCESS skew is
+//! disturbance). A pair failing either is RUN-INVALID-skipped, never false-FAILed. Both conditions read only
+//! WALL-TIMES, so a per-command clock read cannot move them: **a skip can never hide a defect of this class**
+//! (scope — and the one class it could not catch — in `admit_pair`'s docs).
+//! The always-on box-independent backstop remains the deterministic single-thread oracle
 //! `liveness_stale_anchor::a_command_cycle_reads_no_clock_and_the_clock_cadence_stays_bounded` (a
 //! `Cell`-clock, no sockets/threads, that CANNOT flake and asserts the invariant on EVERY run). This arm
 //! makes the reuse of `session-tcp-rt` honest in the recorded regime.
@@ -133,28 +140,89 @@ const DIFFERENTIAL_CLOCK_READ_CEILING: u64 = PINGPONG_COMMANDS / 4;
 const PINGPONG_ATTEMPTS: u32 = 3;
 
 /// The rational multiple (`_NUMER`/`_DENOM` = 1.8×) of the intended window duration past which a ping-pong
-/// window is treated as STARVED and excluded — now the CROSS-WINDOW COMPARABILITY bound the differential
-/// rests on. The differential cancels the cadence term ONLY when both windows hit their shared paced target
-/// `T` (so `cadence(T_A) ≈ cadence(T_B)`); the pacing is a precise spin-wait, so on any non-oversubscribed
-/// box both windows land at `≈ T`. Under CPU oversubscription, though, the CLIENT thread is descheduled, so
-/// a window's wall-clock time balloons far past its paced `T` and the BusySpin node fires extra cadence
-/// reads across the stretched span — which no longer matches its partner window's, breaking the
-/// cancellation. So BOTH windows must land within this ceiling of the SAME intended `T` to be comparable; a
-/// window past it means the box could not sustain the regime, which is excluded (retry, then a loud
-/// environmental skip) — never a FAIL. This is SAFE-DIRECTION: a real per-command read adds its `+N/2`
-/// differential at NON-stretched, ~intended-length windows (its reads are per-COMMAND, not per-wall-time),
-/// so it always lands within the ceiling and always FAILs the strict differential — a starved-window skip
-/// can never HIDE a defect.
+/// window is treated as STARVED and excluded. This is the ABSOLUTE-SLOWNESS cap, and it is NOT (any longer)
+/// the cross-window comparability bound — that is `COMPARABILITY_*` below, and the two do DIFFERENT jobs.
 ///
-/// The multiple is inherited from the pre-differential v1.17 arm (where it was derived as the point below
-/// the fixed-budget-reach wall-time). Under the differential its role is the tighter one above — keeping the
-/// two windows' wall-times close enough that their cadence reads cancel — and it is amply conservative for
-/// it: the intended `T` is 400ms of pacing (both windows: `N · 100µs` and `N/2 · 200µs`), and on the dev box
-/// two representative windows land within microseconds of each other (both spin-paced to the same `T`), so
-/// the surviving `reads_A − reads_B` sits near 0, far under the `N/4` = 1000 ceiling — while the always-on
-/// deterministic sibling oracle backstops any residual box-conditional asymmetry regardless.
+/// ITS JOB (do not delete it as redundant): it bounds each window's absolute stretch. A window is
+/// `commands · RTT + (commands−1) · gap`, so `T_A ≤ 1.8 × 400ms = 720ms` ⇒ `4000 · RTT ≤ 320ms` ⇒
+/// **`RTT ≤ 80µs`**. Two things follow, and only this ceiling delivers either:
+///
+///  * It caps the box ratio `ρ = RTT/cycle_cost` that a CLEAN pair's residual scales with (`≈ (N/2)·ρ/1024`).
+///    The 80µs above is precisely the upper edge of the "`RTT` in a ~51–80µs band" corner the DEBT-5 drift
+///    review derived its `ρ > 512` false-FAIL from — that corner analysis PRESUMES this cap.
+///  * It is the ONLY guard that sees a UNIFORMLY slow client: both windows stretch equally, so the pair stays
+///    symmetric and the comparability bound below is blind to it BY DESIGN.
+///
+/// **BUT `ρ > 512` IS NO LONGER THE BINDING FALSE-FAIL ROUTE** (Step-4.5 FIND-DEBT6-R2-002 — do not let the
+/// ρ figure reassure you the way "2.1×" did). `ρ > 512` was derived for a pair whose skew is the SYSTEMATIC
+/// one. A maximally-admitted DISTURBED pair carries the joint-region worst skew of ~228.8ms (see
+/// `COMPARABILITY_NUMER`), whose residual is `skew/(cycle_cost·1024)` — so it false-FAILs whenever
+/// **`cycle_cost < ~223ns`, at ANY `ρ`.** That skew is JITTER-driven, not RTT-driven, so a fast box with a
+/// FAST RTT (i.e. a LOW ρ) is just as exposed. Post-DEBT-6 the operative corner is an absolute cycle-cost
+/// threshold (~1.6× faster per duty cycle than this box's ~363ns), not a ρ band. Tracked as DEBT-7.
 const STARVATION_WINDOW_NUMER: u32 = 9;
 const STARVATION_WINDOW_DENOM: u32 = 5;
+
+/// The dimensionless multiple (`_NUMER`/`_DENOM` = 2.5×) of the window pair's own EXPECTED wall-time
+/// asymmetry past which the pair is treated as NOT COMPARABLE and excluded — the direct bound on the
+/// differential's actual driver (DEBT-6).
+///
+/// WHY (the DEBT-6 defect): the residual that survives the differential is `≈ (T_A − T_B) / (cycle_cost ·
+/// 1024)` — it is driven by `T_A − T_B` and by nothing else. But the guard used to check each window against
+/// `STARVATION_WINDOW_*` INDEPENDENTLY, which never bounds their DIFFERENCE: a pair at `T_A = 720ms` (right
+/// at the ceiling) and `T_B = 460ms` (perfectly clean) passed, giving a `T_A − T_B = 260ms` skew against a
+/// ~60ms systematic expectation. Worse, the old guard's WORST admitted skew was `720 − paced_B` = **320ms**,
+/// whose residual lands *at* the `N/4` = 1000 ceiling — a REACHABLE false FAIL, not merely a thin margin.
+/// That is a latent flake of exactly DEBT-5's class, one level down.
+///
+/// THE BOUND: window A performs exactly TWICE window B's round-trips (`N` vs `N/2`) over the SAME paced `T`,
+/// so on a comparable pair A must exceed B by ~the round-trip time B itself spent — and by nothing more:
+///
+/// ```text
+///     0  ≤  T_A − T_B  ≤  2.5 × [ (T_B − paced_B) + PACING_GAP ]
+///                            └──────── window B's OWN measured round-trip time ────────┘
+/// ```
+///
+/// `(T_B − paced_B)` is `(N/2) · RTT` MEASURED on this box this run, so the bound self-calibrates and the
+/// multiple stays a pure dimensionless ratio — no absolute, box-dependent constant is introduced (which is
+/// what DEBT-6 flagged as the risk of a hasty fix, and is why the pre-DEBT-5 fixed budget was fragile).
+///
+/// TIMING-ONLY, NEVER READ-DERIVED — the load-bearing property. It is tempting to bound the residual
+/// directly in its own units (`(T_A − T_B) × reads_B / T_B`). That would be WRONG: a per-command clock read
+/// INFLATES `reads_B / T_B` (~2.7× — the defect's `N/2` reads swamp the cadence reads), so a defective run
+/// could push its OWN pair past the guard and be SKIPPED instead of FAILED — the guard would hide the very
+/// defect it screens for. Every quantity here is a WALL-TIME, and a vDSO clock read (~25ns) is ~0.1% of a
+/// ~27µs round-trip, so no defect can measurably move any of them. The guard is therefore DEFECT-BLIND *for
+/// this defect class*: a per-command clock read always lands inside the comparable region and always faces
+/// the strict differential, so **a skip can never hide a per-command clock read.** (Scope, stated honestly: a
+/// hypothetical per-command cost above ~53µs WOULD push `T_A` past the `sustained` ceiling and be skipped
+/// rather than failed. That is ~2000× a vDSO read, would breach the drift gate on its own, and follows from
+/// the pre-existing starvation ceiling rather than from this bound — but the blindness claim is about a clock
+/// read, not about every conceivable defect.) Do not re-derive this guard from `reads`.
+///
+/// THE MULTIPLE (measured, not guessed — 38 samples across two reviewers on the dev box): the ratio
+/// `(T_A − T_B) / expected` runs **0.79–1.45 isolated** and **0.08–1.33 under 6-spinner load** — load pushes
+/// it DOWN, never up, because a descheduled client inflates window B's round-trip time (the denominator) at
+/// least as much as the asymmetry. 2.5× sits **~1.7× above the worst observed**, so a representative pair is
+/// not spuriously skipped (the Step-4 seat measured **20/20 strict path, zero exclusions**, isolated and
+/// under load), while the 720/460ms pathology above (ratio **4.31**) is REJECTED.
+///
+/// WHAT THIS DOES *NOT* BUY — the honest worst case (Step-4 FIND P1-2; do not restate the nominal-point
+/// number here, that was the original over-claim): `comparability_ceiling` is PROPORTIONAL to `round_trip_b`,
+/// so it GROWS with `T_B` — the worst admitted pair is therefore NOT at the nominal `T_B`. Optimising over the
+/// joint admissible region (`T_A ≤ 720ms`, `skew ≤ 2.5 × expected`) puts it at **`T_A` = 720ms / `T_B` =
+/// 491ms ⇒ a 228.8ms skew** (~1.5× the nominal-point figure), i.e. a worst-admitted residual of ~550–710 vs
+/// the 1000 ceiling: a **≈1.4–1.8× margin** (the spread is the box's cadence coefficient, 2.6–3.1 reads/ms).
+/// Down from the old guard's REACHABLE false FAIL — a real fix — but not more than that.
+///
+/// WHY 2.5 AND NOT TIGHTER: tightening K DOES narrow the worst admitted skew (K = 1.5 ⇒ 228.8ms → 192.2ms,
+/// margin 1.41× → 1.67×) — it is not a free lunch to leave it loose. It is rejected because the SKIP side
+/// pays for it: K = 1.5 leaves only **1.03×** headroom over the 1.45 worst ratio actually observed, so
+/// representative pairs would start being excluded and the oracle would stop asserting. A guard that skips is
+/// worse than a thin-but-safe margin. The bulk of the remaining margin is the STARVATION CEILING's to give,
+/// not this multiple's — tracked as DEBT-7 and deferred to L3.C's container timing data, never guessed here.
+const COMPARABILITY_NUMER: u32 = 5;
+const COMPARABILITY_DENOM: u32 = 2;
 
 /// Read one complete frame from a raw stream, or `None` on EOF/timeout/error.
 fn read_frame(stream: &mut TcpStream) -> Option<(u8, u8, Vec<u8>)> {
@@ -378,6 +446,218 @@ fn run_pingpong_window(
     (reads_during_window, window_start.elapsed())
 }
 
+/// The admission verdict for ONE differential window pair, and the two conditions behind it.
+#[derive(Clone, Copy)]
+struct PairAdmission {
+    /// Neither window is ABSOLUTELY starved (each ≤ `starvation_ceiling`). Caps each window's stretch, and
+    /// with it `ρ = RTT/cycle_cost` — the box ratio the residual scales with. Blind to a UNIFORMLY slow
+    /// client (which inflates both windows equally and so leaves the pair symmetric).
+    sustained: bool,
+    /// The A/B wall-time skew is the EXPECTED one: `0 ≤ T_A − T_B ≤ 2.5 × expected_skew` (DEBT-6). Bounds the
+    /// residual's SOLE driver. Blind to a symmetric stretch (correctly — a symmetric stretch cancels).
+    comparable: bool,
+    skew: Duration,
+    expected_skew: Duration,
+    comparability_ceiling: Duration,
+}
+
+impl PairAdmission {
+    /// A pair feeds the strict differential only if BOTH conditions hold — they bound different pathologies
+    /// (absolute stretch vs. asymmetry) and neither subsumes the other.
+    fn valid(&self) -> bool {
+        self.sustained && self.comparable
+    }
+}
+
+/// Decide whether a window pair is a VALID sample of the differential — a PURE function of WALL-TIMES, which
+/// is the property the whole guard rests on.
+///
+/// DEFECT-BLIND BY CONSTRUCTION (for the clock-read class): it never sees `reads` — the signature takes only
+/// `Duration`s. A per-command clock read (~25ns vDSO) is ~0.1% of a ~27µs round-trip, so a defective node
+/// cannot measurably move any input here. It therefore always lands in the admitted region and always faces
+/// the strict assertion — **an environmental skip can never hide a per-command clock read.** Stronger still
+/// (Step-4 seat): a per-command cost `c` inflates `skew` by `(N/2)·c` AND `expected_skew` by `(N/2)·c` (since
+/// `round_trip_b = T_B − paced_b` absorbs it), so the RATIO converges to 1.0 as `c` grows — the guard does not
+/// merely ignore a per-command defect, it NEUTRALISES it. (Scope: a `c` above ~53µs would push `T_A` past the
+/// `sustained` ceiling and be skipped rather than failed — 2000× a vDSO read, and a consequence of the
+/// pre-existing ceiling, not of this bound.)
+///
+/// Deriving the guard from `reads` instead (e.g. bounding the residual directly as `skew × reads_B/T_B`)
+/// would DESTROY that property: the defect's own `N/2` extra reads inflate `reads_B/T_B` ~2.7×, letting a
+/// defective run push its own pair out of bounds and be SKIPPED rather than FAILED. Do not do it.
+///
+/// Being pure and wall-time-only also makes the guard deterministically testable with no node, socket, or
+/// thread — see `the_admission_guard_rejects_the_debt6_asymmetric_pair`, which pins the exact pathology
+/// DEBT-6 recorded.
+fn admit_pair(
+    window_a: Duration,
+    window_b: Duration,
+    paced_a: Duration,
+    paced_b: Duration,
+    starvation_ceiling: Duration,
+) -> PairAdmission {
+    let sustained = window_a <= starvation_ceiling && window_b <= starvation_ceiling;
+
+    // Window B's OWN round-trip time, measured this run: its wall-time minus the time it spent PACING. Window
+    // A performs exactly TWICE window B's round-trips, so a comparable A exceeds B by ~that same round-trip
+    // time (plus the one-`PACING_GAP` difference in the two windows' pacing) — and by nothing more. Measuring
+    // the expectation from the pair itself is what keeps the multiple a DIMENSIONLESS ratio: no absolute,
+    // box-dependent constant is introduced (the fragility DEBT-5 removed and DEBT-6 warned against re-adding).
+    let round_trip_b = window_b.saturating_sub(paced_b);
+    let expected_skew = round_trip_b + paced_a.saturating_sub(paced_b);
+    let comparability_ceiling = expected_skew * COMPARABILITY_NUMER / COMPARABILITY_DENOM;
+
+    let skew = window_a.saturating_sub(window_b);
+    // Two-sided ON PURPOSE. Upper: excess skew inflates the residual toward a false FAIL (DEBT-6). Lower
+    // (`window_a >= window_b`): A does strictly MORE round-trip work, so a pair where B ran longer is
+    // disturbed — and a sufficiently negative skew SHRINKS the differential, the one channel by which skew
+    // could mask a defect. Bounding both ends closes it.
+    let comparable = window_a >= window_b && skew <= comparability_ceiling;
+
+    PairAdmission {
+        sustained,
+        comparable,
+        skew,
+        expected_skew,
+        comparability_ceiling,
+    }
+}
+
+/// PROVES (DEBT-6, the regression pin) that the pair-admission guard bounds the differential's ACTUAL driver
+/// — the A/B wall-time skew — and not merely each window's absolute length.
+///
+/// Deterministic and box-independent: `admit_pair` is a pure function of wall-times, so this runs with no
+/// node, socket, thread, or clock and CANNOT flake. It pins the exact pathology DEBT-6 recorded: a pair at
+/// `T_A = 720ms` (right at the 1.8× starvation ceiling) and `T_B = 460ms` (perfectly clean) passes BOTH
+/// independent per-window ceilings — the pre-DEBT-6 guard admitted it — yet its 260ms skew is ~4.3× the ~60ms
+/// the pair itself predicts, which drives the residual to ≈650–810 reads against the `N/4` = 1000 ceiling.
+/// (And this pair is not even the OLD guard's worst: that was a 320ms skew, whose residual lands *at* the
+/// ceiling — a REACHABLE false FAIL. See `COMPARABILITY_NUMER` and the joint-region search below; never
+/// characterise the old guard by this single pair's margin.) The comparability bound must REJECT it while
+/// still admitting the real pairs measured on this box (~500/450ms, skew ~50–60ms).
+#[test]
+fn the_admission_guard_rejects_the_debt6_asymmetric_pair() {
+    let gap_b = PACING_GAP * 2;
+    let intended = PACING_GAP * (PINGPONG_COMMANDS as u32);
+    let ceiling = intended * STARVATION_WINDOW_NUMER / STARVATION_WINDOW_DENOM;
+    let paced_a = PACING_GAP * (PINGPONG_COMMANDS as u32 - 1);
+    let paced_b = gap_b * (PINGPONG_COMMANDS_B as u32 - 1);
+    let admit = |a: Duration, b: Duration| admit_pair(a, b, paced_a, paced_b, ceiling);
+
+    assert_eq!(ceiling, Duration::from_millis(720), "the 1.8× starvation ceiling");
+
+    // A REAL pair, as measured on the dev box (window A ~2× window B's round-trips ⇒ a ~50ms systematic
+    // skew). Must be ADMITTED — the fix must not turn the oracle into a permanent skip.
+    let real = admit(Duration::from_micros(501_012), Duration::from_micros(448_206));
+    assert!(
+        real.valid(),
+        "a REPRESENTATIVE pair measured on this box must still reach the strict differential — skew {:?} vs \
+         expected {:?} (ceiling {:?}); if this fails the oracle has been silently disabled",
+        real.skew,
+        real.expected_skew,
+        real.comparability_ceiling
+    );
+
+    // THE DEBT-6 PATHOLOGY: window A stretched to the starvation ceiling while window B stayed clean. Both
+    // windows individually satisfy the old per-window check — `sustained` is TRUE — yet the pair is NOT a
+    // valid differential sample, because the skew the residual scales with is ~4.3× its expectation.
+    let pathological = admit(Duration::from_millis(720), Duration::from_millis(460));
+    assert!(
+        pathological.sustained,
+        "PREMISE of DEBT-6: both windows clear the per-window starvation ceiling — which is exactly why the \
+         OLD guard admitted this pair. If this is false the test no longer pins the recorded defect."
+    );
+    assert!(
+        !pathological.comparable,
+        "DEBT-6 REGRESSION: a 720ms/460ms pair has a {:?} skew against a {:?} expectation (~4.3×), driving \
+         the residual to ≈650–810 reads vs the N/4 = 1000 ceiling (at this box's 2.6–3.1 reads/ms cadence). \
+         The comparability bound ({:?}) must REJECT it. NB: do not read a margin for the GUARD off this one \
+         pair — the guard's worst case is found over the joint region (see the grid search below), and the \
+         OLD guard's worst was a 320ms skew whose residual lands AT the ceiling.",
+        pathological.skew, pathological.expected_skew, pathological.comparability_ceiling
+    );
+    assert!(
+        !pathological.valid(),
+        "an incomparable pair must never feed the strict differential"
+    );
+
+    // DIRECTION: window B longer than window A is disturbed (A does strictly more round-trip work), and a
+    // negative skew shrinks the differential — the only channel by which skew could MASK a defect.
+    let reversed = admit(Duration::from_millis(450), Duration::from_millis(520));
+    assert!(
+        !reversed.comparable,
+        "a pair where window B ran LONGER than window A must be rejected"
+    );
+
+    // SYMMETRIC STRETCH: both windows slowed by the same absolute amount. The skew is untouched, so the
+    // cadence terms still cancel and the pair stays COMPARABLE — but it is caught by `sustained`, which is
+    // the condition that exists for exactly this (a uniformly slow client inflates RTT and hence ρ). This
+    // pins the two conditions as COMPLEMENTS: neither alone covers both pathologies.
+    let uniformly_slow = admit(Duration::from_millis(1_200), Duration::from_millis(1_140));
+    assert!(
+        uniformly_slow.comparable,
+        "a symmetric stretch leaves the skew (and so the cadence cancellation) intact — comparability is \
+         blind to it BY DESIGN"
+    );
+    assert!(
+        !uniformly_slow.sustained,
+        "…so `sustained` must be the condition that catches it — removing the per-window ceilings as \
+         redundant would reopen the uniformly-slow-client hole and invalidate the ρ ≤ 512 corner derivation"
+    );
+    assert!(!uniformly_slow.valid());
+
+    // THE JOINT-REGION BOUND (Step-4 FIND P1-2 — the pin on the mistake this fix originally made). The
+    // comparability ceiling is PROPORTIONAL to `round_trip_b`, so it GROWS with `T_B`: the worst admitted skew
+    // is NOT the ceiling evaluated at a nominal `T_B`. It must be found by optimising over the WHOLE
+    // admissible region, or the margin is over-claimed — which is the very error class DEBT-6 exists to fix,
+    // committed one level down. Grid-search the region and pin the true worst case so no future edit to
+    // COMPARABILITY_* or STARVATION_WINDOW_* can quietly widen it.
+    const GRID_STEP: Duration = Duration::from_micros(100);
+    let mut worst = Duration::ZERO;
+    let mut worst_at = (Duration::ZERO, Duration::ZERO);
+    let mut t_b = paced_b; // window B cannot be shorter than the time it spends PACING
+    while t_b <= ceiling {
+        // The longest window A this `t_b` admits: capped by BOTH conditions at once.
+        let t_a = ceiling.min(t_b + admit(ceiling, t_b).comparability_ceiling);
+        let pair = admit(t_a, t_b);
+        if pair.valid() && pair.skew > worst {
+            worst = pair.skew;
+            worst_at = (t_a, t_b);
+        }
+        t_b += GRID_STEP;
+    }
+    assert!(
+        worst <= Duration::from_millis(230),
+        "JOINT-REGION REGRESSION: the widest skew the guard admits anywhere in its admissible region is {:?} \
+         (at T_A={:?}, T_B={:?}) — above the 230ms this oracle's margin was derived from. The residual scales \
+         with the skew (~2.6–3.1 reads/ms), so a wider admitted skew walks the false FAIL back toward the \
+         N/4 = 1000 ceiling. Recompute the margin over the FULL region before loosening either constant.",
+        worst,
+        worst_at.0,
+        worst_at.1
+    );
+    // …and the comparability ceiling must stay SELF-CALIBRATING (proportional to the pair's own measured
+    // round-trip time) rather than an absolute constant — DEBT-6's own row warned that a hasty box-dependent
+    // absolute is what made the pre-DEBT-5 budget fragile, and this is the executable guard on that.
+    //
+    // WHY THIS ASSERTION PINS THAT, and NOT "K is the binding constraint" (Step-4 R2-3 — the naive reading is
+    // a non-sequitur): with a self-calibrating ceiling the worst skew is `min(ceiling − T_B, K · expected(T_B))`
+    // — a min of a DECREASING and an INCREASING function — so the maximum sits exactly where they CROSS, and
+    // there `T_A = T_B + (ceiling − T_B) = ceiling` IDENTICALLY, for EVERY K. So this can never fire on a
+    // change to K (and K does still move the worst SKEW: 2.5× → 1.5× narrows it 228.8ms → 192.2ms). What it
+    // DOES catch is the ceiling ceasing to scale with the pair: swap in an absolute constant `C < 320.2ms`
+    // and the worst pair jumps to `T_B = paced_b`, `T_A = paced_b + C` — strictly BELOW the ceiling ⇒ FIRES.
+    assert!(
+        worst_at.0 + GRID_STEP >= ceiling,
+        "SELF-CALIBRATION REGRESSION: the worst admitted pair sits at T_A={:?}, more than one {GRID_STEP:?} \
+         grid step below the {ceiling:?} starvation ceiling. With a ceiling proportional to the pair's own \
+         round-trip time the worst case sits AT the starvation ceiling for every multiple (the two constraints \
+         cross there), so a worst case BELOW it means the comparability ceiling is no longer self-calibrating \
+         — i.e. a box-dependent ABSOLUTE has been reintroduced, the exact fragility DEBT-5/DEBT-6 removed.",
+        worst_at.0
+    );
+}
+
 /// PROVES (SPEC §6 / L3.1b design §11, the MEASURED-regime drift oracle — no per-command clock read on the
 /// path the reused `session-tcp-rt` baseline was recorded in): a SYNCHRONOUS ping-pong under `BusySpin` with
 /// a ~100µs inter-command idle gap (the 10k open-loop rate) reads the injected real clock a number of times
@@ -413,20 +693,35 @@ fn run_pingpong_window(
 /// order-sensitive running register sum, so the low read count cannot be bought by dropping / duplicating /
 /// reordering apply work. Co-equal with the behavioral tests; not weakenable.
 ///
-/// STARVED-WINDOW HANDLING (AC7 discipline, zero-flake): the cadence term cancels only when both windows hit
-/// their shared paced `T` (so `cadence(T_A) ≈ cadence(T_B)`). Under CPU oversubscription the CLIENT thread
-/// is descheduled and a window's wall-time balloons past its paced `T`, firing extra cadence reads that its
-/// partner window does not share — breaking the cancellation (a false FAIL in the SAFE direction: a real
-/// per-command read adds its `+N/2` differential at non-stretched, ~intended-length windows regardless). So
-/// this arm MEASURES each window's wall-clock duration and applies the STRICT differential only when BOTH
-/// windows are representative (≤ the starvation ceiling, 1.8× the intended pacing time — the normal/isolated
-/// case AND a normally-loaded `just ci`). A pair with a demonstrably starved window is retried up to
-/// `PINGPONG_ATTEMPTS` times; if a representative pair is obtained the strict differential is asserted on
-/// THAT; if every attempt is starved the box is genuinely oversubscribed and cannot reproduce the
-/// measured-regime premise, so — exactly as the floor harness excludes an unsustainable run as `RUN INVALID`
-/// rather than FAILing it — the arm emits a LOUD environmental disclosure and returns WITHOUT the strict
-/// assertion. This is NOT suppression: the strict differential still runs (and can still FAIL) on any
-/// non-starved box, and the always-on deterministic sibling oracle
+/// THE RESIDUAL, AND WHAT BOUNDS IT (AC7 discipline, zero-flake): the cadence terms cancel only to the
+/// extent the two windows span the same wall-time. They do NOT span it exactly — window A performs 2× the
+/// round-trips, so it is SYSTEMATICALLY longer by `(N/2)·RTT` (measured: ~520ms vs ~460ms on the dev box, a
+/// ~60ms skew — NOT "within microseconds"). That skew is the residual's sole driver: `residual ≈ (T_A − T_B)
+/// / (cycle_cost · 1024)`. Under CPU oversubscription the CLIENT thread is descheduled UNEVENLY, the skew
+/// grows past its systematic value, and the residual grows with it — toward a false FAIL. So the pair is
+/// admitted to the strict differential only when it is BOTH:
+///
+///   (1) SUSTAINED  — each window ≤ `STARVATION_WINDOW_*` (1.8× the intended pacing time). Bounds each
+///                    window's ABSOLUTE stretch, and with it `ρ = RTT/cycle_cost` (⇒ `RTT ≤ 80µs`).
+///   (2) COMPARABLE — `0 ≤ T_A − T_B ≤ COMPARABILITY_* × [window B's own measured round-trip time + one
+///                    gap]`. Bounds the skew ITSELF, i.e. the residual's actual driver (DEBT-6). The old
+///                    guard applied (1) to each window INDEPENDENTLY and so never bounded their difference —
+///                    its worst admitted skew was 320ms, whose residual lands AT the N/4 ceiling: a REACHABLE
+///                    false FAIL. The new worst (over the JOINT region) is 228.8ms ⇒ a ≈1.4–1.8× margin.
+///
+/// Both conditions are computed from WALL-TIMES ONLY. This is deliberate and load-bearing: a per-command
+/// clock read cannot measurably move a wall-time (~25ns vDSO against a ~27µs round-trip), so the guard is
+/// DEFECT-BLIND — a defective node always lands in the admitted region and always faces the strict
+/// assertion. **A skip can never hide a defect of this class.** (A guard derived from `reads` would NOT have
+/// this property: the defect's own `N/2` extra reads inflate `reads_B/T_B` ~2.7×, so a defective run could
+/// push its own pair out of bounds and be SKIPPED instead of FAILED.)
+///
+/// An excluded pair is retried up to `PINGPONG_ATTEMPTS` times; if a valid pair is obtained the strict
+/// differential is asserted on THAT; if every attempt is excluded the box is genuinely oversubscribed and
+/// cannot reproduce the measured-regime premise, so — exactly as the floor harness excludes an unsustainable
+/// run as `RUN INVALID` rather than FAILing it — the arm emits a LOUD environmental disclosure and returns
+/// WITHOUT the strict assertion. This is NOT suppression: the strict differential still runs (and can still
+/// FAIL) on any healthy box, and the always-on deterministic sibling oracle
 /// `liveness_stale_anchor::a_command_cycle_reads_no_clock_and_the_clock_cadence_stays_bounded` (single-thread
 /// `Cell`-clock, zero sockets/threads, cannot flake) proves the per-command-read invariant on EVERY run
 /// regardless.
@@ -458,15 +753,16 @@ fn the_measured_ping_pong_regime_incurs_no_per_command_clock_read() {
          count means the clock/liveness duty is not wired"
     );
 
-    // The intended wall-clock duration BOTH windows share: the pure open-loop pacing time. Window A is
-    // `PINGPONG_COMMANDS` commands one `PACING_GAP` apart; window B is `PINGPONG_COMMANDS_B` (= N/2) commands
-    // at DOUBLE the gap — so both pace out to `N · PACING_GAP` (loopback per-command processing adds only
-    // microseconds). A window past the starvation ceiling (1.8× intended) means the CLIENT thread was
-    // descheduled and that window's wall-time no longer matches its partner's, so the cadence term would not
-    // cancel — such a pair is excluded as a starved sample of a DIFFERENT regime (never a FAIL).
+    // The intended PACED wall-duration BOTH windows share: window A is `PINGPONG_COMMANDS` commands one
+    // `PACING_GAP` apart; window B is `PINGPONG_COMMANDS_B` (= N/2) commands at DOUBLE the gap — so both pace
+    // out to `N · PACING_GAP`. On top of that pacing each window also spends its ROUND-TRIP time, and window A
+    // performs 2× the round-trips, so A is SYSTEMATICALLY the longer of the two (~60ms on the dev box). That
+    // systematic skew is expected; only EXCESS skew is disturbance, and `admit_pair` bounds it (DEBT-6).
     let gap_b = PACING_GAP * 2;
     let intended = PACING_GAP * (PINGPONG_COMMANDS as u32);
     let starvation_ceiling = intended * STARVATION_WINDOW_NUMER / STARVATION_WINDOW_DENOM;
+    let paced_a = PACING_GAP * (PINGPONG_COMMANDS as u32 - 1);
+    let paced_b = gap_b * (PINGPONG_COMMANDS_B as u32 - 1);
 
     // Thread the session's monotonic seq + running register sum across BOTH windows AND across retries: each
     // window EXTENDS the same command stream (the node fail-closes a non-monotonic seq), so nothing is ever
@@ -496,9 +792,20 @@ fn the_measured_ping_pong_regime_incurs_no_per_command_clock_read() {
             gap_b,
         );
 
-        // BOTH windows must be representative (near the shared intended T) for the differential to be valid —
-        // the cadence term cancels only when T_A ≈ T_B. If either is starved, the pair is not comparable.
-        if window_a <= starvation_ceiling && window_b <= starvation_ceiling {
+        // ADMISSION: is this pair a VALID sample of the differential? Decided from WALL-TIMES ONLY — the
+        // guard never sees `reads`, so it is DEFECT-BLIND and a skip can never hide a defect OF THIS CLASS
+        // (see `admit_pair`, whose two conditions are pinned deterministically by
+        // `the_admission_guard_rejects_the_debt6_asymmetric_pair`).
+        let pair = admit_pair(window_a, window_b, paced_a, paced_b, starvation_ceiling);
+        let PairAdmission {
+            sustained,
+            comparable,
+            skew,
+            expected_skew,
+            comparability_ceiling,
+        } = pair;
+
+        if pair.valid() {
             // REPRESENTATIVE pair → apply the STRICT box-independent differential. Signed, because correct
             // code gives a SMALL residual ≪ N/4 (near zero, box-stable — window A's extra commands add a
             // little total wall-time, window B has a higher idle-spin read rate; the two nearly cancel). A
@@ -512,7 +819,9 @@ fn the_measured_ping_pong_regime_incurs_no_per_command_clock_read() {
                 "session_liveness_clock_drift: box-independent differential (strict path) — window A \
                  ({PINGPONG_COMMANDS} cmds @ {gap_a}µs, {window_a:?}) read the clock {reads_a} times; window \
                  B ({PINGPONG_COMMANDS_B} cmds @ {gap_b}µs, {window_b:?}) read it {reads_b} times; \
-                 reads_A − reads_B = {differential} (ceiling N/4 = {ceiling}).",
+                 reads_A − reads_B = {differential} (ceiling N/4 = {ceiling}). COMPARABILITY (DEBT-6): skew \
+                 T_A − T_B = {skew:?} vs expected {expected_skew:?} (window B's own round-trip time + one \
+                 gap), ceiling {comparability_ceiling:?} = 2.5× expected.",
                 gap_a = PACING_GAP.as_micros(),
                 gap_b = gap_b.as_micros(),
             );
@@ -534,29 +843,40 @@ fn the_measured_ping_pong_regime_incurs_no_per_command_clock_read() {
             return;
         }
 
-        // STARVED: at least one window ran far longer than its paced T, so the client could not sustain the
-        // regime and that window's cadence reads no longer match its partner's — the pair is not a valid
-        // differential sample. Retry for a representative pair (AC7: exclude, never FAIL).
+        // NOT A VALID DIFFERENTIAL SAMPLE: the pair failed (1) SUSTAINED and/or (2) COMPARABLE, so the
+        // cadence term would not cancel cleanly and the residual could approach the N/4 ceiling on a
+        // CORRECT node. Retry for a representative pair (AC7: exclude, never FAIL).
+        let why = match (sustained, comparable) {
+            (false, false) => "STARVED *and* NOT COMPARABLE",
+            (false, true) => "STARVED (a window exceeded its absolute ceiling)",
+            (true, false) => "NOT COMPARABLE (the A/B wall-time skew is not the expected one — DEBT-6)",
+            (true, true) => unreachable!("a sustained, comparable pair takes the strict path above"),
+        };
         eprintln!(
             "session_liveness_clock_drift: ping-pong differential attempt {attempt}/{PINGPONG_ATTEMPTS} \
-             STARVED — window A took {window_a:?} ({reads_a} reads) and window B took {window_b:?} \
-             ({reads_b} reads); at least one exceeded the {starvation_ceiling:?} starvation ceiling (1.8× \
-             the intended {intended:?}), so the client thread was descheduled and the two windows' wall-times \
-             no longer match — the cadence term would not cancel. Retrying for a representative pair."
+             EXCLUDED — {why}. Window A took {window_a:?} ({reads_a} reads); window B took {window_b:?} \
+             ({reads_b} reads). SUSTAINED: both must be ≤ {starvation_ceiling:?} (1.8× the intended \
+             {intended:?}). COMPARABLE: skew T_A − T_B = {skew:?} must be ≥ 0 and ≤ {comparability_ceiling:?} \
+             (2.5× the expected {expected_skew:?} = window B's own round-trip time + one gap). Either way the \
+             client was descheduled unevenly, so the two windows' cadence reads no longer cancel. Retrying \
+             for a representative pair."
         );
     }
 
-    // Every attempt was starved: the box is genuinely oversubscribed and cannot reproduce the measured 10k
-    // regime, so a comparable window PAIR cannot be obtained here. Mirror the floor harness's AC7 `RUN
-    // INVALID` disclosure — a LOUD environmental skip, NOT a FAIL (gating on oversubscription noise would
-    // violate the D10 reproducibility bar). The per-command-read invariant is still proven this run by the
-    // always-on box-independent deterministic sibling oracle in liveness_stale_anchor.rs.
+    // Every attempt was excluded: the box is genuinely oversubscribed and cannot reproduce the measured 10k
+    // regime, so a sustained + comparable window PAIR cannot be obtained here. Mirror the floor harness's AC7
+    // `RUN INVALID` disclosure — a LOUD environmental skip, NOT a FAIL (gating on oversubscription noise
+    // would violate the D10 reproducibility bar). The per-command-read invariant is still proven this run by
+    // the always-on box-independent deterministic sibling oracle in liveness_stale_anchor.rs.
     eprintln!(
-        "session_liveness_clock_drift: RUN INVALID (environmental) — across all {PINGPONG_ATTEMPTS} \
-         attempts at least one window per pair ran > the {starvation_ceiling:?} starvation ceiling (1.8× \
-         the intended {intended:?}); this box is too oversubscribed to obtain a comparable window pair, so \
-         the box-independent differential cannot be applied meaningfully here (AC7-style exclusion, never a \
-         FAIL). The per-command-read invariant is still proven this run by the deterministic sibling oracle \
+        "session_liveness_clock_drift: RUN INVALID (environmental) — across all {PINGPONG_ATTEMPTS} attempts \
+         no window pair was both SUSTAINED (each window ≤ the {starvation_ceiling:?} ceiling, 1.8× the \
+         intended {intended:?}) and COMPARABLE (0 ≤ T_A − T_B ≤ 2.5× [window B's own round-trip time + one \
+         PACING_GAP] — the DEBT-6 bound on the differential's driver); this box is too oversubscribed to \
+         obtain a valid \
+         differential sample, so the strict assertion cannot be applied meaningfully here (AC7-style \
+         exclusion, never a FAIL). The per-command-read invariant is still proven this run by the \
+         deterministic sibling oracle \
          liveness_stale_anchor::a_command_cycle_reads_no_clock_and_the_clock_cadence_stays_bounded."
     );
 }
