@@ -17,10 +17,13 @@
 //!     baseline is REUSED, not re-recorded, so a per-command clock read is a BLOCKER). This is co-equal
 //!     with the behavioral tests and may not be weakened. Being a single-thread `Cell`-clock with no
 //!     sockets/threads, it is BOX-INDEPENDENT and cannot flake — so, with the forbidden-pattern trace,
-//!     it is the LOAD-BEARING proof of the baseline reuse (ENVELOPE §1f). The wire-level measured-regime
-//!     oracle in `session_liveness_clock_drift.rs` (synchronous ping-pong under BusySpin at the 10k rate)
-//!     is a CONFIRMATION in the recorded regime — valuable but box-conditional (it RUN-INVALID-skips when
-//!     the box cannot reproduce the 10k regime), so it complements this oracle rather than the reverse.
+//!     it is one of the two LOAD-BEARING proofs of the baseline reuse (ENVELOPE §1f). The wire-level
+//!     measured-regime oracle in `session_liveness_clock_drift.rs` (synchronous ping-pong under BusySpin at
+//!     the 10k rate) is a SECOND box-independent proof since DEBT-5: its `reads_A − reads_B < N/4` A/B
+//!     DIFFERENTIAL cancels the box-dependent cadence term, so its ASSERTION no longer scales with box speed
+//!     (only its RUNNING is environmentally gated — it RUN-INVALID-skips when the box cannot reproduce the
+//!     10k regime). The two are complementary co-equal proofs; this deterministic `Cell`-clock oracle is the
+//!     always-on backstop that cannot flake even when the wire arm environmental-skips.
 //!
 //! RED against the shipped code on `a_backlog_drained_after_a_node_freeze_is_not_evicted_by_a_stale_anchor`
 //! and `the_reanchor_never_fires_early_and_delays_a_deadline_by_at_most_one_cadence_window`.
@@ -362,10 +365,13 @@ fn the_reanchor_never_fires_early_and_delays_a_deadline_by_at_most_one_cadence_w
 ///
 /// `reads > 0` additionally catches a wholly UNWIRED clock (a phantom liveness duty would read nothing).
 /// Being a single-thread `Cell`-clock (no sockets/threads), this oracle is BOX-INDEPENDENT and cannot
-/// flake, so — with the forbidden-pattern trace — it is the LOAD-BEARING proof of the baseline reuse
-/// (ENVELOPE §1f). The wire-level measured-regime oracle in `session_liveness_clock_drift.rs` (a
+/// flake, so — with the forbidden-pattern trace — it is one of the two LOAD-BEARING proofs of the baseline
+/// reuse (ENVELOPE §1f). The wire-level measured-regime oracle in `session_liveness_clock_drift.rs` (a
 /// synchronous ping-pong under BusySpin at the 10k rate, the regime the baseline was actually recorded in)
-/// is a box-conditional CONFIRMATION that complements it. Both are co-equal with the behavioral tests.
+/// is a SECOND box-independent proof since DEBT-5 — its `reads_A − reads_B < N/4` A/B differential cancels
+/// the box-dependent cadence term, so its assertion no longer scales with box speed (only its RUNNING
+/// environmental-skips under oversubscription). Both are complementary co-equal proofs; this deterministic
+/// oracle is the always-on backstop that holds even when the wire arm environmental-skips.
 #[test]
 fn a_command_cycle_reads_no_clock_and_the_clock_cadence_stays_bounded() {
     let clock = TestClock::new(1); // a fixed reading far below NO_TIMEOUT — the subject is the READ COUNT

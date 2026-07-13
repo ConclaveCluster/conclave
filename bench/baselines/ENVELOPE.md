@@ -335,18 +335,28 @@ cadence (amortized ~1/1024 vDSO reads per command) and on a valid KEEPALIVE (off
 probe sends none). This is proven by TWO counting-clock oracles (`session_liveness_clock_drift.rs`),
 co-equal with the behavioral tests: (1) a saturated pipelined burst (backoff) — ~49–101 clock reads for
 50k commands; (2) **the MEASURED regime** — a synchronous ping-pong under BusySpin with a ~100 µs
-inter-command gap (the 10k open-loop rate the baseline was recorded in), asserting reads < N/2 for
-N=4000 commands, which is **RED against a per-command clock read** (a round-1 defect measured ~1.0
-reads/command ≈ 4000 in exactly this regime, caught by the Step-4.5 drift reviewer and fixed). **The
-correct-code read count is cadence/spin-driven and therefore LOAD- and BOX-sensitive** (≈ window ÷
-(duty-cycle-cost × 1024) — a faster non-blocking-`recv` cycle fits more cadence samples into each gap):
-measured ~0.10 reads/cmd (~390) under `just ci` parallel load (the gate condition) but ~0.34 reads/cmd
-(~1338, dev-box ISOLATED) at the fast-syscall end — so the honest design margin vs the 2000 budget is
-the isolated **~1.5×**, not the ~5× the under-load figure alone implies (the ~2× separation from the
-~4000 defect is the discriminator). The `session-tcp-rt.json` baseline artifact is byte-identical
-(absent from the diff), so the REUSE is honest regardless of the oracle margin. On a ~14 µs socket floor
-D4's multiplicative 2× is a weak oracle, so this forbidden-pattern trace + the structural oracle IS the
-load-bearing proof (the §1e note generalizes to L3.1b).
+inter-command gap (the 10k open-loop rate the baseline was recorded in), proving no per-command read with
+a **BOX-INDEPENDENT DIFFERENTIAL** (DEBT-5 resolved, 2026-07-13). The correct-code read count in this
+regime is cadence/spin-driven and therefore LOAD- and BOX-sensitive (≈ window ÷ (duty-cycle-cost × 1024)),
+so a *fixed* command-denominated budget (the original `reads < N/2`) could false-FAIL a correct run on a
+faster-per-cycle box. The differential CANCELS that box term: run TWO windows over the **same paced
+wall-duration T** — window A = N (=4000) commands one ~100 µs gap apart, window B = N/2 commands at
+DOUBLE the gap — and assert `reads_A − reads_B < N/4`. The **DOMINANT** box-dependent term (the cadence
+reads driven by the fixed ~100 µs pacing, `≈ N·gap/(c_idle·1024)` — the unbounded `1/c_idle` quantity that
+was DEBT-5's fragility) is equal in both windows and **cancels exactly** in the subtraction. What survives
+is the per-command term PLUS a small box-STABLE residual `≈ (N/2)·ρ/1024` where `ρ = RTT/c_idle` (window A
+runs 2× the round-trips, so its wall-time `T_A` exceeds `T_B` by `≈ (N/2)·RTT`, and the cadence over that
+extra span does not cancel). `ρ` is a ratio of two same-box syscall-dominated quantities, so it is
+box-stable — unlike the old budget's absolute `1/c_idle`. A per-command clock read adds ~N to A and ~N/2 to
+B ⇒ `reads_A − reads_B ≈ +N/2` (≈2000) ⇒ **RED against the exact round-1 defect** (measured ~1.0
+reads/command ≈ 4000, caught by the Step-4.5 drift reviewer and fixed); correct code gives the box-stable
+residual ≪ N/4 (measured **≈ +100–260 across isolated and lightly-loaded runs**, vs the 1000 ceiling —
+a ~4–7× margin; the drift reviewer derived the false-FAIL corner as `ρ > 512`, i.e. `c_idle < ~156 ns`
+AND loopback `RTT` in a ~51–80 µs band simultaneously — atypical, safe-direction, and backstopped). The
+`session-tcp-rt.json` baseline artifact is byte-identical
+(absent from the diff), so the REUSE is honest. On a ~14 µs socket floor D4's multiplicative 2× is a weak
+oracle, so this forbidden-pattern trace + the structural oracles ARE the load-bearing proof (the §1e note
+generalizes to L3.1b).
 
 **The first clock read.** L3.1b is where the node first reads a clock — a monotonic `Instant`
 (`SystemClock`, vDSO `clock_gettime(CLOCK_MONOTONIC)`, D11-clean under default seccomp / gVisor), read
@@ -367,30 +377,30 @@ unchanged). This is the strongest evidence yet for the §1e/§1f thesis that *th
 the structural oracle*, not D4's weak 2× on a fat socket floor, is what actually defends this layer: a
 real correctness bug was fixed with a diff the drift number could not even see.
 
-**Which oracle carries the load-bearing proof (Step-4.5 clarification, v1.17).** The reuse-honesty proof
-rests on the **forbidden-pattern trace** (the asm-confirmed command path: one `bool` `strb`, and the sole
-`bl now_nanos` sits only in the cadence/keepalive branches, byte-identical pre/post fix) plus the
-**DETERMINISTIC single-thread structural oracle** (`liveness_stale_anchor.rs` — a `Cell`-clock saturated
-single-thread command loop, no sockets/threads/wall-clock pacing, ≤ `CYCLES/256` reads over 100k command
-cycles; box-independent, it cannot flake). The **paced measured-regime arm**
-(`session_liveness_clock_drift.rs`, the ~100 µs-gap wire-level ping-pong) is a *confirmation*
-that the invariant holds in the exact regime the baseline was recorded in — but its read count is
-cadence/spin-driven and therefore load-sensitive, so it INVERTS under CPU oversubscription (a starved
-CLIENT stretches the inter-command gap, and the BusySpin node accrues cadence reads over that stretched
-window — a false-FAIL in the safe direction). v1.17 hardens that arm with an **AC7-style
-environmental-validity guard**: a window whose wall-time shows the client was starved is not a valid
-measured-regime sample (the 10 k rate is not being reproduced), so it is retried / disclosed rather than
-asserted against the strict budget — the same "a measurement taken under placement noise is not a
-measurement" discipline D10 applies to the floors. The guard preserves the arm's teeth (a genuine
-per-command read still FAILs it deterministically) without gating on oversubscription noise. The
-**symmetric fast-box limit** — the budget is COMMAND-denominated (`commands/2`) while correct cadence
-reads are CYCLE-denominated, so a representative-length window on a box materially faster *per cycle* than
-the current fleet could carry > budget reads and false-FAIL — is tracked as **DEBT-5** (safe-direction:
-it can never HIDE a defect, which adds ~`commands` reads on top regardless of box speed; not triggerable
-on the current fleet — the dev M-series passes with ~1.5× margin and the D10 Graviton c7g is not faster
-per-cycle; fully backstopped by the box-independent deterministic oracle). The robustification, if a real
-box ever trips it, is a per-box cadence-rate calibration (budget = measured idle-cadence baseline + a
-margin ≪ `commands`), recorded in DEBT-5.
+**Which oracle carries the load-bearing proof (Step-4.5 clarification, v1.17; DEBT-5 update, 2026-07-13).** The reuse-honesty proof rests on the **forbidden-pattern trace** (the asm-confirmed command
+path: one `bool` `strb`, and the sole `bl now_nanos` sits only in the cadence/keepalive branches,
+byte-identical pre/post fix) plus the **DETERMINISTIC single-thread structural oracle**
+(`liveness_stale_anchor.rs` — a `Cell`-clock saturated single-thread command loop, no
+sockets/threads/wall-clock pacing, ≤ `CYCLES/256` reads over 100k command cycles; box-independent, it
+cannot flake). The **paced measured-regime arm** (`session_liveness_clock_drift.rs`, the ~100 µs-gap
+wire-level ping-pong) is now a genuine **SECOND box-independent proof** — no longer merely a box-conditional
+confirmation — because DEBT-5's fixed, command-denominated budget was replaced by the **box-independent A/B
+differential** above (`reads_A − reads_B < N/4`): the **dominant** cadence term that scaled *unbounded* with
+the box's per-cycle speed appears in BOTH windows and cancels in the subtraction, changing the residual
+box-sensitivity from an **absolute** (`1/c_idle`, the old budget's fragility) to a **bounded box-stable
+ratio** (`ρ = RTT/c_idle`, ~5.6× from the false-FAIL corner). It retains the **AC7-style
+environmental-validity guard** — now the cross-window comparability bound: the differential cancels only
+when both windows hit their shared paced `T`, so a window whose wall-time shows the client was starved (the
+10 k rate not being reproduced) is retried / disclosed rather than asserted, the same "a measurement taken
+under placement noise is not a measurement" discipline D10 applies to the floors. The guard preserves the
+arm's teeth (a genuine per-command read adds a decisive `+N/2` to the differential and FAILs it
+deterministically, box-independently) without gating on oversubscription noise. **DEBT-5 is RESOLVED** (the
+dominant fast-box scaling term is cancelled, not merely backstopped — the residual is a box-stable ratio,
+not an unbounded absolute): verified on the dev box — the strict differential passes with `reads_A − reads_B`
+≈ +100–260 vs the 1000 ceiling, and under 16 CPU / 12 `yes` spinners it environmental-skips cleanly (never a
+false-FAIL). **DEBT-6** tracks the residual's one narrow safe-direction corner (a direct `|T_A − T_B|`
+comparability bound would be more principled than the two independent per-window ceilings — Step-4.5
+DEBT5-003). The deterministic single-thread oracle remains the always-on backstop.
 
 ## 2. The composition model (3-node leader-based replicated commit)
 

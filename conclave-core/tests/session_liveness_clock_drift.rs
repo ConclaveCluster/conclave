@@ -14,27 +14,35 @@
 //! must be `≪ commands`. A naive per-command (or per-cycle-with-work) clock read accrues `≥ commands` and
 //! FAILS. This is the co-equal oracle the implementer may not weaken.
 //!
-//! SECOND ARM (L3.1b-002, a MEASURED-regime CONFIRMATION — NOT the load-bearing proof): the saturated
-//! burst above runs under `backoff` idle with ~0 inter-command gap — a DIFFERENT regime from the committed
-//! `session-tcp-rt` baseline, which is a SYNCHRONOUS ping-pong under `BusySpin` at the 10k/50k open-loop
-//! rates (a genuine idle gap between commands). A per-command clock read that only fires AFTER an idle gap
-//! is INVISIBLE to the saturated arm yet present in the measured regime (the drift reviewer measured the
-//! round-1 defect at ~1.0 reads/command at a ~100µs gap while the saturated arm saw ~0.001/command). The
-//! second test therefore drives a ping-pong under `BusySpin` with a ~100µs idle gap (the 10k rate) and
-//! asserts the same structural invariant IN THE REGIME THE BASELINE WAS RECORDED — reads accrued during the
-//! window are ≪ commands.
+//! SECOND ARM (L3.1b-002, the MEASURED-regime wire-level oracle): the saturated burst above runs under
+//! `backoff` idle with ~0 inter-command gap — a DIFFERENT regime from the committed `session-tcp-rt`
+//! baseline, which is a SYNCHRONOUS ping-pong under `BusySpin` at the 10k/50k open-loop rates (a genuine
+//! idle gap between commands). A per-command clock read that only fires AFTER an idle gap is INVISIBLE to
+//! the saturated arm yet present in the measured regime (the drift reviewer measured the round-1 defect at
+//! ~1.0 reads/command at a ~100µs gap while the saturated arm saw ~0.001/command). The second test
+//! therefore drives a ping-pong under `BusySpin` with a ~100µs idle gap (the 10k rate) IN THE REGIME THE
+//! BASELINE WAS RECORDED, and proves the per-command-read invariant with a BOX-INDEPENDENT DIFFERENTIAL.
 //!
-//! It is a CONFIRMATION, not the load-bearing proof (ENVELOPE §1f): its `reads < commands/2` budget is
-//! COMMAND-denominated while the correct read count is CYCLE-denominated (cadence reads scale with the
-//! box's cycle rate), so it is meaningful only when the box reproduces the 10k regime. It therefore carries
-//! an AC7-style environmental-validity guard — a window the client could not sustain (oversubscription)
-//! RUN-INVALID-skips rather than false-FAILs; the symmetric fast-box limit (a representative window whose
-//! cadence reads exceed the fixed budget on a materially-faster-per-cycle box) is DEBT-5, safe-direction
-//! (never hides a defect), not triggerable on the current fleet, and fully backstopped. **The box-
-//! INDEPENDENT load-bearing proof is the forbidden-pattern trace + the deterministic single-thread oracle
-//! `liveness_stale_anchor::a_command_cycle_reads_no_clock_and_the_clock_cadence_stays_bounded`** (a
+//! Why a differential (DEBT-5 resolved): the node's correct clock-read count in this regime is
+//! CADENCE-denominated — the real clock is sampled once per `CLOCK_REFRESH_CYCLES` duty cycles, and the
+//! number of cycles that fit into the test's fixed idle gaps scales with the box's per-cycle speed. So a
+//! FIXED, COMMAND-denominated budget (the original `reads < commands/2`) could false-FAIL a CORRECT run on
+//! a box materially faster per cycle. The fix CANCELS that box term algebraically: run TWO windows over the
+//! SAME wall-duration `T` — window A with N commands one `PACING_GAP` apart, window B with N/2 commands at
+//! DOUBLE the gap (so B spans the same `T`) — so the cadence reads (a function of `T`, identical in both)
+//! SUBTRACT OUT. What survives `reads_A − reads_B` is purely the per-command term: correct code gives a
+//! SMALL residual ≪ N/4 (two near-cancelling effects — window A's larger command count gives it a bit more
+//! total wall-time ⇒ a few more cadence reads, while window B's higher idle-spin fraction gives it a higher
+//! read RATE; measured ≈ +100–260 (isolated & lightly-loaded) vs the N/4 = 1000 ceiling on the dev box, and box-STABLE because it is a
+//! round-trip-to-poll work ratio, not an absolute count), while a per-command read adds a decisive ≈ +N/2
+//! that no box speed cancels. Asserting `reads_A − reads_B < N/4` is therefore
+//! box-independent to first order — the DOMINANT box-scaling term (the unbounded 1/c_idle cadence-over-pacing term) cancels, leaving only a box-STABLE ratio residual (ρ=RTT/c_idle), ~5.6× from the narrow safe-direction false-FAIL corner. Both windows keep an
+//! AC7-style environmental-validity guard (a starved window RUN-INVALID-skips rather than false-FAILs, so
+//! the two windows are compared only when BOTH hit their shared paced `T` and the cadence term genuinely
+//! cancels). The always-on box-independent backstop remains the deterministic single-thread oracle
+//! `liveness_stale_anchor::a_command_cycle_reads_no_clock_and_the_clock_cadence_stays_bounded` (a
 //! `Cell`-clock, no sockets/threads, that CANNOT flake and asserts the invariant on EVERY run). This arm
-//! makes the reuse of `session-tcp-rt` honest in the recorded regime WHEN the box can reproduce it.
+//! makes the reuse of `session-tcp-rt` honest in the recorded regime.
 //!
 //! INTENDED RED until Step 3. Asserts on an injected-clock read COUNT (a wire-external observable of the
 //! node's syscall behavior) and on wire responses — never a node internal field.
@@ -73,41 +81,50 @@ const MAX_CLOCK_READS_DURING_BURST: u64 = BURST / 4;
 /// (the subject is the READ COUNT, not the timeout).
 const NO_TIMEOUT: Duration = Duration::from_secs(3600);
 
-/// Commands in the SYNCHRONOUS ping-pong that reproduces the MEASURED `session-tcp-rt` regime (design §11,
-/// L3.1b-002). Large enough that the correct cadence-only read count is a small, stable fraction and the
-/// per-command-read defect stands well clear of the budget; small enough that the paced window is well
-/// under a second.
+/// Commands in WINDOW A of the box-independent differential (design §2) — the full-rate arm of the
+/// SYNCHRONOUS ping-pong that reproduces the MEASURED `session-tcp-rt` regime (design §11, L3.1b-002): `N`
+/// commands one `PACING_GAP` apart, spanning the target wall-duration `T ≈ N · PACING_GAP`. Large enough
+/// that the per-command-read defect's `+N/2` differential stands well clear of the `N/4` ceiling; small
+/// enough that each window is well under a second.
 const PINGPONG_COMMANDS: u64 = 4_000;
 
-/// The inter-command idle gap: ~one 10k-offered-rate period (100µs), the rate the committed
+/// Commands in WINDOW B: HALF of window A's. Run at DOUBLE the gap (`2 · PACING_GAP`), window B spans the
+/// SAME wall-duration `T` as window A (`(N/2) · 2·PACING_GAP = N · PACING_GAP = T`). Holding `T` fixed while
+/// halving the command count is what makes the wall-time-driven cadence reads identical in both windows so
+/// they CANCEL in the `reads_A − reads_B` differential — leaving only the per-command term the oracle tests.
+const PINGPONG_COMMANDS_B: u64 = PINGPONG_COMMANDS / 2;
+
+/// Window A's inter-command idle gap: ~one 10k-offered-rate period (100µs), the rate the committed
 /// `session-tcp-rt` baseline was recorded at under `BusySpin` (the drift reviewer measured the round-1
-/// quiet-transition defect at ~1.0 clock reads/command at this gap). This is PACING to reproduce the
-/// open-loop regime — NOT synchronization (the blocking response read is the sync barrier). Applied via a
-/// precise spin-wait (`pace`), never `thread::sleep`, so a coarse OS timer cannot overshoot the gap (a
-/// ~1ms overshoot would inflate the node's per-gap cadence reads and could push the CORRECT code over the
-/// budget — a false RED).
+/// quiet-transition defect at ~1.0 clock reads/command at this gap). Window B doubles it (`2 · PACING_GAP`)
+/// to span the SAME wall-duration `T` with half the commands. This is PACING to reproduce the open-loop
+/// regime — NOT synchronization (the blocking response read is the sync barrier). Applied via a precise
+/// spin-wait (`pace`), never `thread::sleep`, so a coarse OS timer cannot overshoot the gap and inflate a
+/// window's wall-time (which would break the `T_A ≈ T_B` premise the differential's cancellation rests on).
 const PACING_GAP: Duration = Duration::from_micros(100);
 
-/// The structural budget for the measured regime: fewer than ONE real clock read per TWO commands — a
-/// threshold that directly refutes a per-command clock read (which accrues ≥ 1 per command ⇒ ≥
-/// `PINGPONG_COMMANDS` ≈ 4000 in the window). A correct cadence-only clock (design §5: the real clock is
-/// sampled once per `CLOCK_REFRESH_CYCLES`=1024 duty cycles and a COMMAND uses the CACHED value with NO
-/// read) accrues a count that is CADENCE/SPIN-driven — `≈ window / (cycle_cost · CLOCK_REFRESH_CYCLES)` —
-/// so it is LOAD- and BOX-sensitive: a faster non-blocking-`recv` duty cycle fits MORE cadence samples
-/// into each fixed ~100µs gap ⇒ MORE reads. Measured on the dev macOS box, the correct code ranges from
-/// ≈0.10 reads/command (≈390, under `just ci` PARALLEL load — the node is CPU-starved so fewer duty
-/// cycles fit each gap; this is the gate condition) up to ≈0.34 reads/command (≈1338, dev-box ISOLATED —
-/// the fast-syscall end). So the HONEST design margin vs this N/2 = 2000 ceiling is the isolated ≈1.5×,
-/// and the real discriminator is the ≈2× separation from the ≈4000 (≈1.0/command) per-command defect —
-/// NOT a wide 2.5×–7× cushion. The load-bearing invariant still holds cleanly: the budget refutes a
-/// per-command read (which accrues ≥ N ≈ 4000), and because L3.1b reuses the byte-identical committed
-/// `session-tcp-rt.json` baseline with NO new recording, the baseline REUSE is honest regardless of the
-/// oracle's margin.
-const MAX_CLOCK_READS_PINGPONG: u64 = PINGPONG_COMMANDS / 2;
+/// The box-independent differential ceiling (design §2). The two windows are paced to the SAME wall-duration
+/// `T`, so the correct code's clock reads — CADENCE-denominated, a function of `T` and NOT of command count
+/// (design §5: the real clock is sampled once per `CLOCK_REFRESH_CYCLES`=1024 duty cycles; a COMMAND uses
+/// the CACHED value with NO read) — are equal in both windows and CANCEL in `reads_A − reads_B`. That
+/// cancellation removes the LOAD- and BOX-sensitive term entirely (`≈ T / (cycle_cost · CLOCK_REFRESH_CYCLES)`
+/// scales with the box's per-cycle speed, but appears in BOTH windows), which is exactly the fixed-budget
+/// fragility DEBT-5 recorded. What survives the subtraction is purely the per-command term: a per-command
+/// clock read adds `N` reads to window A and `N/2` to window B ⇒ `reads_A − reads_B ≈ +N/2`, while correct
+/// cadence-only code gives a SMALL residual ≪ N/4 — near zero, box-STABLE (it is a round-trip-to-poll work
+/// ratio, `≈ (N/2)·ρ/1024` for `ρ` = duty-loop iterations per command round-trip, which scales with neither
+/// box speed nor an absolute count), measured ≈ +100–260 (isolated & lightly-loaded) on the dev box. The ceiling is set at `N/4`, cleanly
+/// between the two: a per-command defect (`+N/2` = 2000) FAILS, correct code (a small residual ≪ 1000)
+/// PASSES, and — the point of the fix — there is NO absolute, command-denominated budget left to
+/// false-FAIL a faster-per-cycle box.
+/// L3.1b reuses the byte-identical committed `session-tcp-rt.json` baseline with NO new recording, so the
+/// baseline REUSE is honest, and this differential now proves it box-independently in the recorded regime.
+const DIFFERENTIAL_CLOCK_READ_CEILING: u64 = PINGPONG_COMMANDS / 4;
 
-/// How many times the paced ping-pong window is ATTEMPTED to obtain a representative (non-starved) sample
-/// of the measured 10k regime before this arm declares the box environmentally oversubscribed and skips —
-/// the SAME discipline the floor harness applies at AC7: an unsustainable measurement is `RUN INVALID`,
+/// How many times the paced ping-pong window PAIR (window A then window B) is ATTEMPTED to obtain a
+/// representative (non-starved) sample pair of the measured 10k regime before this arm declares the box
+/// environmentally oversubscribed and skips — the SAME discipline the floor harness applies at AC7: an
+/// unsustainable measurement is `RUN INVALID`,
 /// excluded, NEVER a FAIL (gating on placement/oversubscription noise would violate the D10 reproducibility
 /// bar). An environmental skip here leaves the per-command-read invariant fully proven this run anyway: the
 /// always-on deterministic sibling oracle
@@ -116,25 +133,26 @@ const MAX_CLOCK_READS_PINGPONG: u64 = PINGPONG_COMMANDS / 2;
 const PINGPONG_ATTEMPTS: u32 = 3;
 
 /// The rational multiple (`_NUMER`/`_DENOM` = 1.8×) of the intended window duration past which a ping-pong
-/// window is treated as STARVED and excluded. Under CPU oversubscription the CLIENT thread is descheduled,
-/// so the wall-clock inter-command gap balloons far past `PACING_GAP` and the BusySpin node keeps firing
-/// its cadence across the stretched gaps — inflating cadence reads (which are legitimately cycle-, not
-/// command-, proportional) above the COMMAND-denominated budget. That is a false FAIL in the SAFE direction
-/// (a stretched window can never HIDE a real per-command read — a per-command read accrues its ~4000 reads
-/// at a NON-stretched, ~intended-length window, so it always lands ≤ this ceiling and always FAILs the
-/// strict assertion), but it violates the zero-flake standard, so a starved window is excluded as not a
-/// valid sample of the 10k regime the budget applies to.
+/// window is treated as STARVED and excluded — now the CROSS-WINDOW COMPARABILITY bound the differential
+/// rests on. The differential cancels the cadence term ONLY when both windows hit their shared paced target
+/// `T` (so `cadence(T_A) ≈ cadence(T_B)`); the pacing is a precise spin-wait, so on any non-oversubscribed
+/// box both windows land at `≈ T`. Under CPU oversubscription, though, the CLIENT thread is descheduled, so
+/// a window's wall-clock time balloons far past its paced `T` and the BusySpin node fires extra cadence
+/// reads across the stretched span — which no longer matches its partner window's, breaking the
+/// cancellation. So BOTH windows must land within this ceiling of the SAME intended `T` to be comparable; a
+/// window past it means the box could not sustain the regime, which is excluded (retry, then a loud
+/// environmental skip) — never a FAIL. This is SAFE-DIRECTION: a real per-command read adds its `+N/2`
+/// differential at NON-stretched, ~intended-length windows (its reads are per-COMMAND, not per-wall-time),
+/// so it always lands within the ceiling and always FAILs the strict differential — a starved-window skip
+/// can never HIDE a defect.
 ///
-/// The multiple is derived, not guessed. Cadence reads ≈ `node_read_rate × window`, and `node_read_rate`
-/// is bounded above by its full-CPU (isolated) value — measured on the dev box at ≈2.5 reads/ms — so the
-/// budget of `MAX_CLOCK_READS_PINGPONG` = 2000 is only reachable once the window exceeds ≈2000/2.5 ≈ 790ms.
-/// The isolated window itself sits at ≈560–670ms (the intended 400ms pacing plus per-command processing).
-/// The ceiling `intended × 9/5` = 720ms lands cleanly BETWEEN the two: above the isolated window (so the
-/// normal/isolated case AND a mildly-loaded `just ci` still run the STRICT assertion — verified never to
-/// skip in isolation), yet below the ≈790ms budget-reach point (so at full node rate a window ≤ 720ms
-/// carries ≤ ≈1820 reads, ~180 clear of the 2000 budget — no false FAIL). The measured danger regime (a
-/// near-full-rate node with a descheduled client, ~6 `yes` spinners on this 10-core box) stretches the
-/// window to ≥818ms with ≥1946 reads — comfortably excluded.
+/// The multiple is inherited from the pre-differential v1.17 arm (where it was derived as the point below
+/// the fixed-budget-reach wall-time). Under the differential its role is the tighter one above — keeping the
+/// two windows' wall-times close enough that their cadence reads cancel — and it is amply conservative for
+/// it: the intended `T` is 400ms of pacing (both windows: `N · 100µs` and `N/2 · 200µs`), and on the dev box
+/// two representative windows land within microseconds of each other (both spin-paced to the same `T`), so
+/// the surviving `reads_A − reads_B` sits near 0, far under the `N/4` = 1000 ceiling — while the always-on
+/// deterministic sibling oracle backstops any residual box-conditional asymmetry regardless.
 const STARVATION_WINDOW_NUMER: u32 = 9;
 const STARVATION_WINDOW_DENOM: u32 = 5;
 
@@ -279,26 +297,33 @@ fn pace(dur: Duration) {
     }
 }
 
-/// Run ONE paced synchronous `BusySpin` ping-pong window of `PINGPONG_COMMANDS` commands over `client`,
-/// CONTINUING the session's monotonic `seq` and running register sum (the node fail-closes a non-monotonic
-/// `seq`, so a retried window EXTENDS the same command stream — it is never reset to `seq = 1`). Every
-/// response is checked to be the order-sensitive running register sum, so a low clock-read count can never
-/// be bought by dropping / duplicating / reordering apply work. Returns the injected real-clock reads the
-/// node accrued DURING the window (bracketed first-response..last-response, excluding pre/post-window idle
-/// sampling — the same bracketing the saturated arm uses) and the window's wall-clock duration. The
-/// duration is the STARVATION observable: a representative window lands near the intended open-loop pacing
-/// time, while a window whose CLIENT thread was descheduled runs many multiples of it (the caller excludes
-/// such a window as an AC7-style unsustainable sample — never a FAIL).
+/// Run ONE paced synchronous `BusySpin` ping-pong window of `commands` commands, each `gap` apart, over
+/// `client`, CONTINUING the session's monotonic `seq` and running register sum (the node fail-closes a
+/// non-monotonic `seq`, so a subsequent window — window B, or a retried pair — EXTENDS the same command
+/// stream; it is never reset to `seq = 1`). Every response is checked to be the order-sensitive running
+/// register sum, so a low clock-read count can never be bought by dropping / duplicating / reordering apply
+/// work. Returns the injected real-clock reads the node accrued DURING the window (bracketed
+/// first-response..last-response, excluding pre/post-window idle sampling — the same bracketing the
+/// saturated arm uses) and the window's wall-clock duration.
+///
+/// The two windows of the differential call this with `(N, PACING_GAP)` and `(N/2, 2·PACING_GAP)`, so both
+/// span the SAME paced wall-duration `T`. The returned duration is the STARVATION observable: a
+/// representative window lands near its intended open-loop pacing time `T`, while a window whose CLIENT
+/// thread was descheduled runs many multiples of it (the caller excludes such a window as an AC7-style
+/// unsustainable sample — never a FAIL). Both windows are the same `T`, so the node's wall-time-driven
+/// cadence reads are equal in both and cancel in the caller's `reads_A − reads_B` differential.
 fn run_pingpong_window(
     client: &mut TcpStream,
     clock: &wire::CountingClock,
     session_id: u64,
     seq: &mut u64,
     running: &mut u64,
+    commands: u64,
+    gap: Duration,
 ) -> (u64, Duration) {
     let mut reads_at_first = 0u64;
     let window_start = Instant::now();
-    for i in 1..=PINGPONG_COMMANDS {
+    for i in 1..=commands {
         *seq += 1;
         let operand = (*seq % 97) + 1; // varying → the response value is the order-sensitive running sum
         *running = running.wrapping_add(operand);
@@ -342,11 +367,11 @@ fn run_pingpong_window(
         if i == 1 {
             reads_at_first = clock.read_count();
         }
-        // PACE (not sync): let the node GENUINELY IDLE ~one 10k-rate period before the next command, so it
-        // accrues a real idle gap like the recorded open-loop regime. No pace after the final command — the
-        // window closes at the last response.
-        if i < PINGPONG_COMMANDS {
-            pace(PACING_GAP);
+        // PACE (not sync): let the node GENUINELY IDLE one open-loop period (`gap`) before the next command,
+        // so it accrues a real idle gap like the recorded open-loop regime. No pace after the final command
+        // — the window closes at the last response.
+        if i < commands {
+            pace(gap);
         }
     }
     let reads_during_window = clock.read_count().saturating_sub(reads_at_first);
@@ -354,47 +379,57 @@ fn run_pingpong_window(
 }
 
 /// PROVES (SPEC §6 / L3.1b design §11, the MEASURED-regime drift oracle — no per-command clock read on the
-/// path the reused `session-tcp-rt` baseline was recorded in): a SYNCHRONOUS ping-pong under `BusySpin`
-/// with a ~100µs inter-command idle gap (the 10k open-loop rate) reads the injected real clock FAR fewer
-/// than `PINGPONG_COMMANDS` times (below `MAX_CLOCK_READS_PINGPONG` = N/2), while answering every command
-/// with the correct running-sum value — so a COMMAND never triggers a clock read and the baseline reuse is
-/// honest in its OWN regime.
+/// path the reused `session-tcp-rt` baseline was recorded in): a SYNCHRONOUS ping-pong under `BusySpin` with
+/// a ~100µs inter-command idle gap (the 10k open-loop rate) reads the injected real clock a number of times
+/// that scales with WALL-TIME, not command count — proven by a BOX-INDEPENDENT DIFFERENTIAL — while
+/// answering every command with the correct running-sum value, so a COMMAND never triggers a clock read and
+/// the baseline reuse is honest in its OWN regime.
+///
+/// THE DIFFERENTIAL (design §2 — the DOMINANT box term cancelled (box-stable residual ratio remains), resolving DEBT-5): the node's correct
+/// clock-read count here is CADENCE-denominated (design §5: sampled once per `CLOCK_REFRESH_CYCLES`=1024
+/// duty cycles; a COMMAND uses the CACHED value with NO read), so the number of reads that fit into the
+/// test's fixed idle gaps scales with the box's per-cycle speed. A FIXED, command-denominated budget could
+/// therefore false-FAIL a CORRECT run on a faster-per-cycle box. So instead of one absolute budget, this
+/// runs TWO windows over the SAME paced wall-duration `T` — WINDOW A is `PINGPONG_COMMANDS` (`N`) commands
+/// one `PACING_GAP` apart, WINDOW B is `N/2` commands at DOUBLE the gap (so B spans the same `T`) — and
+/// asserts `reads_A − reads_B < N/4`. The wall-time-driven cadence reads (`≈ T / (cycle_cost ·
+/// CLOCK_REFRESH_CYCLES)`, the ONLY box-dependent quantity) are equal in both windows and CANCEL in the
+/// subtraction; what survives is purely the per-command term the oracle is testing for.
 ///
 /// ANTI-FAKE (why the round-1 code is RED here and the correct fix is GREEN): the injected `CountingClock`
 /// counts every `now_nanos()` the node performs — a wire-external observable, not an internal field. Unlike
 /// the saturated-`backoff` arm (which has ~0 inter-command gap and therefore cannot SEE a read that only
-/// fires after an idle gap), this arm makes the node GENUINELY IDLE ~one 10k-rate period between commands
-/// (a precise spin-wait `pace`, so no coarse-timer overshoot inflates the node's idle cadence). The round-1
-/// quiet-transition defect reads the clock FRESH on every idle→command transition ⇒ ~1.0 reads/command (the
-/// drift reviewer's measured figure) ⇒ ≥ `PINGPONG_COMMANDS` reads in the window ⇒ 2× ABOVE the budget ⇒
-/// FAILS. The corrected keepalive-only-fresh-read mechanism (design §5: a COMMAND refreshes the deadline
-/// from the CACHED clock, sampling the real clock only on the `CLOCK_REFRESH_CYCLES` cadence) reads the
-/// clock a number of times that scales with duty CYCLES, not commands — a cadence/spin-driven, load- and
-/// box-sensitive count (≈0.10 reads/command ≈390 under parallel load up to ≈0.34 ≈1338 dev-box isolated)
-/// ⇒ stays under the N/2 = 2000 budget (by only ≈1.5× at the isolated worst end) while sitting ≈2× clear
-/// of the ≈1.0/command per-command defect ⇒ PASSES. The
-/// window is bracketed between the first and last response (excluding pre/post-window idle sampling), and
-/// every response is checked to be the order-sensitive running register sum, so the low read count cannot
-/// be bought by dropping or reordering apply work. Co-equal with the behavioral tests; not weakenable.
+/// fires after an idle gap), this arm makes the node GENUINELY IDLE one open-loop period between commands (a
+/// precise spin-wait `pace`, so no coarse-timer overshoot inflates a window's wall-time and breaks the
+/// `T_A ≈ T_B` cancellation premise). The round-1 quiet-transition defect reads the clock FRESH on every
+/// idle→command transition ⇒ ~1.0 reads/command ⇒ adds `N` reads to window A and `N/2` to window B ⇒
+/// `reads_A − reads_B ≈ +N/2` (= 2000) ⇒ ABOVE the `N/4` (= 1000) ceiling ⇒ FAILS. The corrected
+/// keepalive-only-fresh-read mechanism (a COMMAND refreshes the deadline from the CACHED clock, sampling the
+/// real clock only on the cadence) makes cadence reads a function of `T`, so `reads_A − reads_B` is a SMALL
+/// box-stable residual ≪ N/4 (near zero — window A's extra commands add a little total wall-time while
+/// window B has a higher idle-spin read rate; ≈ +100–260 vs the 1000 ceiling on the dev box) ⇒ PASSES with a
+/// wide, box-independent margin. Each window is bracketed between its first and last
+/// response (excluding pre/post-window idle sampling), and every response is checked to be the
+/// order-sensitive running register sum, so the low read count cannot be bought by dropping / duplicating /
+/// reordering apply work. Co-equal with the behavioral tests; not weakenable.
 ///
-/// STARVED-WINDOW HANDLING (AC7 discipline, zero-flake): the strict budget is denominated in COMMANDS, but
-/// the read count is cadence/CYCLE-driven, so it is only a valid sample of the 10k regime when the client
-/// actually SUSTAINS that regime. Under CPU oversubscription the CLIENT thread is descheduled, the paced
-/// inter-command gap balloons far past `PACING_GAP`, and the BusySpin node fires its cadence across the
-/// stretched gaps — inflating cadence reads above the COMMAND-denominated budget (a false FAIL in the SAFE
-/// direction: a stretched window can never HIDE a real per-command read, whose ~4000 reads accrue
-/// regardless of window length). So this arm MEASURES each window's wall-clock duration and applies the
-/// STRICT budget UNCHANGED only when the window is representative (≤ the starvation ceiling, 1.8× the
-/// intended open-loop pacing time — the normal/isolated case AND a normally-loaded `just ci`). A
-/// demonstrably starved window (the box could not sustain the regime) is retried up to `PINGPONG_ATTEMPTS`
-/// times; if a representative window is obtained the strict budget is asserted on THAT; if every attempt is
-/// starved the box is genuinely oversubscribed and the measured-regime premise cannot be reproduced, so —
-/// exactly as the floor harness excludes an unsustainable run as `RUN INVALID` rather than FAILing it — the
-/// arm emits a LOUD environmental disclosure and returns WITHOUT the strict assertion. This is NOT
-/// suppression: the strict budget still runs (and can still FAIL) on any non-starved box, and the always-on
-/// deterministic sibling oracle `liveness_stale_anchor::a_command_cycle_reads_no_clock_and_the_clock_cadence_stays_bounded`
-/// (single-thread `Cell`-clock, zero sockets/threads, cannot flake) proves the per-command-read invariant
-/// on EVERY run regardless.
+/// STARVED-WINDOW HANDLING (AC7 discipline, zero-flake): the cadence term cancels only when both windows hit
+/// their shared paced `T` (so `cadence(T_A) ≈ cadence(T_B)`). Under CPU oversubscription the CLIENT thread
+/// is descheduled and a window's wall-time balloons past its paced `T`, firing extra cadence reads that its
+/// partner window does not share — breaking the cancellation (a false FAIL in the SAFE direction: a real
+/// per-command read adds its `+N/2` differential at non-stretched, ~intended-length windows regardless). So
+/// this arm MEASURES each window's wall-clock duration and applies the STRICT differential only when BOTH
+/// windows are representative (≤ the starvation ceiling, 1.8× the intended pacing time — the normal/isolated
+/// case AND a normally-loaded `just ci`). A pair with a demonstrably starved window is retried up to
+/// `PINGPONG_ATTEMPTS` times; if a representative pair is obtained the strict differential is asserted on
+/// THAT; if every attempt is starved the box is genuinely oversubscribed and cannot reproduce the
+/// measured-regime premise, so — exactly as the floor harness excludes an unsustainable run as `RUN INVALID`
+/// rather than FAILing it — the arm emits a LOUD environmental disclosure and returns WITHOUT the strict
+/// assertion. This is NOT suppression: the strict differential still runs (and can still FAIL) on any
+/// non-starved box, and the always-on deterministic sibling oracle
+/// `liveness_stale_anchor::a_command_cycle_reads_no_clock_and_the_clock_cadence_stays_bounded` (single-thread
+/// `Cell`-clock, zero sockets/threads, cannot flake) proves the per-command-read invariant on EVERY run
+/// regardless.
 #[test]
 fn the_measured_ping_pong_regime_incurs_no_per_command_clock_read() {
     let (mut client, _stopper, clock) =
@@ -423,65 +458,105 @@ fn the_measured_ping_pong_regime_incurs_no_per_command_clock_read() {
          count means the clock/liveness duty is not wired"
     );
 
-    // The intended wall-clock duration of one representative window: the pure open-loop pacing time
-    // (`PINGPONG_COMMANDS` commands one `PACING_GAP` apart; loopback per-command processing adds only
+    // The intended wall-clock duration BOTH windows share: the pure open-loop pacing time. Window A is
+    // `PINGPONG_COMMANDS` commands one `PACING_GAP` apart; window B is `PINGPONG_COMMANDS_B` (= N/2) commands
+    // at DOUBLE the gap — so both pace out to `N · PACING_GAP` (loopback per-command processing adds only
     // microseconds). A window past the starvation ceiling (1.8× intended) means the CLIENT thread was
-    // descheduled and could not sustain the 10k regime — a starved sample of a DIFFERENT regime, excluded.
+    // descheduled and that window's wall-time no longer matches its partner's, so the cadence term would not
+    // cancel — such a pair is excluded as a starved sample of a DIFFERENT regime (never a FAIL).
+    let gap_b = PACING_GAP * 2;
     let intended = PACING_GAP * (PINGPONG_COMMANDS as u32);
     let starvation_ceiling = intended * STARVATION_WINDOW_NUMER / STARVATION_WINDOW_DENOM;
 
-    // Thread the session's monotonic seq + running register sum across attempts: a retry EXTENDS the same
-    // command stream (the node fail-closes a non-monotonic seq), so a window is never reset to seq=1.
+    // Thread the session's monotonic seq + running register sum across BOTH windows AND across retries: each
+    // window EXTENDS the same command stream (the node fail-closes a non-monotonic seq), so nothing is ever
+    // reset to seq=1 — window B continues where window A left off, and a retried pair continues from there.
     let mut seq: u64 = 0;
     let mut running: u64 = 0;
 
     for attempt in 1..=PINGPONG_ATTEMPTS {
-        let (reads_during_window, window) =
-            run_pingpong_window(&mut client, &clock, session_id, &mut seq, &mut running);
+        // WINDOW A: N commands at PACING_GAP. WINDOW B: N/2 commands at 2·PACING_GAP — both spanning the same
+        // paced wall-duration T, so the node's wall-time-driven cadence reads are equal in both and cancel.
+        let (reads_a, window_a) = run_pingpong_window(
+            &mut client,
+            &clock,
+            session_id,
+            &mut seq,
+            &mut running,
+            PINGPONG_COMMANDS,
+            PACING_GAP,
+        );
+        let (reads_b, window_b) = run_pingpong_window(
+            &mut client,
+            &clock,
+            session_id,
+            &mut seq,
+            &mut running,
+            PINGPONG_COMMANDS_B,
+            gap_b,
+        );
 
-        if window <= starvation_ceiling {
-            // REPRESENTATIVE sample of the measured 10k regime → apply the STRICT structural budget,
-            // UNCHANGED. A per-command clock read (the round-1 quiet-transition defect, ~1.0 reads/command)
-            // accrues ≥ PINGPONG_COMMANDS ≈ 4000 and FAILS here regardless of window length — its reads are
-            // per-COMMAND, so it always produces a representative-length window and can never dodge this.
+        // BOTH windows must be representative (near the shared intended T) for the differential to be valid —
+        // the cadence term cancels only when T_A ≈ T_B. If either is starved, the pair is not comparable.
+        if window_a <= starvation_ceiling && window_b <= starvation_ceiling {
+            // REPRESENTATIVE pair → apply the STRICT box-independent differential. Signed, because correct
+            // code gives a SMALL residual ≪ N/4 (near zero, box-stable — window A's extra commands add a
+            // little total wall-time, window B has a higher idle-spin read rate; the two nearly cancel). A
+            // per-command clock read (the round-1 quiet-transition defect) adds N reads to window A and N/2
+            // to window B ⇒ differential ≈ +N/2 = 2000 > the N/4 = 1000 ceiling ⇒ FAILS here,
+            // box-independently — its per-COMMAND reads make representative-length windows and cannot dodge
+            // this. The cadence(T) term, the ONLY box-dependent quantity, cancels in the subtraction.
+            let differential = reads_a as i64 - reads_b as i64;
+            let ceiling = DIFFERENTIAL_CLOCK_READ_CEILING as i64;
+            eprintln!(
+                "session_liveness_clock_drift: box-independent differential (strict path) — window A \
+                 ({PINGPONG_COMMANDS} cmds @ {gap_a}µs, {window_a:?}) read the clock {reads_a} times; window \
+                 B ({PINGPONG_COMMANDS_B} cmds @ {gap_b}µs, {window_b:?}) read it {reads_b} times; \
+                 reads_A − reads_B = {differential} (ceiling N/4 = {ceiling}).",
+                gap_a = PACING_GAP.as_micros(),
+                gap_b = gap_b.as_micros(),
+            );
             assert!(
-                reads_during_window < MAX_CLOCK_READS_PINGPONG,
-                "STRUCTURAL DRIFT (measured regime): across {PINGPONG_COMMANDS} synchronous BusySpin \
-                 ping-pong commands with a ~{gap}µs inter-command idle gap (the 10k-rate open-loop regime \
-                 the session-tcp-rt baseline was recorded in), sustained in a representative {window:?} \
-                 window (≤ {starvation_ceiling:?}), the node read the real clock {reads_during_window} \
-                 times — it must stay below {MAX_CLOCK_READS_PINGPONG} (< one read per two commands). A \
-                 per-command clock read (the round-1 quiet-transition defect, ~1.0 reads/command) accrues \
-                 ≥ {PINGPONG_COMMANDS} and FAILS here; a per-command clock read on the measured command \
-                 path invalidates the reused session-tcp-rt baseline (design §11)",
-                gap = PACING_GAP.as_micros(),
+                differential < ceiling,
+                "STRUCTURAL DRIFT (measured regime, box-independent differential): window A \
+                 ({PINGPONG_COMMANDS} synchronous BusySpin ping-pong commands ~{gap_a}µs apart, {window_a:?}) \
+                 read the real clock {reads_a} times; window B ({PINGPONG_COMMANDS_B} commands ~{gap_b}µs \
+                 apart over the SAME wall-duration, {window_b:?}) read it {reads_b} times; the differential \
+                 reads_A − reads_B = {differential} must stay below N/4 = {ceiling}. The wall-time-driven \
+                 cadence reads cancel in this subtraction, so a positive differential is a PER-COMMAND clock \
+                 read (the round-1 quiet-transition defect adds ~N to A and ~N/2 to B ⇒ ≈ +N/2 = \
+                 {half_n}) — a per-command syscall on the measured command path that invalidates the reused \
+                 session-tcp-rt baseline (design §11)",
+                gap_a = PACING_GAP.as_micros(),
+                gap_b = gap_b.as_micros(),
+                half_n = PINGPONG_COMMANDS / 2,
             );
             return;
         }
 
-        // STARVED: this window ran far longer than intended, so the client could not sustain the 10k regime
-        // and the node fired its cadence across the ballooned gaps — the read count is not a valid sample of
-        // the regime the budget applies to. Retry for a representative window (AC7: exclude, never FAIL).
+        // STARVED: at least one window ran far longer than its paced T, so the client could not sustain the
+        // regime and that window's cadence reads no longer match its partner's — the pair is not a valid
+        // differential sample. Retry for a representative pair (AC7: exclude, never FAIL).
         eprintln!(
-            "session_liveness_clock_drift: ping-pong attempt {attempt}/{PINGPONG_ATTEMPTS} STARVED — the \
-             {PINGPONG_COMMANDS}-command window took {window:?} (> the {starvation_ceiling:?} starvation \
-             ceiling, 1.8× the intended {intended:?}); the client thread was descheduled and could not \
-             sustain the 10k regime, so its {reads_during_window} cadence reads are not a valid sample of \
-             that regime. Retrying for a representative window."
+            "session_liveness_clock_drift: ping-pong differential attempt {attempt}/{PINGPONG_ATTEMPTS} \
+             STARVED — window A took {window_a:?} ({reads_a} reads) and window B took {window_b:?} \
+             ({reads_b} reads); at least one exceeded the {starvation_ceiling:?} starvation ceiling (1.8× \
+             the intended {intended:?}), so the client thread was descheduled and the two windows' wall-times \
+             no longer match — the cadence term would not cancel. Retrying for a representative pair."
         );
     }
 
     // Every attempt was starved: the box is genuinely oversubscribed and cannot reproduce the measured 10k
-    // regime, so the strict COMMAND-denominated budget is environmentally INVALID here. Mirror the floor
-    // harness's AC7 `RUN INVALID` disclosure — a LOUD environmental skip, NOT a FAIL (gating on
-    // oversubscription noise would violate the D10 reproducibility bar). The per-command-read invariant is
-    // still proven this run by the always-on deterministic sibling oracle in liveness_stale_anchor.rs.
+    // regime, so a comparable window PAIR cannot be obtained here. Mirror the floor harness's AC7 `RUN
+    // INVALID` disclosure — a LOUD environmental skip, NOT a FAIL (gating on oversubscription noise would
+    // violate the D10 reproducibility bar). The per-command-read invariant is still proven this run by the
+    // always-on box-independent deterministic sibling oracle in liveness_stale_anchor.rs.
     eprintln!(
-        "session_liveness_clock_drift: RUN INVALID (environmental) — all {PINGPONG_ATTEMPTS} ping-pong \
-         windows ran > the {starvation_ceiling:?} starvation ceiling (1.8× the intended {intended:?}); this \
-         box is too oversubscribed to reproduce the measured 10k regime, so the strict COMMAND-denominated \
-         clock-read budget cannot be applied meaningfully here (AC7-style exclusion, never a FAIL). The \
-         per-command-read invariant is still proven this run by the deterministic sibling oracle \
+        "session_liveness_clock_drift: RUN INVALID (environmental) — across all {PINGPONG_ATTEMPTS} \
+         attempts at least one window per pair ran > the {starvation_ceiling:?} starvation ceiling (1.8× \
+         the intended {intended:?}); this box is too oversubscribed to obtain a comparable window pair, so \
+         the box-independent differential cannot be applied meaningfully here (AC7-style exclusion, never a \
+         FAIL). The per-command-read invariant is still proven this run by the deterministic sibling oracle \
          liveness_stale_anchor::a_command_cycle_reads_no_clock_and_the_clock_cadence_stays_bounded."
     );
 }
