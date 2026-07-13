@@ -37,8 +37,10 @@
 //! N/4 = 1000 ceiling — and box-STABLE because it is a round-trip-to-poll work ratio, not an absolute count),
 //! while a per-command read adds a decisive ≈ +N/2 that no box speed cancels. Asserting `reads_A − reads_B < N/4` is therefore
 //! box-independent to first order — the DOMINANT box-scaling term (the unbounded 1/c_idle cadence-over-pacing
-//! term) cancels, leaving only a box-STABLE ratio residual (ρ=RTT/c_idle), ~5.6× from the narrow
-//! safe-direction false-FAIL corner. The pair carries an AC7-style environmental-validity guard with TWO
+//! term) cancels, leaving only a box-STABLE ratio residual (ρ=RTT/c_idle), ~5.6× from the false-FAIL corner
+//! **for a CLEAN pair** — but do NOT read that 5.6× as this oracle's headroom: post-DEBT-6 the BINDING route
+//! is a maximally-admitted DISTURBED pair, which false-FAILs at `c_idle < ~223ns` at ANY ρ, i.e. **~1.63× on
+//! this box** (see `STARVATION_WINDOW_NUMER` / DEBT-7). The pair carries an AC7-style validity guard with TWO
 //! wall-time-only conditions (`admit_pair`) — SUSTAINED (neither window absolutely starved, which caps ρ) and,
 //! since DEBT-6, COMPARABLE (`0 ≤ T_A − T_B ≤ 2.5 × [(T_B − paced_B) + PACING_GAP]`, i.e. 2.5× window B's OWN
 //! measured round-trip time — a direct bound on the residual's sole driver, the A/B wall-time skew; the two

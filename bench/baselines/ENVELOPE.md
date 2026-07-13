@@ -352,7 +352,10 @@ B ⇒ `reads_A − reads_B ≈ +N/2` (≈2000) ⇒ **RED against the exact round
 reads/command ≈ 4000, caught by the Step-4.5 drift reviewer and fixed); correct code gives the box-stable
 residual ≪ N/4 (measured **≈ +100–260 across isolated and lightly-loaded runs**, vs the 1000 ceiling —
 a ~4–7× margin; the drift reviewer derived the false-FAIL corner as `ρ > 512`, i.e. `c_idle < ~156 ns`
-AND loopback `RTT` in a ~51–80 µs band simultaneously — atypical, safe-direction, and backstopped). The
+AND loopback `RTT` in a ~51–80 µs band simultaneously — atypical, safe-direction, and backstopped.
+**SUPERSEDED at DEBT-6:** that corner assumes a CLEAN pair, whose skew is the systematic one. The BINDING
+route is now a maximally-admitted DISTURBED pair — `c_idle < ~223 ns` at **ANY** ρ, since its skew is
+jitter-driven, not RTT-driven. See §1f "the operative false-FAIL corner has MOVED" and DEBT-7). The
 `session-tcp-rt.json` baseline artifact is byte-identical
 (absent from the diff), so the REUSE is honest. On a ~14 µs socket floor D4's multiplicative 2× is a weak
 oracle, so this forbidden-pattern trace + the structural oracles ARE the load-bearing proof (the §1e note
@@ -388,7 +391,10 @@ confirmation — because DEBT-5's fixed, command-denominated budget was replaced
 differential** above (`reads_A − reads_B < N/4`): the **dominant** cadence term that scaled *unbounded* with
 the box's per-cycle speed appears in BOTH windows and cancels in the subtraction, changing the residual
 box-sensitivity from an **absolute** (`1/c_idle`, the old budget's fragility) to a **bounded box-stable
-ratio** (`ρ = RTT/c_idle`, ~5.6× from the false-FAIL corner). It retains the **AC7-style
+ratio** (`ρ = RTT/c_idle`, ~5.6× from the false-FAIL corner **for a CLEAN pair** — that 5.6× is NOT this
+oracle's headroom; post-DEBT-6 the BINDING route is a maximally-admitted DISTURBED pair, `c_idle < ~223 ns` at
+ANY ρ ⇒ **~1.63× on this box**, see "the operative false-FAIL corner has MOVED" below and DEBT-7). It retains
+the **AC7-style
 environmental-validity guard**, which since **DEBT-6 (RESOLVED 2026-07-13)** is a pure function of WALL-TIMES
 (`admit_pair`) with **two complementary conditions** — a pair feeds the strict differential only if BOTH hold:
 
