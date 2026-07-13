@@ -38,7 +38,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use conclave_core::clock::{Clock, SystemClock};
 use conclave_core::idle::IdleStrategy;
@@ -90,6 +90,11 @@ const LARGE_TIMEOUT: Duration = Duration::from_secs(86_400);
 /// reliably means "open". A deterministic deadline, never a fixed sleep used as synchronization.
 const OPEN_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Bounded deadline for [`ManualClock::await_sample`], the cadence-window barrier: a BusySpin node
+/// completes its ~1024-cycle clock cadence in microseconds, so exceeding this means the duty loop is not
+/// sampling the injected clock at all. A deadline on a real condition, never a sleep.
+const SAMPLE_BARRIER_TIMEOUT: Duration = Duration::from_secs(10);
+
 // ------------------------------------------------------------------------------------------------
 // Injected clocks (impl the PUBLIC `conclave_core::clock::Clock` trait; no test-only production seam).
 // ------------------------------------------------------------------------------------------------
@@ -97,10 +102,13 @@ const OPEN_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 /// A test clock whose monotonic value the TEST sets/advances (shared with the node via an `Arc`), so a
 /// timeout is driven by LOGICAL time the test controls — no wall-clock, no fixed sleep (L3.1b design
 /// §4, "tests inject their own `Clock` impls"). Cloning shares the same underlying value: the test
-/// keeps one handle, the node gets another.
+/// keeps one handle, the node gets another. It also COUNTS the node's reads, which is what makes
+/// [`await_sample`](ManualClock::await_sample) — the cadence-window barrier — possible.
 #[derive(Clone)]
 pub struct ManualClock {
     nanos: Arc<AtomicU64>,
+    /// Every `now_nanos()` the node has performed (the observable the cadence-window barrier waits on).
+    reads: Arc<AtomicU64>,
 }
 
 impl ManualClock {
@@ -108,6 +116,7 @@ impl ManualClock {
     pub fn new(start: u64) -> ManualClock {
         ManualClock {
             nanos: Arc::new(AtomicU64::new(start)),
+            reads: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -121,10 +130,44 @@ impl ManualClock {
     pub fn advance(&self, by: u64) {
         self.nanos.fetch_add(by, Ordering::AcqRel);
     }
+
+    /// Wait — a bounded condition wait on the node's OWN clock reads, never a sleep — until the node has
+    /// taken fresh clock samples that provably CLOSE the cadence window containing the client frames
+    /// dispatched so far.
+    ///
+    /// WHY every manual-clock liveness test that LEAPS the clock after sending a frame needs this: the
+    /// liveness duty reads its clock only on a bounded cadence, so it has NO reading between a dispatched
+    /// frame and the next sample. Every frame inside one cadence window is therefore indistinguishable in
+    /// time from every other frame in that window, and the duty must treat a frame's deadline
+    /// conservatively — it may be as late as the window's closing sample (the bounded one-window
+    /// detection slack the cached clock is built on). A test that dispatches a frame (a `SESSION_CONNECT`
+    /// is one) and then leaps the LOGICAL clock inside that same window is asking the node to time
+    /// something it cannot see: whether the leap happened before or after that frame. Under CPU
+    /// contention the node may not complete a cadence sample before the leap, so such a test races its
+    /// own node. Closing the window first makes the timeout assertions deterministic under any load —
+    /// it changes NO assertion, it removes an ambiguity from the SETUP.
+    ///
+    /// TWO samples are awaited, not one: the first observed read may be the cadence sample of the very
+    /// cycle that dispatched the frame — which runs BEFORE that cycle records the frame's activity — so
+    /// only the second is guaranteed to fall in a later cycle and close the window.
+    pub fn await_sample(&self) {
+        let before = self.reads.load(Ordering::Acquire);
+        let deadline = Instant::now() + SAMPLE_BARRIER_TIMEOUT;
+        while self.reads.load(Ordering::Acquire) < before + 2 {
+            assert!(
+                Instant::now() < deadline,
+                "the node took no fresh clock sample within {SAMPLE_BARRIER_TIMEOUT:?} — its liveness \
+                 duty is not sampling the injected clock on its cadence, so it can never detect an idle \
+                 timeout at all"
+            );
+            std::thread::yield_now();
+        }
+    }
 }
 
 impl Clock for ManualClock {
     fn now_nanos(&self) -> u64 {
+        self.reads.fetch_add(1, Ordering::AcqRel);
         self.nanos.load(Ordering::Acquire)
     }
 }

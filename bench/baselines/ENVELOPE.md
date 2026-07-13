@@ -224,12 +224,38 @@ obligation lives only in conversation): the numbers land here when L3.C runs.
 L3.1b cached-clock session-timeout samples the real clock on a **cycle-count** cadence
 (`CLOCK_REFRESH_CYCLES` duty cycles), NOT a wall-time interval, so under a **CFS quota** a throttled
 node samples the clock less often in wall-time and its timeout DETECTION slack grows with the throttle.
-The pre-registered hypotheses L3.C must characterize: (1) a **live-but-throttled** session is NOT
-false-timed-out (a period-bounded CFS throttle / interleaved vCPU-steal is far below the 10 s default —
-predicted safe; a ~10 s *continuous* off-CPU freeze, which would false-time-out a live client, means an
-effectively-dead node where timing out is arguably correct); (2) the real detection slack of the idle
-timeout under a quota (predicted sub-second under the product Backoff idle). These land here with the
-L3.C run; they do NOT gate L3.1b (the D10 pinned rig stays the frozen ruler).
+
+> **⚠️ SPLIT + CORRECTED (SPEC v1.17, 2026-07-12).** The hypothesis as originally written had two halves,
+> and the FIRST half turned out to be **a REAL DEFECT in shipped code, not a pod-venue question.**
+>
+> **(1) The false-eviction half — FIXED IN CODE, no longer characterized here.** The original note guessed
+> that a ~10 s *continuous* off-CPU freeze "means an effectively-dead node where timing out is arguably
+> correct". That framing was **wrong**, and it hid a bug: the cadence installed a fresh cache reading
+> WITHOUT re-anchoring the deadline, so a COMMAND drained *after* a freeze kept an anchor in the
+> **pre-freeze epoch** and the next sample evicted a client **whose commands the node had just served,
+> post-recovery** — the node measuring its OWN unavailability as the CLIENT's silence. Reproduced
+> deterministically with an injected clock (no EKS needed), fixed at zero added clock reads on the command
+> path (SPEC v1.17). **It is NOT characterized on the pod** — characterizing a known defect would bake it
+> into a committed artifact. *Method lesson (recorded):* the L3.1b oracles tested clock-read COUNT and
+> timeout THRESHOLD but never a clock **EPOCH LEAP**; a cached-clock design must be tested against a freeze.
+>
+> **(2) The detection-slack half — REMAINS L3.C's, with a CORRECTED prediction.** The old
+> "predicted sub-second under the product Backoff idle" is **almost certainly wrong**, and arithmetic
+> settles it without a cluster: under Backoff the max park is **1 ms**, so `CLOCK_REFRESH_CYCLES = 1024`
+> cycles ≈ **~1.0 s between fresh samples on an IDLE node** — i.e. **~1 s of detection slack ALREADY on a
+> quiet box, before any quota exists.** Since the v1.17 fix re-bases a rescued-then-silent client's deadline
+> to the window that closed its LAST frame, the total worst-case idle detection slack is up to **~2 windows
+> (~2 s)** under Backoff — the bound L3.C should measure the pod against. Under a quota a *parked* node
+> barely burns quota (sleep yields the CPU), so the quota's **marginal** addition to slack is predicted
+> **small**; a LARGE quota-induced slack would be a genuine surprise worth chasing. A CFS-throttle stall is
+> **period-bounded and never cumulative** (quota refills each period; every completed sample resets the
+> staleness) — ~100 ms with the default `cfs_period`, at most ~1 s with a maximally adversarial 1 s period
+> — so it cannot false-fire a 10 s timeout and a live-but-throttled session stays safe (that part of the
+> original prediction stands). The genuine trigger is a single continuous **off-CPU freeze** exceeding the
+> timeout — SIGSTOP, a KVM pause / live-migration, the **k8s freezer cgroup** (`cgroup.freeze`, the most
+> cloud-native trigger: pod checkpoint-restore, in-place pause, eviction), or heavy swap.
+
+These land here with the L3.C run; they do NOT gate L3.1b (the D10 pinned rig stays the frozen ruler).
 
 ## 1e. The L3.1a thin-client command LAYER over TCP — gated vs the RECOMPOSED PRIOR (D5)
 
@@ -328,6 +354,43 @@ ONLY by the liveness duty. The apply path (`log.poll_apply`) is byte-for-byte UN
 NEVER enters the log, a response, or the serialized state (determinism spine intact; byte-identical
 replay unchanged). The container-quota behavior of the cadence + timeout is the L3.C/D16 obligation
 (§1d).
+
+**CORRECTED (SPEC v1.17, 2026-07-12) — the STALE-ANCHOR eviction.** The cached clock shipped here
+carried a correctness defect: the cadence installed a **fresh** reading without **re-anchoring** the
+deadline, so a COMMAND drained after a node freeze kept its anchor in the **pre-freeze epoch** and the
+next cadence sample evicted a **live, actively-served** client (`cached − last_activity` measured the
+NODE's freeze, not the CLIENT's silence). Fixed by re-anchoring on the sample that closes any window in
+which a client frame was DISPATCHED — **one plain `bool` store, zero added clock reads on the command
+path** — so **the structural oracle and this REUSED baseline both stand and NO re-record was required**
+(`just ci` after the fix: `session-tcp-rt` D4 **PASS WithinBudget** + D12 **PASS WithinEnvelope**,
+unchanged). This is the strongest evidence yet for the §1e/§1f thesis that *the forbidden-pattern trace +
+the structural oracle*, not D4's weak 2× on a fat socket floor, is what actually defends this layer: a
+real correctness bug was fixed with a diff the drift number could not even see.
+
+**Which oracle carries the load-bearing proof (Step-4.5 clarification, v1.17).** The reuse-honesty proof
+rests on the **forbidden-pattern trace** (the asm-confirmed command path: one `bool` `strb`, and the sole
+`bl now_nanos` sits only in the cadence/keepalive branches, byte-identical pre/post fix) plus the
+**DETERMINISTIC single-thread structural oracle** (`liveness_stale_anchor.rs` — a `Cell`-clock saturated
+single-thread command loop, no sockets/threads/wall-clock pacing, ≤ `CYCLES/256` reads over 100k command
+cycles; box-independent, it cannot flake). The **paced measured-regime arm**
+(`session_liveness_clock_drift.rs`, the ~100 µs-gap wire-level ping-pong) is a *confirmation*
+that the invariant holds in the exact regime the baseline was recorded in — but its read count is
+cadence/spin-driven and therefore load-sensitive, so it INVERTS under CPU oversubscription (a starved
+CLIENT stretches the inter-command gap, and the BusySpin node accrues cadence reads over that stretched
+window — a false-FAIL in the safe direction). v1.17 hardens that arm with an **AC7-style
+environmental-validity guard**: a window whose wall-time shows the client was starved is not a valid
+measured-regime sample (the 10 k rate is not being reproduced), so it is retried / disclosed rather than
+asserted against the strict budget — the same "a measurement taken under placement noise is not a
+measurement" discipline D10 applies to the floors. The guard preserves the arm's teeth (a genuine
+per-command read still FAILs it deterministically) without gating on oversubscription noise. The
+**symmetric fast-box limit** — the budget is COMMAND-denominated (`commands/2`) while correct cadence
+reads are CYCLE-denominated, so a representative-length window on a box materially faster *per cycle* than
+the current fleet could carry > budget reads and false-FAIL — is tracked as **DEBT-5** (safe-direction:
+it can never HIDE a defect, which adds ~`commands` reads on top regardless of box speed; not triggerable
+on the current fleet — the dev M-series passes with ~1.5× margin and the D10 Graviton c7g is not faster
+per-cycle; fully backstopped by the box-independent deterministic oracle). The robustification, if a real
+box ever trips it, is a per-box cadence-rate calibration (budget = measured idle-cadence baseline + a
+margin ≪ `commands`), recorded in DEBT-5.
 
 ## 2. The composition model (3-node leader-based replicated commit)
 

@@ -59,6 +59,12 @@ fn an_idle_session_stays_open_below_the_timeout_then_closes_past_it() {
     let _session_id = node.open_session();
     let t = timeout_nanos();
 
+    // Close the cadence window the handshake's dispatched frame sits in BEFORE leaping the logical clock
+    // (see `ManualClock::await_sample`): the liveness duty has no clock reading between a dispatched
+    // frame and its next cadence sample, so a leap inside that same window is an ambiguity the node
+    // cannot resolve and must treat conservatively. Setup only — no assertion below changes.
+    clock.await_sample();
+
     // Just BELOW the timeout: the session must still be open.
     clock.set(t * 9 / 10);
     node.assert_still_open("an idle session below its timeout must stay OPEN (the timeout is not close-always)");
@@ -172,6 +178,10 @@ fn the_default_session_timeout_is_the_d14_safe_default_of_ten_seconds() {
     let (mut node, clock) = SessionHarness::start_manual_default(wire::NODE_TOKEN, LOG_CAPACITY);
     let _session_id = node.open_session();
     let t = DEFAULT_SESSION_TIMEOUT.as_nanos() as u64;
+
+    // Close the handshake frame's cadence window before leaping the logical clock (see
+    // `ManualClock::await_sample`) — setup only; the assertions below are unchanged.
+    clock.await_sample();
 
     clock.set(t * 9 / 10);
     node.assert_still_open("below DEFAULT_SESSION_TIMEOUT an idle session must stay open");
