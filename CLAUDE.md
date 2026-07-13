@@ -118,6 +118,48 @@ suspect test alone, serially): a real defect reproduces an assertion/output diff
   synchronous hot path (polling, single-writer SPSC rings) + async management
   path is carried forward **only if the drift gate justifies it per layer.**
 
+## The measurement-integrity rules (earned at L3.C — `L3C-ROOT-CAUSE.md`)
+
+The L3.C review board found **~35 defects in a slice that was `just ci` GREEN with 47 passing tests and
+byte-identical baselines.** They were not random. **Seven root causes; three are METHODOLOGY, not code.**
+Each rule below is the generalization of a real defect that would have published a plausible number
+meaning nothing. **They bind every measurement slice, not just L3.C.**
+
+1. **WRITE THE RATIO. WHATEVER CANCELS IS WHAT THE CHECK IS BLIND TO.** Before believing any *"check X
+   catches defect Y"* claim, write the derivation. Five claims died to this in one slice — including two
+   where the two quantities shared a denominator, so the check was *mathematically invariant* to the very
+   error it was said to catch. **A false rationale is WORSE than no check**: the team then trusts a number
+   nothing is guarding. Same for *"AC7/the gate will catch it"* — **work the schedule, not the intent.**
+2. **NEVER WRITE AN INVOCATION YOU HAVE NOT EXECUTED against the binary.** A manifest that has never been
+   run is not a manifest, it is a wish. (Six defects: flags that did not exist, a label vocabulary the gate
+   rejects, a `set -u` crash on cell #1, a dependency the repo does not have.)
+3. **A FAIL-CLOSED GATE VALIDATED ONLY AGAINST HAND-WRITTEN FIXTURES IS NOT VALIDATED.** The load-bearing
+   test feeds the **REAL PRODUCER's output to the REAL CONSUMER.** Test both halves against each other's
+   mirror and you have validated nothing. **Every measurement campaign carries a SMOKE TEST as a mandatory
+   exit criterion** — one cell, end to end, through the gate, before the campaign.
+4. **THE INSTRUMENT LIVES OUTSIDE THE SUBJECT'S CGROUP, OR THE CELL DOES NOT RUN.** The pacer busy-spins a
+   whole CPU by design. Sharing a cgroup with the subject means **the instrument manufactures the result** —
+   and it fails *unsafe*: plausible curves, green gate, wrong answer, in both directions.
+5. **`absent` ≠ `null` ≠ `0`.** On evidence, these are THREE DIFFERENT FACTS. **`#[serde(default)]` is
+   FORBIDDEN on a load-bearing evidence field** — it turns a schema mismatch into a silent `None`, and a
+   missing counter into a fabricated finding. Present-and-null is a fact; absent is a hole.
+6. **A CELL PRE-REGISTERS ITS EXPECTED OUTCOME — but you may only GATE on it where the outcome is
+   PHYSICS, NEVER where it is the HYPOTHESIS.** A control that behaved like a treatment cell **is not a
+   control** — refuse it; that is a finding, not a pass. **But a cell whose surprising result IS the
+   experiment must be DISCLOSED, never gated.** Gating on the hypothesis **deletes the refutation** — the
+   single most valuable result an experiment can produce.
+   *Earned twice, hard:* the gate refused its own unthrottled control (too strict); and its symmetric
+   contradiction-refusal would have **thrown away a D13 REFUTATION** — a parked loop that throttled — as a
+   "fault". Throttling under a tight quota is **physics for a spin cell** (a busy-spin loop wants a whole
+   core) and **the hypothesis for a backoff cell** (D13 predicts a parked loop does not exhaust its quota).
+   Same guard, same wording, opposite epistemic status. **Always ask: WHICH LEGITIMATE EXPERIMENT DOES THIS
+   GUARD FORBID?**
+7. **★ A RATIFIED `PLAN.md` PARAMETER MUST BE ASSERTED BY AN EXECUTABLE ORACLE. ★** The drift gate binds
+   performance; the tests bind behaviour; **NOTHING bound a ratified PLAN decision to the artifact meant to
+   implement it.** PLAN ratified an N=3×M=3 reduction; the runner did N=1, and silently dropped a whole
+   ratified cell. *"The plan says X"* and *"the code does X"* are **two different facts** — until something
+   checks them against each other, only one of them is true.
+
 ## Hard, easy-to-violate invariants
 
 - Standard Rust, `rustfmt`, `clippy -D warnings`, **zero warnings — always.**
