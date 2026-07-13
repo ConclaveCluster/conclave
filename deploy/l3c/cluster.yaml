@@ -1,0 +1,74 @@
+# L3.C (SPEC §8 D16) — the ephemeral characterization cluster.
+#
+# EPHEMERAL BY CONTRACT (D10 discipline): spun up for the matrix, destroyed immediately after. Nothing here
+# is a standing resource. `eksctl delete cluster -f cluster.yaml --disable-nodegroup-eviction` tears it down.
+#
+# THE INSTANCE TYPE IS NOT A CHOICE. `c7g.xlarge` is the SAME type/ISA/family as the frozen D10 ruler, so
+# every delta L3.C publishes is attributable to the CONTAINER, not to a CPU swap. Do not "upgrade" it.
+#
+# TWO NODEGROUPS, and the split is load-bearing:
+#   * `system`   — 1x t4g.small. Carries coredns and anything else the control plane schedules. Exists ONLY
+#                  so those pods do NOT land on a measured node. Without it, coredns shares a c7g with a
+#                  measured pod and the "one measured pod per node" isolation is a FICTION.
+#   * `measured` — 3x c7g.xlarge, TAINTED. Only pods that explicitly tolerate the taint land here, so the
+#                  N=3 reduction gets three genuinely independent boxes. (kube-proxy / aws-node are
+#                  DaemonSets and still run on every node — that is unavoidable and is disclosed, not hidden.)
+#
+# CPU MANAGER POLICY — trap M5. A kubelet with `cpuManagerPolicy: static` REMOVES the CFS quota from an
+# integer-limit Guaranteed pod (handing it exclusive cores instead). The 1.0-CPU cell would then silently
+# become a PINNED, UNQUOTA'D box, spin would never throttle, and D13 would be falsely REFUTED — a third
+# route to a manufactured result. EKS defaults to `none`, which is what we want, and it is set explicitly
+# below so it cannot drift. **But we still VERIFY BY `cpu.max` READBACK IN THE POD, NEVER BY ASSUMPTION** —
+# that is what `l3c-verify` fails closed on.
+
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: conclave-l3c
+  region: us-east-1
+  version: "1.31"
+  tags:
+    conclave/purpose: l3c-characterization
+    conclave/ephemeral: "true"
+
+iam:
+  withOIDC: true
+
+managedNodeGroups:
+  # ---- system: keeps coredns OFF the measured boxes -------------------------------------------------
+  - name: system
+    instanceType: t4g.small
+    amiFamily: AmazonLinux2023
+    desiredCapacity: 1
+    minSize: 1
+    maxSize: 1
+    volumeSize: 20
+    labels:
+      conclave/role: system
+    tags:
+      conclave/purpose: l3c-system
+
+  # ---- measured: the three boxes the N=3 reduction runs on ------------------------------------------
+  - name: measured
+    instanceType: c7g.xlarge # SAME as the frozen D10 ruler. Not negotiable.
+    amiFamily: AmazonLinux2023
+    desiredCapacity: 3
+    minSize: 3
+    maxSize: 3
+    volumeSize: 40
+    labels:
+      conclave/role: measured
+    # The taint is what buys "one measured pod per node". Only the measured pods tolerate it.
+    taints:
+      - key: conclave/measured
+        value: "true"
+        effect: NoSchedule
+    # ⚠ `kubeletExtraConfig` is NOT SUPPORTED on MANAGED nodegroups (AWS eksctl docs; eksctl#4632) — it is
+    # either a strict-decode HARD FAILURE or SILENTLY DROPPED. An earlier draft set it here and claimed it
+    # "cannot drift". That was FALSE: the guard was a NO-OP and trap M5 had no defense at all.
+    # M5's ONLY real defense is the `cpu.max` READBACK (host-side, via the facts collector) — which is why
+    # that path is load-bearing and why `l3c-verify` must refuse a cell whose measured quota contradicts its
+    # label. If we ever need the kubelet flag, this nodegroup must become an UNMANAGED `nodeGroups` entry.
+    tags:
+      conclave/purpose: l3c-measured

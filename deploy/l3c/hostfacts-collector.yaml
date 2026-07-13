@@ -1,0 +1,168 @@
+# L3.C (SPEC §8 D16, trap M6) — the HOST-SIDE fact collector. **This is what makes a gVisor cell
+# authenticatable at all.**
+#
+# ================================ WHY THIS EXISTS ================================
+# gVisor virtualizes `/proc` and `/sys`. So for a gVisor cell, anything the pod reads about its own cgroup is
+# **the sandbox reporting its own alibi.** `l3c-verify` would then authenticate the cell against numbers the
+# sandbox invented — INCLUDING `Δnr_throttled`, which is the naive-cell trap's SOLE evidence. Half the matrix
+# would be unauthenticatable while looking perfectly authentic. That is the S0.3 `/tmp`-on-tmpfs BLOCKER
+# again: a number that cannot prove its environment is a LABEL, not evidence.
+#
+# So the AUTHORITATIVE facts are read from OUTSIDE the sandbox, by this DaemonSet, on the EC2 host:
+#   * the container's REAL `cpu.max` / `cpu.stat`, from the host's cgroupfs — runsc's sandbox processes live
+#     in the very cgroup containerd created, so the host's view is the true one;
+#   * the **runtime handler as containerd reports it** (`runsc` vs `runc`) — the authoritative SANDBOX
+#     IDENTITY. We do NOT trust an in-pod `/proc/version` marker: we could not even confirm gVisor emits a
+#     recognisable token there, and betting hypothesis (b) on a gate that cannot tell the two sandboxes apart
+#     is precisely the failure this whole slice exists to prevent.
+# The in-pod capture is KEPT, as a DISCLOSED CROSS-CHECK — a host-vs-pod divergence is PUBLISHED, not
+# dropped. That divergence is itself a finding about gVisor's /proc virtualization.
+#
+# D11: this is the MEASUREMENT HARNESS, not the product. D11 constrains what the product runtime may require;
+# it says nothing about how we instrument it. Same precedent as the D10 rig's `taskset` pinning.
+#
+# It POLLS (1 Hz) rather than snapshotting on demand, because a completed pod's cgroup is torn down — a
+# post-hoc read would race the teardown and silently return nothing. Polling keeps first-seen and last-seen
+# samples, so the pre/post Δ survives the pod exiting.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: l3c-hostfacts
+  namespace: kube-system
+  labels:
+    conclave/purpose: l3c-hostfacts
+spec:
+  selector:
+    matchLabels:
+      name: l3c-hostfacts
+  template:
+    metadata:
+      labels:
+        name: l3c-hostfacts
+    spec:
+      nodeSelector:
+        conclave/role: measured
+      tolerations:
+        - key: conclave/measured
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+      hostPID: true
+      containers:
+        - name: collector
+          image: public.ecr.aws/amazonlinux/amazonlinux:2023
+          securityContext:
+            privileged: true
+          command: ["/bin/bash", "-euo", "pipefail", "-c"]
+          args:
+            - |
+              dnf install -y jq tar >/dev/null 2>&1 || true   # tar: `kubectl cp` shells out to it IN THIS container
+              CRICTL="/host/usr/bin/crictl --runtime-endpoint unix:///run/containerd/containerd.sock"
+              mkdir -p /facts /out
+              # P0-2 (Step-5.5): the kubelet creates a DirectoryOrCreate hostPath ROOT-OWNED 0755, and the cell
+              # containers run as uid 10001 (`fsGroup` does not apply to hostPath). Without this, EVERY cell's
+              # `floor --out /out/<cell>.json` fails with EACCES, the pod Fails, and `kubectl wait Succeeded`
+              # blocks the full 25-minute timeout. 54 times. One chmod prevents the whole campaign stalling.
+              chmod 0777 /out /facts
+
+              # D3: the slice built to AUTHENTICATE the sandbox did not record WHICH sandbox. `latest` is a
+              # moving target — re-run in three months, different runsc, silently incomparable numbers.
+              RUNSC_VERSION=$(/host/usr/local/bin/runsc --version 2>/dev/null | head -1 || echo "absent")
+              echo "l3c-hostfacts: polling on $(hostname); runsc=${RUNSC_VERSION}"
+              while true; do
+                # Every `conclave-node` container belonging to an l3c-cell pod on THIS node. That container is
+                # the SUBJECT — it is the only cgroup carrying the cell's quota.
+                # P0-2 (Step-4.7 cloud seat): the first draft selected on `conclave/purpose` and read
+                # `conclave/cell` — USER POD LABELS. The kubelet's `newContainerLabels()` puts ONLY
+                # io.kubernetes.{pod.name,pod.namespace,pod.uid,container.name} on a CRI *container*; user pod
+                # labels live on the SANDBOX. So the selector matched ZERO containers, forever: /facts/ stayed
+                # empty and the gate refused every cell for missing host facts. The schema fix before this one
+                # was correct-in-shape and INERT-IN-EFFECT — the producer still never produced.
+                # The pod NAME already encodes the cell (`l3c-<cell>`), and it IS present. Use it.
+                $CRICTL ps -o json 2>/dev/null \
+                  | jq -r '.containers[]
+                           | select(.metadata.name=="conclave-node")
+                           | select(.labels["io.kubernetes.pod.name"] | startswith("l3c-"))
+                           | [.id, .podSandboxId,
+                              (.labels["io.kubernetes.pod.name"] | ltrimstr("l3c-"))] | @tsv' 2>/dev/null \
+                | while IFS=$'\t' read -r CID SANDBOX CELL; do
+                    [ -n "${CID:-}" ] || continue
+                    F="/facts/${CELL}.json"
+
+                    # The container's REAL cgroup on the host. Found by container id — works identically for
+                    # runc and for runsc (containerd creates the cgroup either way; the sandbox lives in it).
+                    CG=$(find /sys/fs/cgroup -maxdepth 6 -type d -name "*${CID}*" 2>/dev/null | head -1)
+                    [ -n "${CG:-}" ] || continue
+
+                    CPU_MAX=$(cat "${CG}/cpu.max" 2>/dev/null || echo "ABSENT")
+                    CPU_STAT=$(cat "${CG}/cpu.stat" 2>/dev/null || echo "")
+
+                    # THE AUTHORITATIVE SANDBOX IDENTITY: containerd's runtime handler for the sandbox.
+                    # Not spoofable from inside the sandbox — which is the entire point.
+                    HANDLER=$($CRICTL inspectp -o json "${SANDBOX}" 2>/dev/null \
+                              | jq -r '.info.runtimeType // .status.runtimeHandler // "unknown"' 2>/dev/null \
+                              || echo "unknown")
+
+                    NR_PERIODS=$(echo "$CPU_STAT"   | awk '/^nr_periods/    {print $2}')
+                    NR_THROTTLED=$(echo "$CPU_STAT" | awk '/^nr_throttled/  {print $2}')
+                    THROTTLED_US=$(echo "$CPU_STAT" | awk '/^throttled_usec/{print $2}')
+                    # M12: usage_usec is the SECOND WITNESS (kernel-derived cycle_cost). The first draft
+                    # extracted only the throttle counters, so the witness could not be reconstructed
+                    # host-side — i.e. it was absent exactly where the wall clock is suspect (gVisor).
+                    USAGE_US=$(echo "$CPU_STAT" | awk '/^usage_usec/{print $2}')
+
+                    # P0-4 (Step-4.6 security seat): the gate reads `cpu_stat_delta` — ALREADY DIFFERENCED.
+                    # The first draft emitted {pre,post} and NOTHING subtracted them; `#[serde(default)]` then
+                    # turned that schema mismatch into a silent `None`, so every BACKOFF cell PUBLISHED with
+                    # ZERO throttling evidence and the naive-cell trap — the most important refusal in the
+                    # slice — COULD NOT FIRE ON REAL DATA. The gate was green in tests and inert in production
+                    # because every test hand-built its input and this producer was never run against it.
+                    # We keep polling pre/post host-side (a completed pod's cgroup is torn down), but we WRITE
+                    # THE DELTA, under the key the gate actually reads.
+                    if [ ! -f "${F}.${CID}.pre" ]; then
+                      # FIRST sighting => the PRE sample. Written once, never overwritten.
+                      printf '%s %s %s %s\n' "${NR_PERIODS:-0}" "${NR_THROTTLED:-0}" "${THROTTLED_US:-0}" \
+                                              "${USAGE_US:-0}" > "${F}.${CID}.pre"
+                    fi
+                    # Keyed by CONTAINER ID, not by cell: the hostPath outlives the pod, so a cell-keyed PRE
+                    # would make a RE-RUN difference run-2's counters against run-1's cgroup — a positive,
+                    # plausible, PUBLISHED, and wrong delta that `--expect-cell` cannot see (the name matches).
+                    read -r P0 T0 U0 G0 < "${F}.${CID}.pre"
+                    jq -n --arg cell "$CELL" --arg cid "$CID" --arg handler "$HANDLER" \
+                          --arg cpu_max "$CPU_MAX" --arg cg "$CG" --arg rv "$RUNSC_VERSION" \
+                          --argjson p "$(( ${NR_PERIODS:-0}   - P0 ))" \
+                          --argjson t "$(( ${NR_THROTTLED:-0} - T0 ))" \
+                          --argjson u "$(( ${THROTTLED_US:-0} - U0 ))" \
+                          --argjson g "$(( ${USAGE_US:-0}     - G0 ))" \
+                      '{cell:$cell, container_id:$cid, source:"host", cgroup_path:$cg,
+                        runtime_handler:$handler, runtime_version:$rv, cpu_max:$cpu_max,
+                        cpu_stat_delta:{nr_periods:$p, nr_throttled:$t, throttled_usec:$u, usage_usec:$g}}' \
+                      > "${F}.tmp" && mv "${F}.tmp" "$F"
+                  done
+                sleep 1
+              done
+          volumeMounts:
+            - { name: cgroup,     mountPath: /sys/fs/cgroup, readOnly: true }
+            - { name: containerd, mountPath: /run/containerd }
+            - { name: hostbin,    mountPath: /host/usr/bin,  readOnly: true }
+            # The installer puts runsc in the host's /usr/local/bin. Without this mount the version read
+            # always fell back to "absent" — so the version was RECORDED as missing rather than captured.
+            - { name: hostlocalbin, mountPath: /host/usr/local/bin, readOnly: true }
+            - { name: facts,      mountPath: /facts }
+            # P0-6: the cells' artifacts land here (hostPath). The collector is permanently Running, so
+            # `kubectl exec` into IT can read a COMPLETED cell's artifact — which `kubectl cp` never could.
+            - { name: out,        mountPath: /out }
+      volumes:
+        - name: cgroup
+          hostPath: { path: /sys/fs/cgroup, type: Directory }
+        - name: containerd
+          hostPath: { path: /run/containerd, type: Directory }
+        - name: hostbin
+          hostPath: { path: /usr/bin, type: Directory }
+        - name: hostlocalbin
+          hostPath: { path: /usr/local/bin, type: Directory }
+        # Facts land on the host so `run-matrix.sh` can pull them with `kubectl cp` after the cell completes.
+        - name: facts
+          hostPath: { path: /var/log/l3c-facts, type: DirectoryOrCreate }
+        - name: out
+          hostPath: { path: /var/log/l3c-out, type: DirectoryOrCreate }

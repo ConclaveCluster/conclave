@@ -1,0 +1,124 @@
+# L3.C (SPEC §8 D16) — install gVisor (runsc) on the MEASURED nodes and register it with containerd.
+#
+# WHY A DAEMONSET AND NOT `preBootstrapCommands`: on AL2023, `nodeadm` WRITES `/etc/containerd/config.toml`
+# during bootstrap. Anything a pre-bootstrap command puts there is CLOBBERED. So the install has to happen
+# AFTER the node is up — hence a DaemonSet that patches config and restarts containerd, idempotently.
+#
+# PLATFORM: Graviton EC2 has NO nested virtualization, so runsc cannot use the KVM platform. It uses
+# **systrap** (the modern default). That is not a limitation to work around — it is a FACT TO RECORD: the
+# `/proc/version` sandbox marker and the platform both get stamped into every gVisor cell's provenance, and
+# `l3c-verify` REFUSES a cell labelled gVisor that was actually measured on runc.
+#
+# D11 NOTE: gVisor here is the MEASUREMENT VENUE, not a product dependency. D11 constrains what the product
+# runtime may require (no io_uring / kernel-bypass / multicast / bare-metal-only deps); it does not forbid
+# characterizing the product inside a sandbox. That is the whole point of L3.C.
+#
+# Applied ONLY to the measured nodegroup (nodeSelector + toleration). The system node stays plain runc.
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+handler: runsc
+scheduling:
+  nodeSelector:
+    conclave/role: measured
+  tolerations:
+    - key: conclave/measured
+      operator: Equal
+      value: "true"
+      effect: NoSchedule
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: gvisor-installer
+  namespace: kube-system
+  labels:
+    conclave/purpose: l3c-gvisor-install
+spec:
+  selector:
+    matchLabels:
+      name: gvisor-installer
+  template:
+    metadata:
+      labels:
+        name: gvisor-installer
+    spec:
+      nodeSelector:
+        conclave/role: measured
+      tolerations:
+        - key: conclave/measured
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+      hostPID: true
+      # The installer must write host paths and restart the host's containerd. It is a node-provisioning
+      # DaemonSet, not product code — privilege here says nothing about the product's D11 posture.
+      initContainers:
+        - name: install-runsc
+          image: public.ecr.aws/amazonlinux/amazonlinux:2023
+          securityContext:
+            privileged: true
+          command: ["/bin/bash", "-euxo", "pipefail", "-c"]
+          args:
+            - |
+              # Already installed and registered? Then this node is done — exit clean (idempotent: the
+              # DaemonSet may be rescheduled after the containerd restart it itself triggers).
+              if [ -x /host/usr/local/bin/runsc ] \
+                 && grep -q 'io.containerd.runsc.v1' /host/etc/containerd/config.toml; then
+                echo "runsc already installed and registered with containerd; nothing to do"
+                exit 0
+              fi
+
+              dnf install -y tar gzip which >/dev/null
+
+              # gVisor for aarch64 — Graviton. The sha512 files are fetched and CHECKED; an unverified
+              # binary running as the sandbox under a measurement we intend to publish is not acceptable.
+              URL="https://storage.googleapis.com/gvisor/releases/release/latest/aarch64"
+              cd /tmp
+              curl -fsSLO "${URL}/runsc"
+              curl -fsSLO "${URL}/runsc.sha512"
+              curl -fsSLO "${URL}/containerd-shim-runsc-v1"
+              curl -fsSLO "${URL}/containerd-shim-runsc-v1.sha512"
+              sha512sum -c runsc.sha512
+              sha512sum -c containerd-shim-runsc-v1.sha512
+
+              chmod a+rx runsc containerd-shim-runsc-v1
+              cp runsc containerd-shim-runsc-v1 /host/usr/local/bin/
+
+              # Register the runtime handler with containerd. `runtime_type` is what the RuntimeClass
+              # `handler: runsc` resolves to.
+              if ! grep -q 'io.containerd.runsc.v1' /host/etc/containerd/config.toml; then
+                cat >>/host/etc/containerd/config.toml <<'EOF'
+
+# --- L3.C (SPEC §8 D16): gVisor runtime handler, added by the gvisor-installer DaemonSet ---
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]
+  runtime_type = "io.containerd.runsc.v1"
+EOF
+              fi
+
+              # Restart containerd on the HOST so it picks up the new handler. `nsenter` into the host's
+              # mount+pid namespaces (hostPID gives us pid 1).
+              nsenter --target 1 --mount --uts --ipc --net --pid -- systemctl restart containerd
+
+              echo "runsc installed; containerd restarted with the runsc handler"
+          volumeMounts:
+            - name: host-usr-local-bin
+              mountPath: /host/usr/local/bin
+            - name: host-etc-containerd
+              mountPath: /host/etc/containerd
+      containers:
+        # The install happens in the initContainer; this just parks so the DaemonSet stays Ready and we can
+        # see at a glance which nodes finished.
+        - name: pause
+          image: public.ecr.aws/eks-distro/kubernetes/pause:3.9
+      volumes:
+        - name: host-usr-local-bin
+          hostPath:
+            path: /usr/local/bin
+            type: Directory
+        - name: host-etc-containerd
+          hostPath:
+            path: /etc/containerd
+            type: Directory
