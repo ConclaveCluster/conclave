@@ -12,9 +12,14 @@ right shape, because it avoids a box-dependent absolute), the author will almost
 **Concretely (DEBT-6):** `admit_pair` bounds the A/B wall-time skew by `2.5 × [(T_B − paced_B) + PACING_GAP]`,
 i.e. ∝ `T_B`. Each 1 ms of window-B excess buys 2.5 ms of extra skew allowance. The lead quoted a "**2.1×**
 margin" from the nominal `T_B` = 460 ms. Grid-searching the joint region (`T_A ≤ 720 ms` ∧
-`skew ≤ 2.5·expected`) puts the true worst at **`T_A` = 720 / `T_B` = 491 ms ⇒ a 228.8 ms skew** — **1.5×
-larger** than the nominal point implies ⇒ the real margin is **≈1.4–1.8×**, not 2.1×. Closed form:
-`worst = (K/(K+1)) · (ceiling − paced_B)`.
+`skew ≤ 2.5·expected`) puts the true worst at **`T_A` = 720 / `T_B` = 491.214 ms ⇒ a 228.786 ms skew** —
+**1.5× larger** than the nominal point implies ⇒ the real margin is **≈1.4–1.8×** (measured 1.63×), not 2.1×.
+
+Closed form — the max is at the crossing of the decreasing and increasing constraints:
+`worst = (K/(K+1)) · (ceiling − paced_B + PACING_GAP)`, at `T_B* = (ceiling + K·(paced_B − gap))/(1+K)`.
+**Keep the `+ PACING_GAP`**: dropping it gives 228.714 ms, **71 µs LOW — the UNSAFE direction** (it
+under-reports a widened admitted region). Both memos shipped that slip first time round; verify a closed form
+in **exact rationals**, never floats, before trusting it to sanity-check someone's grid search.
 
 **Why this one matters more than a normal arithmetic slip:** the fix under review EXISTED to eliminate exactly
 this error class (a guard that doesn't bound the quantity it claims to). Committing it one level down inside

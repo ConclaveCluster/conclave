@@ -11,10 +11,17 @@ starvation ceilings alongside it is CORRECT: comparability alone is UNBOUNDED (i
 MEASURED quantity (`T_B`), the disturbance can inflate the very expectation the guard calibrates against — each 1 ms
 of B-excess buys 2.5 ms of extra skew allowance. So the worst admitted pair is NOT the ceiling evaluated at a
 NOMINAL `T_B`. It must be found by optimising over the JOINT region (`T_A ≤ ceiling` ∧ `skew ≤ K·expected`):
-  worst skew = (K/(K+1)) · (ceiling − paced_B) = **228.8 ms** at `T_A`=720 / `T_B`=491 — NOT the 150.7 ms the
-  nominal point implies. The first-pass fix over-claimed a "2.1× margin" this way — *the very error class DEBT-6
-  exists to fix, committed one level down.* Now pinned by a grid-search assertion (verified to bite: widening the
-  ceiling to 2.2× ⇒ it catches a 343 ms worst skew, matching the formula to the ms).
+  worst skew = **(K/(K+1)) · (ceiling − paced_B + PACING_GAP)** = **228.786 ms** at `T_A`=720 / `T_B`=491.214 —
+  NOT the 150.7 ms the nominal point implies. The first-pass fix over-claimed a "2.1× margin" this way — *the very
+  error class DEBT-6 exists to fix, committed one level down.* Now pinned by a grid-search assertion (verified to
+  bite: widening the ceiling to 2.2× ⇒ it catches a 343 ms worst skew, matching the formula to the ms).
+
+  **DO NOT DROP THE `+ PACING_GAP`.** The crossing is `ceiling − T_B = K·(T_B − paced_B + gap)`, so
+  `T_B* = (ceiling + K·(paced_B − gap))/(1+K)`. Omitting the gap yields 228.714 ms — **71 µs LOW, i.e. wrong in
+  the UNSAFE direction** (it under-reports a widened admitted region). This memo carried that slip in its first
+  version and the Step-4 seat caught it: a closed form in a memory file is exactly what the next seat will use to
+  sanity-check someone's grid search, so a lesson whose thesis is *"a small slip in a load-bearing formula is how
+  the over-claim got in"* must not itself carry one. Verify in exact rationals, not floats.
 
 **THE BOX'S CADENCE COEFFICIENT (dev macOS, measured live, n=6 isolated — reuse this, don't re-derive):** solve the
 two-window system `399.9·r_i + 120.2·r_w = reads_A` / `399.8·r_i + 50.6·r_w = reads_B` ⇒ **r_idle = 2.69 reads/ms,
