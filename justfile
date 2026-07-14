@@ -15,6 +15,20 @@ check:
 test: check
     cargo test --all
 
+# THE BULLSHIT GUARDRAILS (CLAUDE.md §"The bullshit guardrails"). The executable half of
+# the measurement-integrity rules — the ones that fire by themselves instead of being
+# remembered. Repo-wide, fast, and a subset of `just test` (so `ci` already covers them);
+# this recipe is the one-command "find my bullshit" for use mid-work, before a full run.
+#   * evidence_transcripts — every [E:] citation resolves; every absence claim has a
+#     positive control; every transcript records its command + exit; no swallowed stderr
+#     on an evidence line (rule 8 / FF3).
+#   * shell_invocations   — every flag a committed script (justfile, scripts/, deploy/)
+#     passes a project binary is EXECUTED against the real parser (rule 2).
+#   * guard_registry      — every must-survive test named in the guard registry still
+#     exists (rule 1b: deleting a safeguard shows up as a deleted row).
+guardrails:
+    cargo test --test evidence_transcripts --test shell_invocations --test guard_registry
+
 # end-of-slice (pre-commit ONLY): tests + the drift gate.
 # The gate runs for real: it builds and invokes `drift-gate` on each committed floor
 # baseline (a real `floor --probe <p>` run, not a test fixture). The ring (S0.1, AC2),

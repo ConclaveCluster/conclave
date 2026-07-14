@@ -233,6 +233,35 @@ L3.C.**
    ratified cell. *"The plan says X"* and *"the code does X"* are **two different facts** — until something
    checks them against each other, only one of them is true.
 
+### The bullshit guardrails — `just guardrails` (the executable half of these rules)
+
+**The rules that HOLD are the ones a compiler or `cargo test` enforces; every rule that binds the operator
+rather than the artifact stayed an exhortation and got violated again — rule 1 four more times by its own
+author.** So the load-bearing ones are now MECHANISMS that fire by themselves. Run **`just guardrails`** (a
+fast, repo-wide subset already inside `just test`/`just ci`) — it is the one-command *"find my bullshit"*:
+
+- **`bench/tests/shell_invocations.rs`** (rule 2) — the flags a committed script (**the `justfile`,
+  `scripts/`, `deploy/`**) passes a project binary are **executed against the real parser**; a flag that does
+  not exist fails here, offline, not on a paid cluster or in a broken `just` recipe. Covers `drift-gate`,
+  `l3c-verify`, `l3c-hostfacts`, and — via prefix normalization of the `printf '<bin> …'` / `./bin` / `VAR="bin`
+  forms — `floor`, `conclave-node`, `tcp-echo` in the paid runner. *(Honest holes stated in the file:
+  `assemble-baseline` treats unknown `--x` as a positional; `shm-echo` is never flag-invoked; a binary reached
+  only through an unresolved `$VAR` is not extracted.)*
+- **`bench/tests/evidence_transcripts.rs`** (rule 8 / FF3) — every `[E:…]` citation in the governance docs and
+  `deploy/**` resolves to a real transcript in `deploy/l3c/evidence/`; every `[E-ABSENT:…]` cites a positive
+  control; every transcript records its command **and exit status**; no `2>/dev/null`/`|| true` on an evidence
+  line. *(This is what makes the FF3 rule TRUE — it was falsely claimed "enforced in `just test`" in three docs
+  while nothing enforced it.)*
+- **`bench/tests/guard_registry.rs`** (rule 1b) — every must-survive test named in `deploy/l3c/guard-registry.json`
+  still exists; **deleting a safeguard now shows up as a deleted registry row**, a diff a reviewer sees.
+- **M4 measured-demand** (rule 7, in `smoke.sh`/`run-matrix.sh`) — a ratified `demand_millicores` is checked
+  against the LIVE pod-slice measurement before the paid run; the runner refuses if reality is >20% off.
+
+**Deliberately NOT mechanized** (a fake mechanism is worse than an honest exhortation — it manufactures the
+appearance of rigor): rule 1's **claim register** stays an *exhortation, labelled one* — a linter over it is one
+`sed` from compliance. The register's value is that an unbacked `inference` row is *visibly* unbacked to a human
+reviewer; keep it in every design doc, do not fake-automate it.
+
 ## Hard, easy-to-violate invariants
 
 - Standard Rust, `rustfmt`, `clippy -D warnings`, **zero warnings — always.**
