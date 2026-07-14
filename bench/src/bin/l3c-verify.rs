@@ -88,6 +88,20 @@ const IDLE_SPIN: &str = "spin";
 const IDLE_BACKOFF: &str = "backoff";
 const IDLE_NONE: &str = "none";
 
+/// ★ DEBT-10a ★ The largest bracket SLACK, in whole CFS periods, at which a backoff/`open` cell's throttling
+/// disclosure is still trustworthy. ABOVE it the bracket samples sit so far outside the marked window that
+/// the windowed delta is not a measurement of the window at all, so the gate REFUSES the cell rather than
+/// publish a `SLACK-AMBIGUOUS` note (or a refutation) on a bracket that never bracketed the window —
+/// FIND-R2-1's `nr_throttled <= slack_periods` downgrade is only honest while the slack is itself bounded.
+///
+/// At the ratified ≥10 Hz poll cadence a healthy bracket has ≤1-2 periods of slack. Even a collector degraded
+/// to ~1 Hz on each side — the P1-3 self-throttling hazard that inflates `slack_periods` — produces only ~20
+/// periods and still legitimately brackets (which FIND-R2-1 discloses as `SLACK-AMBIGUOUS` and PUBLISHES, and
+/// `l3c_gate_r2_fixes.rs` pins). 100 periods (10 s of total slack at a 100 ms period) sits an order of
+/// magnitude above that yet well below a bracket whose slack rivals the measurement window itself (the
+/// shortest L3.C sweep is 20 s / 200 periods) — such a bracket is bracketing the POD, not the window.
+const SLACK_CAP_PERIODS: u64 = 100;
+
 /// The usage banner, printed on `--help`/`-h` (stdout, exit 0) and beneath a parse error (stderr, exit 1).
 const USAGE: &str = "usage: l3c-verify --cell <artifact.json> --host-facts <cell>.jsonl --window-marks <dir> \
      --expect-cell <name> --expect-pod-uid <uid> --label-sandbox <runc|gvisor> \
@@ -1118,7 +1132,30 @@ fn check_throttling(brackets: &Brackets, label: &Label, refusals: &mut Vec<Refus
             // non-measurement throttling. Downgrade it to SLACK-AMBIGUOUS; window-INTERNAL throttling
             // (beyond the slack) STILL prints the refutation.
             let slack = slack_periods(brackets);
-            if slack.is_some_and(|slack| delta.nr_throttled <= slack) {
+            // ★ DEBT-10a ★ THE SLACK CAP. FIND-R2-1's downgrade (`nr_throttled <= slack_periods` ⇒
+            // SLACK-AMBIGUOUS) is only trustworthy while `slack_periods` is itself bounded: it is UN-CAPPED,
+            // and P1-3 lets a self-throttling collector inflate it without bound, laundering a GENUINE
+            // window-internal refutation into a disclosed note on a bracket that never bracketed the window.
+            // Above the cap the bracket sits so far outside the marks that the whole windowed delta is
+            // untrustworthy — so REFUSE the cell (before the downgrade), rather than publish EITHER a
+            // SLACK-AMBIGUOUS note or a refutation off it. A fabricated D13 non-refutation is exactly as
+            // corrosive as a fabricated one; both replace evidence with a plausible number nothing guards.
+            if slack.is_some_and(|slack| slack > SLACK_CAP_PERIODS) {
+                refusals.push(Refusal::new(
+                    "window-slack",
+                    format!(
+                        "the bracket's total slack is {} CFS period(s), beyond the cap of {SLACK_CAP_PERIODS} \
+                         — its samples sit so far OUTSIDE the marked window that the windowed delta is not a \
+                         measurement of the window at all: this BACKOFF cell's {} throttled period(s) could \
+                         sit anywhere in that slack, so a SLACK-AMBIGUOUS note (or a refutation) here would \
+                         launder an untrustworthy bracket as a disclosed result. A collector that throttles \
+                         (P1-3) inflates this slack without bound; re-run with a collector polling at the \
+                         ratified >=10 Hz so the bracket actually brackets the window",
+                        slack.unwrap_or(0),
+                        delta.nr_throttled
+                    ),
+                ));
+            } else if slack.is_some_and(|slack| delta.nr_throttled <= slack) {
                 notes.push(format!(
                     "NOTE throttling: SLACK-AMBIGUOUS — this BACKOFF cell recorded {} throttled period(s) \
                      across the bracket, but the bracket extends {} CFS period(s) BEYOND the marked window \

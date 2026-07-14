@@ -54,7 +54,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +69,22 @@ const CONTAINERD_TASKS: &str = "run/containerd/io.containerd.runtime.v2.task/k8s
 
 /// The cgroup-v2 mount (relative to the host root) the pod slice is searched under.
 const CGROUP_ROOT: &str = "sys/fs/cgroup";
+
+/// The top-level cgroup slice EVERY Kubernetes pod lives under (relative to [`CGROUP_ROOT`]). The pod-slice
+/// search is ROOTED HERE, not at the cgroup root: every QoS leaf (`kubepods-pod…`,
+/// `kubepods-burstable-pod…`, `kubepods-besteffort-pod…`) sits beneath it, so descending `system.slice` /
+/// `user.slice` (which hold no pod leaves) only walks ~200-500 unrelated dirs per FAILURE tick — the P1-3
+/// self-inflicted throttle on the very node whose p99.9 we measure — AND can match a same-named pod-slice
+/// leaf placed OUTSIDE `kubepods.slice`, an ambiguity that refuses a good cell (DEBT-10b).
+const KUBEPODS_SLICE: &str = "kubepods.slice";
+
+/// How long a pod-slice lookup FAILURE is negatively cached before the cgroup tree is re-walked (DEBT-10b).
+///
+/// The collector polls at ≥10 Hz; re-searching a MISSING slice on every tick is P1-3's self-inflicted
+/// throttle (a full cgroup-tree walk at 20 Hz ≈ 2.4× the 100 mCPU budget). A steady-state miss therefore
+/// costs at most ONE walk per second, not twenty. The TTL is bounded — NOT a permanent mask — so a slice
+/// that later APPEARS (a pod enumerated before its cgroup is created) is still found within one second.
+const NEG_CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// The kubelet's per-container log directory (relative to the host root):
 /// `<ns>_<pod>_<uid>/<container>/<attempt>.log`. The ATTEMPT INDEX is `restart_count` — host-sourced,
@@ -681,8 +697,13 @@ struct IdentityLatch {
 ///  * the parsed OCI ANNOTATIONS are cached per task directory. A containerd task's `config.json` is
 ///    immutable, and re-parsing ~60 of them 20 times a second is ~1200 JSON parses per second of pure
 ///    self-inflicted load.
-///  * the resolved cgroup PATHS are cached per pod, so a steady-state poll is a handful of `read` calls
-///    rather than a filesystem walk.
+///  * the resolved cgroup PATHS are cached per pod — and so is a LOOKUP FAILURE, negatively, with a
+///    timestamp — so a steady-state poll is a handful of `read` calls rather than a filesystem walk WHETHER
+///    the pod slice is present OR absent. A miss is re-searched at most once per [`NEG_CACHE_TTL`]; without
+///    the negative cache a FAILURE tick re-walked `/sys/fs/cgroup` to depth 6 every poll (P1-3: ~200-250 mc
+///    at 20 Hz ⇒ the instrument throttles and misses samples), and P0-1 put every `cpu: max` cell on that
+///    path permanently. Rooting the search at [`KUBEPODS_SLICE`] shrinks even a live search off the
+///    unrelated `system.slice` / `user.slice` subtrees (DEBT-10b).
 ///  * the identity LATCH is write-once, so the answer cannot silently downgrade at teardown.
 ///
 /// **A collector that throttles MISSES SAMPLES, and a missed sample is a missing bracket** — the gate then
@@ -719,6 +740,13 @@ pub struct Collector {
     /// slightly stale reading feeds only the DISCLOSED cross-check, never a gated verdict. A runsc pod
     /// (absent by construction, never Present) has no latch and keeps its honest fact.
     container_cgroup_latches: BTreeMap<String, CgroupSample>,
+    /// Negatively-cached pod-slice lookup FAILURES, by pod UID: WHEN the search last missed and the detail
+    /// it missed with (DEBT-10b). A pod enumerated before its cgroup slice is created (or, under P0-1's old
+    /// bug, permanently) would otherwise re-walk the whole cgroup tree on EVERY failure tick — P1-3's
+    /// self-inflicted throttle. A cached miss is re-served WITHOUT a walk until [`NEG_CACHE_TTL`] elapses,
+    /// then re-searched — a bounded TTL, so a slice that later appears is still found, never permanently
+    /// masked. Cleared the moment the slice is found (`pod_slices` takes over the steady-state fast path).
+    pod_slice_misses: BTreeMap<String, (Instant, String)>,
 }
 
 impl Collector {
@@ -733,6 +761,7 @@ impl Collector {
             latches: BTreeMap::new(),
             container_latches: BTreeMap::new(),
             container_cgroup_latches: BTreeMap::new(),
+            pod_slice_misses: BTreeMap::new(),
         }
     }
 
@@ -816,16 +845,32 @@ impl Collector {
                 .collect();
             pod_containers.sort();
             pod_containers.dedup();
-            // TEARDOWN LATCH (P0-2): remember the last non-empty container set, and restore it on a poll
-            // that finds the app task dir already reaped (empty) — otherwise `restart_count` (read from the
-            // SURVIVING kubelet log dir, keyed on the container name) and `container_cgroup` fall to a hard
-            // refusal, and a bracket landing on that post-teardown poll refuses a perfectly good cell.
+            // TEARDOWN LATCH (P0-2): remember the container set and restore it on a poll that finds the app
+            // task dir already reaped (empty) — otherwise `restart_count` (read from the SURVIVING kubelet
+            // log dir, keyed on the container name) and `container_cgroup` fall to a hard refusal, and a
+            // bracket landing on that post-teardown poll refuses a perfectly good cell.
+            //
+            // ★ DEBT-10c ★ UNION the latch, never REPLACE it. A one-at-a-time reap `[driver, node] ->
+            // [node] -> []` would otherwise OVERWRITE the latch to the surviving `{node}` on the `[node]`
+            // poll, so when the set empties and is restored the driver is FORGOTTEN and its restart
+            // undercounted to 0. The latch is the HIGH-WATER-MARK set of every container ever seen — the
+            // right subject for `restart_count`, whose contract is the MAXIMUM attempt index over ALL of the
+            // pod's containers (the pod slice is POD-scoped, so every container's dead attempt burned CPU
+            // inside its counters). The reported set is that union, so a partial-teardown poll counts the
+            // reaped driver's restart too — never only the transient live subset.
             if pod_containers.is_empty() {
                 if let Some(latched) = self.container_latches.get(pod_uid) {
                     pod_containers = latched.clone();
                 }
             } else {
-                self.container_latches.insert(pod_uid.clone(), pod_containers.clone());
+                let latch = self.container_latches.entry(pod_uid.clone()).or_default();
+                for container in &pod_containers {
+                    if !latch.contains(container) {
+                        latch.push(container.clone());
+                    }
+                }
+                latch.sort();
+                pod_containers = latch.clone();
             }
             pods.push(PodTask {
                 pod_name: pod_name.clone(),
@@ -890,13 +935,31 @@ impl Collector {
         let path = match cached {
             Some(path) => path,
             None => {
-                let root = self.root.join(CGROUP_ROOT);
+                // NEGATIVE CACHE (DEBT-10b): a recent MISS is re-served without re-walking the cgroup tree —
+                // re-walking on every failure tick is P1-3's self-inflicted throttle. Re-search only once the
+                // TTL has elapsed, so a slice that later APPEARS is still found (a bounded mask, never a
+                // permanent one). A steady-state failure tick therefore performs NO directory walk.
+                if let Some((missed_at, detail)) = self.pod_slice_misses.get(&pod.pod_uid)
+                    && missed_at.elapsed() < NEG_CACHE_TTL
+                {
+                    return Fact::LookupFailed { detail: detail.clone() };
+                }
+                // ROOTED at `.../kubepods.slice` (DEBT-10b), never the cgroup root: `system.slice` /
+                // `user.slice` hold no pod leaves, so descending them only walks unrelated dirs (P1-3) and
+                // can match a same-named decoy leaf outside kubepods.slice (an ambiguity that refuses a good
+                // cell). Every QoS leaf lives beneath this root.
+                let root = self.root.join(CGROUP_ROOT).join(KUBEPODS_SLICE);
                 match find_unique_pod_slice(&root, &leaf_suffix) {
                     Ok(path) => {
+                        self.pod_slice_misses.remove(&pod.pod_uid);
                         self.pod_slices.insert(pod.pod_uid.clone(), path.clone());
                         path
                     }
-                    Err(detail) => return Fact::LookupFailed { detail },
+                    Err(detail) => {
+                        self.pod_slice_misses
+                            .insert(pod.pod_uid.clone(), (Instant::now(), detail.clone()));
+                        return Fact::LookupFailed { detail };
+                    }
                 }
             }
         };
@@ -917,14 +980,21 @@ impl Collector {
                     .insert(pod.pod_uid.clone(), sample.clone());
                 Fact::Present(sample)
             }
-            // Teardown: the container's task dir / cgroup scope was reaped after the window. If this pod's
-            // container cgroup was ever Present, emit the LATCHED value — the location is stable, and a
-            // bracket on a post-teardown poll must not refuse a good cell. A pod whose container cgroup was
-            // NEVER Present (runsc — absent by construction) has no latch and keeps its honest fact.
-            other => match self.container_cgroup_latches.get(&pod.pod_uid) {
+            // TEARDOWN ONLY (DEBT-10c): the scope was REAPED after the window — `find_unique_scope` returned
+            // `Ok(None)` ⇒ `AbsentByConstruction`. If this pod's container cgroup was ever Present, emit the
+            // LATCHED value: the location is stable, and a bracket on a post-teardown poll must not refuse a
+            // good runc cell. A pod whose container cgroup was NEVER Present (runsc — absent by construction)
+            // has no latch and keeps its honest fact.
+            Fact::AbsentByConstruction { why } => match self.container_cgroup_latches.get(&pod.pod_uid) {
                 Some(latched) => Fact::Present(latched.clone()),
-                None => other,
+                None => Fact::AbsentByConstruction { why },
             },
+            // A READ FAILURE (EACCES/EIO — the scope is PRESENT but its `cpu.stat` is unreadable) is NOT a
+            // teardown, and must NEVER be masked by a stale latched `Present`: it fails CLOSED and reaches the
+            // gate, which refuses a container cgroup the collector could not read. The old latch emitted on
+            // ANY `!Present`, so a mid-run read failure read as a stale `Present` — weakening that guard
+            // (DEBT-10c). `LookupFailed` now passes straight through.
+            failed @ Fact::LookupFailed { .. } => failed,
         }
     }
 
