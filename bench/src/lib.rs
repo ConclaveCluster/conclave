@@ -9,7 +9,10 @@
 //! prior layer's baseline and fails on D4 drift — lives in [`drift`]. L3.C adds the
 //! authenticity half of the same discipline ([`env`]): the environment facts a run reads
 //! FROM THE KERNEL, so a number can prove where it ran and the `l3c-verify` gate can refuse
-//! a cell whose measurement contradicts its label.
+//! a cell whose measurement contradicts its label. The facts read from OUTSIDE the sandbox
+//! — the ones a gVisor cell cannot fabricate about itself — live in [`hostfacts`], the type
+//! the `l3c-hostfacts` collector emits and the `l3c-verify` gate consumes: **one type, two
+//! binaries, so the compiler owns the seam that produced a P0 in two consecutive rounds.**
 //!
 //! The L1 commit-latch framing ring lifted into `conclave-core` at L2 (its first runtime
 //! consumer); the framed + log/apply floor probes ([`probes::framed`], [`probes::log_apply`])
@@ -19,4 +22,5 @@ pub mod drift;
 pub mod env;
 pub mod fmt;
 pub mod harness;
+pub mod hostfacts;
 pub mod probes;

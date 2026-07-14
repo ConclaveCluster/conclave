@@ -3,7 +3,7 @@
   "metric": "node-cadence-idle",
   "valid": true,
   "invalid_reason": null,
-  "idle": "spin",
+  "idle": "backoff",
   "requested_duration_secs": 20,
   "wall_ns": 20000481233,
   "clock_reads": 53800,
@@ -13,7 +13,7 @@
   "cycle_cost_ns": 363,
   "provenance": {
     "harness": "conclave-bench floor node-cadence idle duty-loop probe",
-    "environment": "L3.C eks c7g.xlarge runc cpu=0.5 idle=spin / linux aarch64",
+    "environment": "L3.C eks c7g.xlarge runc cpu=0.5 idle=backoff / linux aarch64",
     "run": "l3c-fixture-cadence-unthrottled",
     "env_facts": {
       "cpu_max": "50000 100000",

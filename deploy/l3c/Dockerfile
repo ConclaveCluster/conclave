@@ -46,6 +46,17 @@ COPY --from=builder /build/target/release/l3c-verify     /usr/local/bin/l3c-veri
 # P0-7 (Step-4.7 cloud seat): the `tcp` probe SPAWNS `tcp-echo` — `resolve_echo_binary()` looks for it NEXT TO
 # current_exe(). Absent, it fails CLOSED at construction and every tcp cell dies. It is not optional.
 COPY --from=builder /build/target/release/tcp-echo       /usr/local/bin/tcp-echo
+# D1 — THE COLLECTOR IS A RUST BINARY THAT SHARES THE GATE'S TYPES. It emits the same `HostFacts` that
+# `l3c-verify` (right above it, same image, same crate) deserializes, so a schema drift between producer and
+# consumer is a COMPILE ERROR rather than a P0 found on a paid-for cluster. It replaces 160 lines of bash+jq in
+# `hostfacts-collector.yaml` — a producer written in a language in which `absent`, `null`, `""` and `0` are the
+# same thing, which is the one distinction the whole gate rests on.
+COPY --from=builder /build/target/release/l3c-hostfacts  /usr/local/bin/l3c-hostfacts
+
+# FF1 — the positive-control preamble, SHIPPED, because the collector EXECUTES it before producing evidence
+# (`bash /usr/local/lib/l3c/probe.sh authenticate-host /host/sys/fs/cgroup`). A preamble that lives only in the
+# repo is a preamble the instrument never runs.
+COPY deploy/l3c/lib/probe.sh /usr/local/lib/l3c/probe.sh
 
 # The durable-write probe scratches on /var/tmp (the S0.3 lesson: /tmp is tmpfs on AL2023 ⇒ fdatasync is a
 # no-op ⇒ a RAM number mislabelled "EBS"). Not used by the L3.C probe set, but keep the invariant intact.

@@ -74,9 +74,10 @@ struct CpuStatCounters {
     /// Total microseconds of CPU the kernel has charged the cgroup over its lifetime — the second
     /// witness's raw input (only its DELTA is ever published).
     ///
-    /// `Option`, unlike its three siblings, and the asymmetry is the whole point: **absent is not zero.**
-    /// See [`CpuStatDelta::usage_usec`] — defaulting this to `0` would let a `cpu.stat` that does not
-    /// expose it manufacture the campaign's headline finding.
+    /// `Option`, unlike its three siblings, and the asymmetry is NOT a claim that the siblings' `0` is
+    /// safe (see [`parse_cpu_stat`] — that rationale is RETRACTED). It is that **absent is not zero**, and
+    /// this one is a NUMERATOR: defaulting it to `0` would let a `cpu.stat` that does not expose it
+    /// manufacture the campaign's headline finding. See [`CpuStatDelta::usage_usec`].
     usage_usec: Option<u64>,
 }
 
@@ -164,15 +165,28 @@ fn read_trimmed(path: &Path) -> Option<String> {
 /// Parse the `key value` lines of `cpu.stat`, keeping the FOUR counters we consume: the three throttling
 /// counters and `usage_usec`.
 ///
-/// The three THROTTLING counters default to `0` when absent, and that is safe for a precise reason: they
-/// are the authenticity gate's EVIDENCE, and a zeroed counter can only ever make the gate STRICTER (a
-/// spin-under-quota cell that cannot show the quota biting is REFUSED), never looser.
+/// # ★ RETRACTED: *"a zeroed throttling counter can only ever make the gate STRICTER."* ★
 ///
-/// **`usage_usec` does NOT get that treatment**, and the same rationale does not extend to it. It is not
-/// gate evidence — it is the second witness's NUMERATOR — so a zero there does not tighten anything, it
-/// FABRICATES: `cpu_cycle_cost_ns = 0` and an identity residual of 100% of the window, which the
-/// disclosure instructs the operator to read as a sandbox burning CPU on our behalf. Absence is therefore
-/// recorded as absence (`None`), and the witness is `null` rather than wrong.
+/// That claim used to justify letting the three throttling counters fall back to `0` when `cpu.stat` does
+/// not expose them. **It is FALSE**, and a false rationale is worse than no check: the team then trusts a
+/// guarantee it does not have. It holds ONLY for the `expect=yes` arm of the authenticity gate:
+///  * `expect=no` (the unthrottled CONTROL) — a zeroed counter reads as *"it did not throttle"*, and the
+///    control **PASSES on fabricated evidence**;
+///  * `expect=open` (every backoff cell — D13's question) — it reads as *"the outcome D13 predicts"*, and
+///    the cell **PUBLISHES**.
+///
+/// **These counters are no longer the gate's evidence at all**, which is the only reason a `0` here is
+/// tolerable. `floor` reads `/sys/fs/cgroup` from INSIDE the container — under gVisor, the sandbox's own
+/// virtualized cgroupfs — so what this function produces is the DISCLOSED CROSS-CHECK: the sandbox's account
+/// of itself. The facts the gate gates on are read OUTSIDE the sandbox by `l3c-hostfacts`, where a `cpu.stat`
+/// missing ANY of the four counters is a `LookupFailed` and the gate REFUSES the cell
+/// ([`crate::hostfacts`]). A missing counter is not a zero counter, and only the type system can hold that
+/// line.
+///
+/// `usage_usec` stays an `Option` even here, because it is the second witness's NUMERATOR: a zero there does
+/// not merely fail to tighten anything, it FABRICATES — `cpu_cycle_cost_ns = 0` and an identity residual of
+/// 100 % of the window, which the disclosure instructs the operator to read as a sandbox burning CPU on our
+/// behalf.
 fn parse_cpu_stat(text: &str) -> CpuStatCounters {
     let mut counters = CpuStatCounters::default();
     for line in text.lines() {

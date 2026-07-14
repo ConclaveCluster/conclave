@@ -72,3 +72,8 @@ infra/terraform.tfstate.backup
 
 # Session runtime lock (transient)
 .claude/scheduled_tasks.lock
+
+# L3.C run artifacts (generated per campaign; PREFLIGHT-OK is checked against HEAD+$IMAGE at run time,
+# never trusted from git). Evidence transcripts live in deploy/l3c/evidence/ and ARE committed.
+deploy/l3c/smoke-results/
+deploy/l3c/matrix-results/

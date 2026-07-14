@@ -1,32 +1,36 @@
-# L3.C (SPEC §8 D16) — ONE measured cell, SINGLE-CONTAINER shape. Rendered per-cell by `run-matrix.sh`.
+# L3.C (SPEC §8 D16) — THE SUBJECT POD. One container: the cell's quota, the runtime under test.
+# Rendered per EXECUTION by `run-matrix.sh` (never applied by hand).
 #
-# For the probes that run IN-PROCESS (`ring`, `framed`, `log`, `cadence`) or that spawn their peer INSIDE
-# this container (`tcp` → `tcp-echo`). The driver IS the subject, so the cell's quota goes on the ONE
-# container that holds it. Contrast `pod-session.yaml`, where the subject is a SEPARATE process and the
-# two-container split is what keeps the instrument out of the subject's cgroup (the M1 fix).
+# Used by:
+#   * every SINGLE-POD probe (`ring`, `framed`, `tcp`, `log`, `cadence`) — the driver IS the subject; and
+#   * the SUBJECT half of BOTH two-pod geometries:
+#       - `session` two-pod   ⇒ this pod runs `conclave-node --connect <driver-ip>:7777` (the driver pod
+#                               holds the busy-spinning pacer, so NOTHING of the instrument is inside this
+#                               cgroup — CLAUDE.md rule 4);
+#       - `tcp-pod2pod`       ⇒ this pod runs `floor --probe tcp --peer <peer-ip>:7777` — it CONNECTS OUT,
+#                               because the FLOOR ITSELF is the measured process; the PEER pod runs
+#                               `tcp-echo --listen $(POD_IP):7777` and this subject connects to it.
 #
-# ================ DISCLOSED CONTAMINATION — read this before trusting a tight-quota cell ================
-# The harness pacer BUSY-SPINS (`bench/src/harness.rs:162`). In this shape the driver and the measured work
-# share ONE cgroup, so under a tight quota the pacer's spin competes with the very thing being measured.
-# That is M1, and here it is UNAVOIDABLE (an in-process probe has no separate process to isolate). It is
-# therefore **DISCLOSED, not hidden** — PLAN calls these "disclosed single-container DELTA cells". The CLEAN
-# instrument for the same questions is the two-container `session` cell:
-#   * D13 (spin vs park under a quota)      → `session` is the PRIMARY instrument. These cells are a delta.
-#   * hypothesis (b) (gVisor netstack cost) → `session` carries the clean syscall-bound evidence; `log` is
-#                                             the ZERO-SYSCALL control that attributes the cost (if `log`
-#                                             inflates too, the cost is Sentry/Go-runtime, NOT netstack).
-# **`cadence` is the ONE exception and is CLEAN**: it runs no rate sweep, so there is no pacer, so nothing
-# competes with the duty loop. That is precisely why DEBT-7's `cycle_cost` is measured by its own cell rather
-# than piggybacked on another — the number would otherwise be manufactured by the instrument beside it.
-# ========================================================================================================
+# ================ DISCLOSED CONTAMINATION — read this before trusting a tight-quota IN-PROCESS cell =======
+# The harness pacer BUSY-SPINS (`bench/src/harness.rs:162`). For `ring`/`framed`/`tcp`/`log` the driver and
+# the measured work share ONE cgroup, so under a tight quota the pacer competes with the very thing being
+# measured. That is M1, and for an in-process probe it is UNAVOIDABLE (there is no separate process to
+# isolate). It is therefore **DISCLOSED, not hidden**. M20 accordingly RATIFIED THE DROP of the tight-quota
+# `log` cells: `log` spawns the node duty loop, so its demand is ~2 cores and a ≤1.0 quota throttles the
+# PACER — coordinated omission injected directly into the instrument.
+# **`cadence` is the ONE exception and is CLEAN**: it sweeps no rates, so there is no pacer at all. That is
+# precisely why DEBT-7's `cycle_cost` is measured by its own cell instead of being piggybacked on another.
+# =========================================================================================================
 #
-# Placeholders: __CELL__ __RUNTIME__ __NODE_CPU__ __PROBE__ __IDLE_ARG__ __PROBE_ARGS__ __IMAGE__
+# Placeholders: __CELL__ __RUNTIME_LINE__ __NODE__ __CPU_REQUEST__ __CPU_LIMIT_LINE__ __IMAGE__ __COMMAND__
 apiVersion: v1
 kind: Pod
 metadata:
   name: l3c-__CELL__
   labels:
     conclave/purpose: l3c-cell
+    # The EXECUTION key (cell × replica × run). It is what lets this pod's own peer share the node while
+    # every OTHER cell's pod is refused — see the anti-affinity below.
     conclave/cell: __CELL__
 spec:
   restartPolicy: Never
@@ -34,13 +38,17 @@ spec:
     # P1-11 (Step-4.7 cloud seat): Kubernetes does NOT apply the runtime's default seccomp profile unless the
     # pod asks for it (KEP-2413 `seccompDefault` is opt-in and EKS does not enable it). Docker-the-CLI applies
     # one automatically; Kubernetes does not — the classic trap. Without this, L3.C — the ONE run that could
-    # PROVE D11's "unprivileged, under default seccomp" — would have run with the filter OFF, and the published
-    # container tail would omit a per-syscall BPF cost that production pays on EVERY recv (the session/tcp
-    # probes are syscall-bound; the whole cadence `cycle_cost` IS one non-blocking recv).
+    # PROVE D11's "unprivileged, under default seccomp" — would run with the filter OFF, and the published
+    # container tail would omit a per-syscall BPF cost that production pays on EVERY recv.
     seccompProfile:
       type: RuntimeDefault
-  __RUNTIME__
+  __RUNTIME_LINE__
+  # nodeSelector — NEVER `nodeName`. `nodeName` BYPASSES THE SCHEDULER, and with it the anti-affinity that M9
+  # measured working: a cell would then silently co-schedule beside another cell's leftovers and measure it.
+  # `conclave/role` is kept alongside the hostname so a mis-rendered hostname fails CLOSED (unschedulable)
+  # instead of landing the subject on the system node.
   nodeSelector:
+    kubernetes.io/hostname: __NODE__
     conclave/role: measured
   tolerations:
     - key: conclave/measured
@@ -49,37 +57,63 @@ spec:
       effect: NoSchedule
   affinity:
     podAntiAffinity:
+      # ONE cell per node at a time. The two match expressions are ANDed:
+      #   * any l3c CELL or DRIVER pod …
+      #   * … whose execution key is NOT mine.
+      # So MY OWN peer (same `conclave/cell`) may share the node — it must, it is half the cell — while a
+      # LEAKED DRIVER FROM A PREVIOUS CELL BLOCKS this one (FailedScheduling: visible, fail-closed) instead
+      # of silently busy-spinning a core next to the measurement.
       requiredDuringSchedulingIgnoredDuringExecution:
         - labelSelector:
             matchExpressions:
               - key: conclave/purpose
                 operator: In
-                values: ["l3c-cell"]
+                values: ["l3c-cell", "l3c-driver"]
+              - key: conclave/cell
+                operator: NotIn
+                values: ["__CELL__"]
           topologyKey: kubernetes.io/hostname
   volumes:
-    # P0-6 (Step-4.7 cloud seat): NOT an emptyDir. `kubectl cp` is exec+tar, and you CANNOT exec into a pod
-    # whose containers have all TERMINATED — so an emptyDir artifact in a `Succeeded` pod is UNREACHABLE, and
-    # every `kubectl cp` failed silently behind a `|| true`. A hostPath is readable afterwards via the
-    # host-facts collector (a DaemonSet, permanently Running) which mounts the same directory.
+    # P0-6: NOT an emptyDir. `kubectl cp`/`exec` is exec+tar and CANNOT exec into a pod whose containers have
+    # all TERMINATED — so an emptyDir artifact in a `Succeeded` pod is UNREACHABLE. A hostPath is readable
+    # afterwards through the host-facts collector (a DaemonSet, permanently Running) which mounts the same
+    # directory — and it is where `floor --mark-window` touches the sweep brackets, whose mtimes the HOST
+    # kernel sets (D3: the delta must bracket the MEASUREMENT WINDOW, never the pod's lifetime).
     - name: out
       hostPath: { path: /var/log/l3c-out, type: DirectoryOrCreate }
   containers:
-    # The SUBJECT and the instrument are the same process here. The quota is on this container, and the
-    # cgroup it creates is what `floor` reads back from the kernel and what the host-side collector
-    # independently confirms.
+    # The container name is `conclave-node` in EVERY template, whatever binary it runs. It is not cosmetic:
+    # the host-side collector locates this container's own cgroup (runc) and its kubelet restart-count log
+    # directory (`/var/log/pods/<ns>_<pod>_<uid>/conclave-node/`) BY THIS NAME.
     - name: conclave-node
       image: __IMAGE__
       command: ["/bin/sh", "-c"]
       args:
         - |
           set -eu
-          floor --probe __PROBE__ __IDLE_ARG__ __PROBE_ARGS__ \
-                --out /out/__CELL__.json \
-                --env-note "L3.C cell=__CELL__ (D16; DISCLOSED, NON-GATING; single-container: driver shares this cgroup)" \
-                --run "__CELL__"
+          __COMMAND__
+      env:
+        # The downward API. `$(POD_IP)` in a command/arg is expanded BY THE KUBELET (not by the shell), and
+        # it is how `floor --listen-addr` binds THIS POD's IP rather than 0.0.0.0 — the §7 posture stays as
+        # tight as a pod allows. If the var were ever undefined the shell would try to RUN `POD_IP` and the
+        # cell would die loudly, which is the correct direction to fail.
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
       resources:
-        requests: { cpu: "__NODE_CPU__", memory: "1Gi" }
-        limits:   { cpu: "__NODE_CPU__", memory: "1Gi" }
+        requests:
+          cpu: "__CPU_REQUEST__"
+          memory: "1Gi"
+        limits:
+          # EMPTY for a `cpu: max` cell — there is no way to express "no CFS quota" in a Guaranteed pod, so
+          # an unquota'd cell is Burstable BY CONSTRUCTION and its slice lives under kubepods-burstable.slice.
+          # MEASURED (docker, linux/arm64): an unquota'd cgroup reports `cpu.max = max 100000`,
+          # `nr_periods = 0`, `nr_throttled = 0` and a FULL `usage_usec` — which is exactly what DEBT-7's
+          # coefficient needs (unquota'd, CPU-derived), and why D4's `nr_periods == 0 ⇒ REFUSE` tooth must be
+          # conditioned on a quota being ATTACHED.
+          __CPU_LIMIT_LINE__
+          memory: "1Gi"
       volumeMounts:
         - name: out
           mountPath: /out

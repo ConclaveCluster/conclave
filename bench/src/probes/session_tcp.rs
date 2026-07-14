@@ -18,13 +18,21 @@
 //! the SESSION_CONNECT handshake. The child connects back and runs the REAL `SessionNode` over the
 //! stream (identity apply, BusySpin idle — a parked node would inflate the round-trip tail).
 //!
-//! # The EXTERNAL-NODE mode ([`SessionTcpListener`], L3.C M1)
+//! # The EXTERNAL-NODE mode ([`SessionTcpListener`], L3.C M1 → D7)
 //!
-//! Spawning a child is impossible ACROSS A CONTAINER BOUNDARY — and the L3.C two-container pod is
-//! precisely what stops the busy-spinning driver from burning the node's CFS quota and manufacturing a
-//! false refutation of D13. So the driver can instead bind a KNOWN port, ANNOUNCE it, and await a node
-//! that the pod started: same handshake, same measured round-trip, no child. The SPAWN path stays the
-//! DEFAULT and is byte-identical — the committed `session-tcp-rt` baseline is recorded through it.
+//! Spawning a child is impossible ACROSS A CONTAINER BOUNDARY — and separating the busy-spinning DRIVER
+//! from the quota'd NODE is precisely what stops the pacer from burning the node's CFS budget and
+//! manufacturing a false refutation of D13. So the driver can instead bind a KNOWN address, ANNOUNCE it,
+//! and await a node that somebody else started: same handshake, same measured round-trip, no child. The
+//! SPAWN path stays the DEFAULT and is byte-identical — the committed `session-tcp-rt` baseline is
+//! recorded through it.
+//!
+//! **M9 then killed the TWO-CONTAINER version of that fix under gVisor** (measured, not read): a driver
+//! and a node in one runsc pod land in ONE *unlimited* sandbox scope under ONE shared pod quota, so the
+//! separation does not exist there at all. The session cells therefore become TWO PODS (D7) — which means
+//! the driver must bind a routable address (`--listen-addr`, the downward API's `status.podIP`), and the
+//! round-trip crosses a CNI/veth hop. That is a DIFFERENT PHYSICAL PATH, so it is a different metric
+//! ([`SESSION_POD2POD_METRIC`]), derived from the bind address and not from anything an operator types.
 //!
 //! # Anti-phantom contract (three axes a same-process/stub fake cannot satisfy)
 //!
@@ -44,7 +52,7 @@
 //! frame buffers, a `Copy` seq/counter).
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -58,8 +66,35 @@ use conclave_core::session::{
 
 use crate::harness::{Probe, ProbeError, samples_for_rate};
 
-/// The metric id this probe records under — the artifact `metric` and the drift baseline filename stem.
+/// The metric id the LOOPBACK session layer records under — the artifact `metric` and the drift baseline
+/// filename stem. **The committed `bench/baselines/session-tcp-rt.json` is this id**, and the differ KEYS
+/// ON `metric`.
 pub const SESSION_TCP_METRIC: &str = "session-tcp-rt";
+
+/// The metric id the TWO-POD session layer records under (design D7).
+///
+/// **A pod-to-pod path must NEVER be recorded under the committed loopback baseline's id.** The differ
+/// keys on `metric`, so a `session-pod2pod-rt` curve wearing the `session-tcp-rt` name would be diffed
+/// against a baseline measured over a different physical path (loopback, no CNI/veth hop) and the ~10–30 µs
+/// the hop costs would be published as a REGRESSION of the layer — or, worse, silently absorbed into the
+/// D10 ruler on the next recording.
+pub const SESSION_POD2POD_METRIC: &str = "session-pod2pod-rt";
+
+/// Which metric a session sweep records under, **DERIVED FROM THE PHYSICAL PATH the packets take** — never
+/// from a flag the operator could forget or mistype.
+///
+/// A driver bound to a LOOPBACK address can only be reached from its own network namespace (its own pod),
+/// so the measured round-trip is the loopback path the committed baseline was recorded over. A driver bound
+/// to its POD IP is reachable from another pod, so the round-trip crosses the CNI/veth hop — a different
+/// path, and therefore a different metric. The geometry decides the id, so recording a pod-to-pod number
+/// under the loopback baseline's name is not something an operator can do by forgetting a flag.
+pub fn session_metric_for(bind_addr: IpAddr) -> &'static str {
+    if bind_addr.is_loopback() {
+        SESSION_TCP_METRIC
+    } else {
+        SESSION_POD2POD_METRIC
+    }
+}
 
 /// The node's constant token — the D15 closed default (design §2). The driver presents EXACTLY these
 /// bytes in the `SESSION_CONNECT` handshake; the `conclave-node` child injects the SAME token into its
@@ -159,6 +194,11 @@ pub struct SessionTcpProbe {
     /// ([`SessionTcpListener`]), where the node is a process in another CONTAINER that this driver did
     /// not spawn and must not reap.
     child: Option<Child>,
+    /// The metric this probe's curve is recorded under — [`SESSION_TCP_METRIC`] for every loopback
+    /// topology (the spawn path and a same-pod listener), [`SESSION_POD2POD_METRIC`] when the driver bound
+    /// a routable pod IP and the node reached it across the CNI. DERIVED from the bind address
+    /// ([`session_metric_for`]), never chosen.
+    metric: &'static str,
 }
 
 impl SessionTcpProbe {
@@ -248,7 +288,9 @@ impl SessionTcpProbe {
             return Err(error);
         }
 
-        Self::handshake_over(stream, Some(child))
+        // The spawn path binds `127.0.0.1` and is therefore ALWAYS the loopback metric — the topology the
+        // committed `session-tcp-rt` baseline was recorded through, byte-identical.
+        Self::handshake_over(stream, Some(child), SESSION_TCP_METRIC)
     }
 
     /// Finish construction over an accepted, configured `stream`: assemble the probe (owning `child` in
@@ -257,7 +299,7 @@ impl SessionTcpProbe {
     /// (proving the fail-closed auth admitted the token, and refusing to measure a node that never
     /// opened a session). Shared by BOTH modes, so the external node crosses the identical handshake the
     /// committed baseline was recorded through.
-    fn handshake_over(stream: TcpStream, child: Option<Child>) -> io::Result<SessionTcpProbe> {
+    fn handshake_over(stream: TcpStream, child: Option<Child>, metric: &'static str) -> io::Result<SessionTcpProbe> {
         let mut probe = SessionTcpProbe {
             stream,
             session_id: 0,
@@ -266,6 +308,7 @@ impl SessionTcpProbe {
             command_buf: [0u8; SESSION_COMMAND_FRAME_LEN],
             response_buf: [0u8; SESSION_RESPONSE_FRAME_LEN],
             child,
+            metric,
         };
         // Drop reaps any child, so an error here never leaks a process.
         probe.session_id = probe.handshake()?;
@@ -311,7 +354,7 @@ impl SessionTcpProbe {
 
 impl Probe for SessionTcpProbe {
     fn metric(&self) -> &str {
-        SESSION_TCP_METRIC
+        self.metric
     }
 
     fn round_trip(&mut self) -> Result<(), ProbeError> {
@@ -403,19 +446,51 @@ pub struct SessionTcpListener {
     listener: TcpListener,
     /// The address it actually bound (an ephemeral `port 0` resolves here, not at the caller).
     local_addr: SocketAddr,
+    /// The metric a sweep through this listener records under — DERIVED from the bound address.
+    metric: &'static str,
 }
 
+/// The DEFAULT address the driver's external-node listener binds: loopback. Absent `--listen-addr`, the
+/// `session` probe is byte-identical to the topology the committed `session-tcp-rt` baseline was recorded
+/// through.
+pub const DEFAULT_LISTEN_ADDR: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
 impl SessionTcpListener {
-    /// Bind the driver's listener on loopback at `port` (`0` ⇒ an ephemeral port, which
+    /// Bind the driver's listener at `addr:port` (`0` ⇒ an ephemeral port, which
     /// [`local_addr`](SessionTcpListener::local_addr) then reports).
     ///
-    /// LOOPBACK, never a wildcard bind: the L3.C pod's two containers share a network namespace, so
-    /// `127.0.0.1` reaches the node container — and the driver never becomes reachable off-host. This
-    /// probe is a MEASUREMENT peer, never a trust boundary (SPEC §7).
-    pub fn bind(port: u16) -> io::Result<SessionTcpListener> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    /// `addr` DEFAULTS to loopback ([`DEFAULT_LISTEN_ADDR`]) at the CLI, and that default is load-bearing:
+    /// the committed `session-tcp-rt` recording path must stay byte-identical.
+    ///
+    /// **It cannot stay loopback-ONLY, and that is D7.** The two-container pod is dead under gVisor (M9:
+    /// a driver and a node in one pod land in ONE unlimited sandbox scope under ONE shared quota, so the
+    /// busy-spinning driver eats the node's budget and the pacer itself throttles — coordinated omission
+    /// injected straight into the instrument). The session cells therefore become TWO PODS, and **a
+    /// cross-pod driver cannot reach a loopback listener**: all 12 of them would die `ECONNREFUSED` after
+    /// the cluster is paid for. So the driver binds its OWN POD IP (the downward API's `status.podIP`).
+    ///
+    /// **The WILDCARD is REFUSED** (`0.0.0.0` / `::`), before any socket is opened: a pod binds the address
+    /// it was given, and "listen on everything" is a strictly wider §7 posture than the geometry needs.
+    /// This probe is a MEASUREMENT peer, never a trust boundary — but the posture stays as tight as a pod
+    /// allows.
+    pub fn bind(addr: IpAddr, port: u16) -> io::Result<SessionTcpListener> {
+        if addr.is_unspecified() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "--listen-addr {addr} is the WILDCARD: the driver must bind the ONE address the node \
+                     will reach it on (its own pod IP, from the downward API `status.podIP`), never every \
+                     address on the host. Refused BEFORE any socket is opened"
+                ),
+            ));
+        }
+        let listener = TcpListener::bind((addr, port))?;
         let local_addr = listener.local_addr()?;
-        Ok(SessionTcpListener { listener, local_addr })
+        Ok(SessionTcpListener {
+            listener,
+            local_addr,
+            metric: session_metric_for(addr),
+        })
     }
 
     /// The address the listener actually bound — what `floor` announces so the external node can find it.
@@ -436,7 +511,7 @@ impl SessionTcpListener {
         let stream = accept_external(&self.listener, listen_timeout)?;
         drop(self.listener);
         configure_stream(&stream, read_timeout)?;
-        SessionTcpProbe::handshake_over(stream, None)
+        SessionTcpProbe::handshake_over(stream, None, self.metric)
     }
 }
 

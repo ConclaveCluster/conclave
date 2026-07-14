@@ -1,0 +1,95 @@
+# L3.C (SPEC §8 D16) — THE OTHER POD of a TWO-POD cell. Always runc. Always Guaranteed at an EXPLICIT limit.
+# Rendered per EXECUTION by `run-matrix.sh` (never applied by hand).
+#
+# ============================ WHY THE TWO-POD GEOMETRY EXISTS AT ALL (M9, measured) =======================
+# Under gVisor the app container has **NO cgroup of its own**: all runsc processes live in ONE *unlimited*
+# sandbox scope, and the POD SLICE is the sole enforcement point. So a driver + node in ONE pod land in ONE
+# unlimited sandbox under ONE shared quota — the driver's busy-spinning pacer would silently eat the node's
+# budget AND the pacer itself would throttle, injecting coordinated omission directly into the instrument.
+# **The two-container M1 fix DOES NOT EXIST under gVisor.** ⇒ the instrument moves to its own POD.
+# =========================================================================================================
+#
+# WHAT THIS POD RUNS (both peers are LISTENERS — read from the binaries, not guessed):
+#   * `session` two-pod — `floor --probe session --listen --listen-addr $(POD_IP)`. It is the PACER, and the
+#     one process that marks the measurement window. The SUBJECT pod runs `conclave-node --connect <ip>:7777`.
+#   * `tcp-pod2pod`     — `tcp-echo --listen $(POD_IP):7777` (the echo). The SUBJECT pod runs
+#     `floor --probe tcp --peer <this-peer-ip>:7777` and connects OUT to it; the FLOOR is the measured process.
+#
+# ★ GUARANTEED AT AN EXPLICIT LIMIT, NOT UNQUOTA'D — and that is not a preference. ★
+# An unquota'd driver has no CPU limit, which makes the pod **Burstable**: its cgroup moves to
+# `kubepods-burstable.slice/`, its `cpu.max` becomes `max`, and its throttling counters go to zero because
+# NO CFS PERIODS ARE COUNTED WITHOUT A QUOTA (measured locally: an unquota'd cgroup reports `nr_periods = 0`).
+# **That deletes the instrument-integrity evidence** — the answer to *"did the PACER itself throttle, and
+# therefore manufacture this curve?"* — which is the one question a two-pod cell exists to be able to answer.
+# The driver's CPU is RATIFIED in `matrix.json` (`driver_cpu`, read by `run-matrix.sh`, asserted by
+# `bench/tests/l3c_matrix_manifest.rs`): **2000m = 2× the pacer's ~1-core demand** (FIND-2-4 — CLAUDE.md rule 4
+# needs 2×, not the 1.5× a first cut used), enough headroom that it should never throttle, and quota'd enough
+# that the host-side collector can PROVE it did not.
+#
+# Placeholders: __CELL__ __NODE__ __CPU_REQUEST__ __CPU_LIMIT_LINE__ __IMAGE__ __COMMAND__
+apiVersion: v1
+kind: Pod
+metadata:
+  name: l3c-__CELL__-peer
+  labels:
+    conclave/purpose: l3c-driver
+    # The same EXECUTION key the subject carries. It is what lets the two halves of ONE cell share a node
+    # while every OTHER cell's pods are refused (see the anti-affinity).
+    conclave/cell: __CELL__
+spec:
+  restartPolicy: Never
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  # NO runtimeClassName: the instrument is ALWAYS runc. Measuring the subject under gVisor while the
+  # instrument also runs under gVisor would put the sandbox on both sides of the subtraction.
+  nodeSelector:
+    kubernetes.io/hostname: __NODE__
+    conclave/role: measured
+  tolerations:
+    - key: conclave/measured
+      operator: Equal
+      value: "true"
+      effect: NoSchedule
+  affinity:
+    podAntiAffinity:
+      # Any l3c cell/driver pod whose execution key is NOT mine ⇒ this pod will not schedule beside it.
+      # My own subject (same `conclave/cell`) is exempt — it must be, it is the other half of the cell.
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchExpressions:
+              - key: conclave/purpose
+                operator: In
+                values: ["l3c-cell", "l3c-driver"]
+              - key: conclave/cell
+                operator: NotIn
+                values: ["__CELL__"]
+          topologyKey: kubernetes.io/hostname
+  volumes:
+    - name: out
+      hostPath: { path: /var/log/l3c-out, type: DirectoryOrCreate }
+  containers:
+    - name: driver
+      image: __IMAGE__
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -eu
+          __COMMAND__
+      env:
+        # `$(POD_IP)` is expanded by the KUBELET, not by the shell. The driver binds ITS OWN pod IP — never
+        # 0.0.0.0 (§7).
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+      resources:
+        requests:
+          cpu: "__CPU_REQUEST__"
+          memory: "1Gi"
+        limits:
+          __CPU_LIMIT_LINE__
+          memory: "1Gi"
+      volumeMounts:
+        - name: out
+          mountPath: /out

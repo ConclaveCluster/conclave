@@ -4,10 +4,17 @@
 # during bootstrap. Anything a pre-bootstrap command puts there is CLOBBERED. So the install has to happen
 # AFTER the node is up — hence a DaemonSet that patches config and restarts containerd, idempotently.
 #
-# PLATFORM: Graviton EC2 has NO nested virtualization, so runsc cannot use the KVM platform. It uses
-# **systrap** (the modern default). That is not a limitation to work around — it is a FACT TO RECORD: the
-# `/proc/version` sandbox marker and the platform both get stamped into every gVisor cell's provenance, and
-# `l3c-verify` REFUSES a cell labelled gVisor that was actually measured on runc.
+# ⚠ THE PLATFORM IS **NOT ASSERTED HERE**. It is READ, at run time, from the live sandbox.
+# An earlier revision of this comment declared — from documentation, never from this node — that "Graviton has
+# no nested virt, so runsc uses systrap", and called it "a FACT TO RECORD" that gets "stamped into provenance".
+# **Nothing read it.** A provenance field asserted from a manual is a FABRICATED PROVENANCE FIELD (SPEC §8 D3,
+# no fabricated numbers) — the same class as the `exe=/app/floor` fabrication already retracted in
+# `M9-EVIDENCE.md`, and it would have travelled as a measured fact.
+# The sandbox platform now comes from ONE place: the host kernel's view of the live sentry's
+# `/proc/<pid>/cmdline`, captured by `l3c-hostfacts` and recorded per cell (`--platform=<X>`, or the literal
+# `unspecified` when the flag is absent — `absent` != `null` != a default). It is DISCLOSED, never gated: no
+# cell is refused on its platform. (Our one live-sentry transcript, `[E:m9-04]`, TRUNCATED the cmdline column
+# at 58 characters, which is why nobody noticed the claim was never checked.)
 #
 # D11 NOTE: gVisor here is the MEASUREMENT VENUE, not a product dependency. D11 constrains what the product
 # runtime may require (no io_uring / kernel-bypass / multicast / bare-metal-only deps); it does not forbid
@@ -71,7 +78,15 @@ spec:
                 exit 0
               fi
 
-              dnf install -y tar gzip which >/dev/null
+              dnf install -y tar gzip which util-linux >/dev/null   # util-linux: `nsenter`
+
+              # FF1 (CLAUDE.md rule 8) — PROVE the tools exist before trusting anything they do or do not say.
+              # This image is `amazonlinux:2023`, which is the image that DOES NOT HAVE `find` — a 127 that a
+              # `2>/dev/null` swallowed, whose empty output became three false verdicts and one retracted
+              # claim. Every tool below is named, and a missing one dies HERE, loudly, before it can be silent.
+              for t in curl sha512sum nsenter grep cp chmod; do
+                command -v "$t" >/dev/null || { echo "!!! required tool '$t' is MISSING from this image"; exit 1; }
+              done
 
               # gVisor for aarch64 — Graviton. The sha512 files are fetched and CHECKED; an unverified
               # binary running as the sandbox under a measurement we intend to publish is not acceptable.
@@ -90,24 +105,76 @@ spec:
               # Register the runtime handler with containerd. `runtime_type` is what the RuntimeClass
               # `handler: runsc` resolves to.
               if ! grep -q 'io.containerd.runsc.v1' /host/etc/containerd/config.toml; then
-                cat >>/host/etc/containerd/config.toml <<'EOF'
-
-# --- L3.C (SPEC §8 D16): gVisor runtime handler, added by the gvisor-installer DaemonSet ---
-[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]
-  runtime_type = "io.containerd.runsc.v1"
-EOF
+                # BACK UP FIRST. This file is the node's container runtime config: if the append makes it
+                # unparseable, containerd will not restart, the node goes permanently NotReady, and it is
+                # unreachable via kubectl (which needs containerd). Validate before restarting; restore and
+                # fail loudly if it will not parse. (Step-4.6: the one path here that can brick a node.)
+                cp /host/etc/containerd/config.toml /host/etc/containerd/config.toml.l3c-bak
+                # NOT a heredoc: a heredoc body must sit at column 0, which BREAKS the YAML block scalar this
+                # script lives inside. printf keeps every line correctly indented.
+                # ⚠ THE PLUGIN PATH IS SCHEMA-VERSION-DEPENDENT, and we do NOT assume it.
+                # containerd 1.x:  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]
+                # containerd 2.x:  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc]  (version = 3)
+                # EKS AL2023 now ships **containerd 2.2.4, version = 3** — verified by reading the node's own
+                # config.toml. Writing the 1.x path there is SILENTLY IGNORED: the RuntimeClass then fails with
+                # "runtime handler not found" and EVERY gVisor cell hangs in ContainerCreating — after the whole
+                # matrix has been paid for. So DERIVE the path from the file, never hard-code it.
+                if grep -q "io.containerd.cri.v1.runtime" /host/etc/containerd/config.toml; then
+                  CRI_PLUGIN="io.containerd.cri.v1.runtime"      # containerd 2.x (config version 3)
+                else
+                  CRI_PLUGIN="io.containerd.grpc.v1.cri"         # containerd 1.x (config version 2)
+                fi
+                echo "containerd CRI plugin path detected: ${CRI_PLUGIN}"
+                # NOT a heredoc: a heredoc body must sit at column 0, which BREAKS the YAML block scalar this
+                # script lives inside. printf keeps every line correctly indented.
+                printf '\n%s\n[plugins."%s".containerd.runtimes.runsc]\n%s\n' \
+                  '# --- L3.C (SPEC 8 D16): gVisor runtime handler, added by the gvisor-installer DaemonSet ---' \
+                  "${CRI_PLUGIN}" \
+                  '  runtime_type = "io.containerd.runsc.v1"' \
+                  >>/host/etc/containerd/config.toml
+                # The config-dump's STDERR is EVIDENCE (it names the line that will not parse), so it is
+                # printed, never swallowed. A `2>/dev/null` here would turn "your TOML is malformed at line N"
+                # into "it did not parse", and the operator would restore a backup without knowing why.
+                if ! nsenter --target 1 --mount --uts --ipc --net --pid -- \
+                       containerd -c /etc/containerd/config.toml config dump >/dev/null; then
+                  echo "!!! the appended containerd config does NOT parse (the error is above) — restoring the backup and failing"
+                  cp /host/etc/containerd/config.toml.l3c-bak /host/etc/containerd/config.toml
+                  exit 1
+                fi
               fi
 
               # Restart containerd on the HOST so it picks up the new handler. `nsenter` into the host's
-              # mount+pid namespaces (hostPID gives us pid 1).
+              # mount+pid namespaces (hostPID gives us pid 1). This does NOT kill running containers: the
+              # shims are separate processes and containerd re-attaches on start.
               nsenter --target 1 --mount --uts --ipc --net --pid -- systemctl restart containerd
+              sleep 5
+              nsenter --target 1 --mount --uts --ipc --net --pid -- systemctl is-active containerd
 
-              echo "runsc installed; containerd restarted with the runsc handler"
+              # ★ THE HANDLER IS **NOT** VERIFIED HERE, AND THAT IS DELIBERATE. ★
+              # This step used to shell out to the node's `crictl` and grep its `info` output. Two things were
+              # wrong with it. (1) It rested on a claim — "crictl is absent from AL2023" — that was itself
+              # produced by a `find` that did not exist (exit 127, swallowed): the claim is RETRACTED in
+              # `M9-EVIDENCE.md`, and crictl very likely DOES exist. We simply no longer depend on either
+              # answer. (2) More importantly, `crictl info` reports what containerd's CONFIG SAYS. The question
+              # that actually decides 17 cells is whether a pod SCHEDULED WITH `runtimeClassName: gvisor`
+              # really runs inside a sentry — and the only witness for that is the HOST KERNEL:
+              #     `readlink /proc/<pid>/exe` -> /usr/local/bin/runsc   (unforgeable from inside the sandbox)
+              # That check lives in `smoke.sh`, where it runs a REAL gVisor pod and a REAL runc pod and demands
+              # DIFFERENT answers for the two (FF2, the differential control). A probe that assigns a label is
+              # trusted only when it discriminates — the `comm`-grep answered "runc" for BOTH arms and passed
+              # every single-arm check ever written for it.
+              echo "runsc installed; containerd restarted and active. The HANDLER is verified by smoke.sh,"
+              echo "from the host kernel's /proc/<pid>/exe of a real gVisor pod — not from a config dump."
           volumeMounts:
             - name: host-usr-local-bin
               mountPath: /host/usr/local/bin
             - name: host-etc-containerd
               mountPath: /host/etc/containerd
+            # NOTE: the host's /usr/bin is NO LONGER mounted. It existed only for `crictl`, and the handler is
+            # now verified where it can actually be witnessed — from the host kernel's /proc/<pid>/exe of a
+            # REAL gVisor pod, in smoke.sh (FF2). Fewer host mounts, one fewer unverified dependency.
+            - name: containerd-sock
+              mountPath: /run/containerd
       containers:
         # The install happens in the initContainer; this just parks so the DaemonSet stays Ready and we can
         # see at a glance which nodes finished.
@@ -122,3 +189,5 @@ EOF
           hostPath:
             path: /etc/containerd
             type: Directory
+        - name: containerd-sock
+          hostPath: { path: /run/containerd, type: Directory }

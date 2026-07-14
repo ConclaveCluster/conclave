@@ -7,7 +7,7 @@ When the user invokes this file (e.g., "implement S0, follow @adversarial-develo
 **Your immediate responsibilities:**
 1. **Bootstrap `PROJECT_CONTEXT` if needed** (see Step 0). Check Section A. If any field still contains placeholder text in `[brackets]`, populate it by exploring the codebase and confirm with the user before proceeding. For Conclave, Section A is already filled in — you will normally skip Step 0.
 2. **Gather task inputs** from the user's message, `PLAN.md` (the ▶ Status & Next task + acceptance criteria + the `DEBT-N` ledger), `SPEC.md` (the slice ACs in §10 and the §8 `Dxx` decisions), and the slice's design doc.
-3. Execute **Steps 0 → 1 → 2 → 1.5 → 3 → 3.5 → 4 + 4.5 + 4.6 + 4.7 (parallel) → 5 (iterate) → 5.5 → 6** in order. You may NOT skip, combine, reorder, or "streamline" any step. The fractional steps happen *between* the numbered steps: **1.5** runs after Step 2 (validates test coverage before handing to the implementer); **3.5 runs after Step 3 — the orchestrator's own cheap mechanical gate before any reviewer spawns**; **4.5, 4.6, and 4.7 run alongside Step 4** (all configured reviewers in parallel, one message); **5.5** runs after Step 5.
+3. Execute **Steps 0 → 0.5 → 1 → 2 → 1.5 → 3 → 3.5 → 4 + 4.5 + 4.6 + 4.7 (parallel) → 5 (iterate) → 5.5 → 6** in order. You may NOT skip, combine, reorder, or "streamline" any step. **Step 0.5 (FACT INTAKE) is not optional and re-fires MID-SLICE**: the moment a claim about the WORLD (a kernel/runtime/platform behaviour, the absence of a file or tool) is about to become a premise, it goes through Step 0.5 — probe + transcript + positive control — *before* it is written into any design, plan, or code comment. The fractional steps happen *between* the numbered steps: **1.5** runs after Step 2 (validates test coverage before handing to the implementer); **3.5 runs after Step 3 — the orchestrator's own cheap mechanical gate before any reviewer spawns**; **4.5, 4.6, and 4.7 run alongside Step 4** (all configured reviewers in parallel, one message); **5.5** runs after Step 5.
 4. For each step, spawn the required subagent via the **`Agent` tool** using the `subagent_type` from `AGENT_ASSIGNMENTS` in Section A, passing the prompt template from Section C with runtime values (`{PROJECT_CONTEXT}`, `{task_description}`, `{design_doc}`, `{deliverables_checklist}`, `{behavioral_tests_from_step_2}`, `{implementation_output_from_step_3}`, `{files_changed}`, `{finding_tracker}`) substituted from context. **Every spawn MUST pass `model: "opus"` to the `Agent` tool.** The adversarial guarantee depends on every role reasoning at full strength; a downgraded reviewer or auditor is a silent hole in the chain. The only exceptions are the two narrow, orchestrator-confirmed cases defined in `AGENT_ASSIGNMENTS` model tiering (Step 3.5's mechanical gate and a provably-hygiene-only fix round); they never apply to Step 2, a behavior-changing Step 3, Steps 4/4.5/4.6/4.7 with judgment content, or Step 5.5.
 5. Maintain the **Finding Tracker** (`OPEN → GENUINELY_FIXED | SHAM_FIX | NOT_ADDRESSED | PARTIALLY_FIXED | REBUTTED`) across all review rounds.
 6. Only report success when the zero-tolerance exit condition is met.
@@ -204,6 +204,7 @@ implementer runs (coverage-complete is not enough):
 ### AGENT_ASSIGNMENTS
 
 ```
+Step 0.5 — FACT INTAKE:               (orchestrator-run; see Section B)
 Step 2   — Test Writer:               behavioral-test-writer     (model: opus)
 Step 3   — Implementation:            conclave-implementer       (model: opus)
 Step 4   — Process Reviewer:          conclave-process-reviewer  (model: opus)
@@ -220,7 +221,13 @@ READ-ONLY is enforced STRUCTURALLY for the review/audit roles: the four new
 read-only agents (conclave-process-reviewer, conclave-security-auditor,
 conclave-wiring-auditor, cloud-low-latency-expert) are granted NO Edit/Write tools at
 all — they physically cannot mutate the working tree, so the READ-ONLY MANDATE is a
-capability boundary, not merely a prompt instruction. rust-low-latency-expert (Step 4.5) predates this
+capability boundary, not merely a prompt instruction.
+
+⚠ **THEREFORE: NEVER INSTRUCT A READ-ONLY SEAT TO "WRITE YOUR FINDINGS TO <file>".** It
+CANNOT, and the instruction is itself a rule-2 violation (an invocation never executed).
+Three of the four seats hit exactly this at L3.C-3 and their findings survived only
+because they returned them in the result text. **A read-only seat RETURNS its findings;
+the ORCHESTRATOR persists them.** Say so in the spawn prompt. rust-low-latency-expert (Step 4.5) predates this
 workflow and DOES hold Edit/Write for its non-review uses; within this workflow the
 READ-ONLY MANDATE in its Section C prompt forbids using them. behavioral-test-writer
 and conclave-implementer hold Edit/Write because authoring is their job (the test
@@ -302,6 +309,43 @@ All findings use one severity label:
 ### Step 0: Bootstrap PROJECT_CONTEXT (First Run Only)
 
 Check Section A. If any field is still in `[bracketed placeholder]` form, do this **before Step 1**: explore the codebase (`Cargo.toml`/`justfile`/`scripts/`/`CLAUDE.md`/existing tests/production entry points) to infer each field; propose the filled-in block to the user as a single diff, flagging any low-confidence field; wait for confirmation; then write the confirmed block back into Section A with the `Edit` tool (self-modification is the intended behavior for the one-time bootstrap). For Conclave, Section A has no placeholders — **skip Step 0 and go straight to Step 1.**
+
+### Step 0.5: FACT INTAKE (Mandatory whenever a claim about the WORLD enters the repo)
+
+**Earned at L3.C-3, from RC8 (CLAUDE.md rule 8).** This workflow had steps for **code** (1 → 4.7) and **no
+step for FACTS**. So facts about the environment — *"there is no cgroup here"*, *"crictl is absent"*,
+*"this process is runc"* — entered the repo as **premises**, established in **ad-hoc operator shell**,
+reviewed by **nobody**, and went on to rewrite the design that all the other steps guard.
+
+> **A null result from a probe that has never produced a positive is not a fact — it is the probe's silence.**
+> And the failure is **directional**: a null is exactly the shape of a design conclusion.
+
+**This step applies to any claim about the world that will become a premise** — a kernel behaviour, a
+container-runtime behaviour, the absence of a file/tool/cgroup, a cloud-platform limit, "the library does X".
+It does NOT apply to claims about our own source (read the code).
+
+**A fact enters the repo as a TRIPLE, or it is not a fact:**
+
+1. **THE PROBE** — a committed script/command, not a shell scrollback. Sourced from `deploy/*/lib/probe.sh`
+   (or its equivalent), whose preamble is fail-closed: `require_tool`, `require_host_pid`, `require_mount`.
+   **`2>/dev/null` and `|| true` are FORBIDDEN on any command whose output becomes evidence.**
+2. **THE TRANSCRIPT** — the exact command, its **EXIT STATUS**, and its **raw stdout/stderr**. An exit status
+   of 127 is not a measurement. *("crictl does not exist on the node" could not have been written: its
+   transcript would have shown `exit=127`.)*
+3. **THE POSITIVE CONTROL** — *required for any claim of ABSENCE*: the same command, in the same context,
+   finding something you KNOW exists. *(A `find` that cannot find `/` is not evidence of absence — it is a
+   missing `findutils`.)*
+   **And for any probe that ASSIGNS A LABEL, a DIFFERENTIAL CONTROL:** in the same run, it must return
+   **different answers on both arms of a known-different pair.** No fixture catches field infidelity; this
+   does. *(A probe that grepped `/proc/<pid>/comm` for "runsc" answered "runc" for BOTH runtimes — because
+   gVisor's sentry sets `comm` to literally `exe`. A hand-written fixture, a single-arm run, and a code
+   review all missed it. The differential control kills it in one second.)*
+
+**The reviewers review the triple, in the same seats and with the same authority as they review code.**
+
+**TRIPWIRE:** a **RETRACTION in a durable evidence document is not a correction — it is a TRIPPED WIRE.** It
+means an unauthenticated instrument produced a premise. **Stop and go find the others** (at L3.C-3 there were
+six, and two were already load-bearing in a design).
 
 ### Step 1: Receive the Task + Ambiguity Sweep
 

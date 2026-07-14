@@ -72,11 +72,12 @@ pub struct Provenance {
     ///
     /// `None` means NO CAPTURE RAN — which is every baseline committed before this field existed. It is
     /// distinct from `Some(EnvFacts)` whose fields are all `None` ("the capture ran and the kernel
-    /// exposed nothing"), and the two must not be conflated: `#[serde(default)]` lets every committed
-    /// baseline still load (the D10 ruler IS those files, and `just ci` loads all of them on every
-    /// commit), and `skip_serializing_if` keeps a factless artifact BYTE-IDENTICAL through a
-    /// load/re-serialize round-trip instead of quietly acquiring an `env_facts: {null, null, null}`
-    /// object it never had.
+    /// exposed nothing"), and the two must not be conflated. `skip_serializing_if` is what keeps a
+    /// factless artifact BYTE-IDENTICAL through a load/re-serialize round-trip instead of quietly
+    /// acquiring an `env_facts: {null, …}` object it never had — the D10 ruler IS those files, and
+    /// `just ci` loads all of them on every commit. (The `default` is carried only because
+    /// `skip_serializing_if` needs a partner for a field that may be omitted on the wire; it grants no
+    /// fail-closed property whatsoever — **on an `Option`, `#[serde(default)]` is a NO-OP.**)
     ///
     /// The DIFFER NEVER READS THIS. Provenance is evidence for humans and for the `l3c-verify`
     /// authenticity gate; it must never reach the D4/D12 arithmetic.
@@ -108,34 +109,42 @@ pub struct Provenance {
 /// Every field is OPTIONAL and `None` means NOT CAPTURED — never a fabricated plausible value. A run
 /// outside a container (the dev box) legitimately captures nothing; the `l3c-verify` gate is where an
 /// absent fact becomes a REFUSAL, so absence is honest here and fatal there.
+///
+/// # ★ These fields carry NO `#[serde(default)]`, and that changes NOTHING. ★
+///
+/// **`#[serde(default)]` on an `Option<T>` is a NO-OP**: a missing key deserializes to `Ok(None)` with or
+/// without it. The attribute used to sit on every field here and it advertised a guarantee it never
+/// provided — that removing it would make a missing key a parse error. **It does not.** The attributes are
+/// gone so that nobody reads a fail-closed promise into them; the deserialization behaviour is byte-for-byte
+/// what it was.
+///
+/// That is exactly why these are the DISCLOSED CROSS-CHECK and never the gate's evidence. The facts the
+/// authenticity gate actually gates on are read OUTSIDE the sandbox and typed as non-`Option` tagged enums
+/// that NAME their states ([`Fact`](crate::hostfacts::Fact)), where "the fact is absent by construction"
+/// and "the collector's lookup failed" cannot collapse into one silent `None`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EnvFacts {
     /// The raw cgroup-v2 `cpu.max` line: `"<quota_us> <period_us>"` (e.g. `"50000 100000"` = 0.5 CPU),
     /// or the literal `"max"` when NO QUOTA IS ATTACHED (the M5 trap — a kubelet with
     /// `cpuManagerPolicy: static` REMOVES the quota from an integer-limit Guaranteed pod). `None` ⇒
     /// the kernel exposed no `cpu.max` at all.
-    #[serde(default)]
     pub cpu_max: Option<String>,
     /// The cgroup-v2 `cpu.stat` throttling counters, as the POST-sweep MINUS PRE-sweep DIFFERENCE —
     /// never the raw lifetime counters. A container that throttled during start-up must not look like
     /// the quota bit it during the MEASUREMENT (that would turn `l3c-verify`'s naive-cell trap into a
     /// rubber stamp). `None` ⇒ `cpu.stat` was not readable both before and after the sweep.
-    #[serde(default)]
     pub cpu_stat_delta: Option<CpuStatDelta>,
-    /// The raw `/proc/version` string — a DISCLOSED cross-check only. The authoritative sandbox
-    /// identity is the host's containerd runtime handler (`l3c-verify --host-facts`): gVisor
-    /// virtualizes `/proc`, so an in-pod marker is the sandbox's own alibi. `None` ⇒ not readable.
-    #[serde(default)]
+    /// The raw `/proc/version` string — a DISCLOSED cross-check only. The authoritative sandbox identity
+    /// is the HOST KERNEL's `/proc/<pid>/exe` links, read outside the sandbox (`l3c-verify --host-facts`):
+    /// gVisor virtualizes `/proc`, so an in-pod marker is the sandbox's own alibi. `None` ⇒ not readable.
     pub kernel_version: Option<String>,
     /// The cgroup's memory HIGH-WATER MARK during the run, in bytes (`memory.peak`) — **D17's memory
     /// observable.** "The runtime stays memory-bounded under overload" is a first-class claim (bend, never
     /// break), and without this it is an assertion; with it, it is a KERNEL-ATTESTED FACT, for the price of
     /// one file read. Disclosed, never gated.
-    #[serde(default)]
     pub memory_peak_bytes: Option<u64>,
     /// The cgroup's memory LIMIT (`memory.max`; `"max"` ⇒ unlimited) — the ceiling the peak is read
     /// against. A peak is only meaningful next to the limit it did not reach.
-    #[serde(default)]
     pub memory_max: Option<String>,
 }
 
@@ -161,16 +170,31 @@ pub struct CpuStatDelta {
     /// Total microseconds of CPU the kernel charged the cgroup during the sweep — the second witness's
     /// NUMERATOR.
     ///
-    /// `Option`, and the distinction is load-bearing: **absent is not zero.** The three throttling
-    /// counters may safely default to `0` (a zeroed counter can only ever make the authenticity gate
-    /// STRICTER — a cell that cannot show throttling is refused), but that rationale is FALSE here.
-    /// `usage_usec` is not gate evidence, it is a numerator: defaulted to `0`, a `cpu.stat` that simply
-    /// does not expose it — exactly what a virtualized cgroupfs may do — yields `cpu_cycle_cost_ns = 0`
-    /// and an identity residual of 100% of the window, which our own disclosure tells the operator to read
-    /// as "a sandbox burning CPU on our behalf". **A MISSING FIELD WOULD MANUFACTURE THE CAMPAIGN'S
-    /// HEADLINE FINDING.** So absence is recorded as absence, the witness is `null`, and the identity is
-    /// not computed at all.
-    #[serde(default)]
+    /// `Option`, and the distinction is load-bearing: **absent is not zero.** Defaulted to `0`, a
+    /// `cpu.stat` that simply does not expose it — exactly what a virtualized cgroupfs may do — yields
+    /// `cpu_cycle_cost_ns = 0` and an identity residual of 100% of the window, which our own disclosure
+    /// tells the operator to read as "a sandbox burning CPU on our behalf". **A MISSING FIELD WOULD
+    /// MANUFACTURE THE CAMPAIGN'S HEADLINE FINDING.** So absence is recorded as absence, the witness is
+    /// `null`, and the identity is not computed at all.
+    ///
+    /// # ★ RETRACTED: *"a zeroed throttling counter can only ever make the gate STRICTER."* ★
+    ///
+    /// That rationale used to stand here, excusing the three sibling counters' silent `0` default. **It is
+    /// FALSE**, and a false rationale is worse than no check — the team then trusts a guarantee it does not
+    /// have. It is true ONLY of the `expect=yes` arm:
+    ///  * `expect=no` (the unthrottled CONTROL) — absent ⇒ 0 ⇒ *"it did not throttle"* ⇒ **the control
+    ///    PASSES on fabricated evidence**;
+    ///  * `expect=open` (every backoff cell, D13's question) — absent ⇒ 0 ⇒ *"the outcome D13 predicts"* ⇒
+    ///    **it PUBLISHES**.
+    ///
+    /// These three counters are NOT defaulted (they are plain `u64`, so a missing key IS a parse error).
+    /// **But that is a property of the type, not of the attribute**: `#[serde(default)]` on an `Option` is
+    /// a NO-OP — a missing key yields `Ok(None)` with or without it. The evidence schema the
+    /// authenticity gate actually gates on therefore uses non-`Option` TAGGED ENUMS that name their
+    /// states ([`conclave_bench::hostfacts::Fact`]), where "the fact is absent" and "the collector failed"
+    /// cannot collapse into one silent `None`.
+    ///
+    /// [`conclave_bench::hostfacts::Fact`]: crate::hostfacts::Fact
     pub usage_usec: Option<u64>,
 }
 

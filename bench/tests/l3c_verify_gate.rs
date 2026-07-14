@@ -112,12 +112,96 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use conclave_bench::hostfacts::CgroupCounters;
+
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/hostfacts.rs"]
+mod hostfacts;
+
+use hostfacts::{Host, HostFixture, gvisor, unique_tag};
 
 /// A committed cell fixture.
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+}
+
+/// The HOST FACTS each test asks for, BY NAME — the same names the committed JSON fixtures carried before
+/// the R2 schema move (design D1/D2/D3), so every test body below is unchanged and still asks for exactly
+/// the environment it always asked for.
+///
+/// What CHANGED is what a "host fact" IS: a SAMPLE SERIES of the pod's real cgroup, bracketing a window the
+/// SUBJECT stamped (D3), built through the REAL SHARED TYPE (`common/hostfacts.rs`) rather than as
+/// hand-written JSON. **The numbers each name carries are the SAME numbers its JSON fixture carried** — they
+/// are now the WINDOWED DELTA rather than a pre-differenced field the collector was trusted to compute, and
+/// every one of them now sits on top of the pod's real BOOT counters (95 throttled periods before the window
+/// opened). So each of these tests additionally proves what the R1 P0 got wrong: container start-up decides
+/// nothing.
+fn host_spec(name: &str) -> Host {
+    let counters = |usage_usec, nr_periods, nr_throttled, throttled_usec| CgroupCounters {
+        usage_usec,
+        nr_periods,
+        nr_throttled,
+        throttled_usec,
+    };
+    match name {
+        // A real 0.5-CPU quota that really BIT during the window (297 of 301 periods).
+        "runc-authentic" => Host::new(
+            "runc-cpu0.5-session-spin",
+            hostfacts::RUNC,
+            "50000 100000",
+            counters(9_900_000, 301, 297, 14_500_000),
+        ),
+        // A real 0.5-CPU quota that never bit — correct for a parked node, the naive-cell trap under `spin`.
+        "runc-unthrottled" => Host::new(
+            "runc-cpu0.5-session-backoff",
+            hostfacts::RUNC,
+            "50000 100000",
+            counters(19_800_000, 300, 0, 0),
+        ),
+        // The D13 REFUTATION: a parked loop that exhausted its quota anyway.
+        "runc-backoff-throttled" => Host::new(
+            "runc-cpu0.5-session-backoff",
+            hostfacts::RUNC,
+            "50000 100000",
+            counters(14_200_000, 300, 214, 8_900_000),
+        ),
+        // NO QUOTA ATTACHED (the M5 cpuManagerPolicy trap). No quota ⇒ no CFS accounting periods, which is
+        // PHYSICS, so the D4 periods tooth correctly does not fire here.
+        "runc-no-quota" => Host::new(
+            "runc-cpu0.5-session-spin",
+            hostfacts::RUNC,
+            "max",
+            counters(19_800_000, 0, 0, 0),
+        ),
+        // The 2.0-CPU reference cell's environment (a mis-scheduled 0.5 cell would wear this).
+        "runc-quota-two-cpu" => Host::new(
+            "runc-cpu2.0-session-spin",
+            hostfacts::RUNC,
+            "200000 100000",
+            counters(9_900_000, 299, 12, 41_000),
+        ),
+        // The same three, under gVisor: the identity comes from the HOST kernel's exe links.
+        "gvisor-authentic" => gvisor(Host::new(
+            "gvisor-cpu0.5-session-spin",
+            hostfacts::RUNC,
+            "50000 100000",
+            counters(9_900_000, 298, 290, 13_900_000),
+        )),
+        "gvisor-no-quota" => gvisor(Host::new(
+            "gvisor-cpu0.5-session-spin",
+            hostfacts::RUNC,
+            "max",
+            counters(19_800_000, 0, 0, 0),
+        )),
+        "gvisor-unthrottled" => gvisor(Host::new(
+            "gvisor-cpu0.5-session-spin",
+            hostfacts::RUNC,
+            "50000 100000",
+            counters(19_800_000, 300, 0, 0),
+        )),
+        other => panic!("no host facts named {other:?}"),
+    }
 }
 
 /// Run `l3c-verify` with a full label and NO `--host-facts`. Since host facts are REQUIRED for every
@@ -135,40 +219,32 @@ fn verify(
     host: &str,
     expect_throttle: &str,
 ) -> (bool, String) {
-    verify_with_host(cell, sandbox, cpu_limit, idle, Some(&fixture(host)), expect_throttle)
-}
-
-/// The cell name the host facts belong to. `--expect-cell` BINDS the facts to the artifact, so the tests
-/// derive it from the very document they are passing — a literal repeated in the test would prove only
-/// that the test and the test agree.
-fn host_cell_name(host_facts: &Path) -> String {
-    let text = std::fs::read_to_string(host_facts).expect("host facts fixture must be readable");
-    let value: serde_json::Value = serde_json::from_str(&text).expect("host facts must be valid JSON");
-    value["cell"]
-        .as_str()
-        .unwrap_or_else(|| {
-            panic!(
-                "host facts {} must name the `cell` they belong to",
-                host_facts.display()
-            )
-        })
-        .to_string()
+    verify_with_host(cell, sandbox, cpu_limit, idle, Some(host), expect_throttle)
 }
 
 /// The complete production invocation. EVERY flag the gate takes is passed EVERY time — there is no
-/// "default" arming of a fail-closed gate: a gate you can forget to arm is not a gate. `--expect-cell` is
-/// derived from the host facts being passed, so the binding is real rather than a literal echoed back.
+/// "default" arming of a fail-closed gate: a gate you can forget to arm is not a gate. `--expect-cell` and
+/// `--expect-pod-uid` are taken from the pod the facts describe, so the binding is real rather than a
+/// literal echoed back.
 fn verify_with_host(
     cell: &Path,
     sandbox: &str,
     cpu_limit: &str,
     idle: &str,
-    host_facts: Option<&Path>,
+    host: Option<&str>,
     expect_throttle: &str,
 ) -> (bool, String) {
-    let expect_cell = host_facts
-        .map(host_cell_name)
-        .unwrap_or_else(|| "runc-cpu0.5-session-spin".to_string());
+    let facts = host.map(|name| {
+        let spec = host_spec(name);
+        let fixture = HostFixture::new(&unique_tag());
+        fixture.write(&spec);
+        (fixture, spec)
+    });
+    let (expect_cell, expect_pod_uid) = facts.as_ref().map_or(
+        ("runc-cpu0.5-session-spin", "11111111-2222-3333-4444-555555555555"),
+        |(_, spec)| (spec.cell, spec.pod_uid),
+    );
+
     let mut command = Command::new(env!("CARGO_BIN_EXE_l3c-verify"));
     command.args([
         "--cell",
@@ -182,10 +258,32 @@ fn verify_with_host(
         "--label-expect-throttle",
         expect_throttle,
         "--expect-cell",
-        &expect_cell,
+        expect_cell,
+        "--expect-pod-uid",
+        expect_pod_uid,
     ]);
-    if let Some(host) = host_facts {
-        command.args(["--host-facts", &host.to_string_lossy()]);
+    if let Some((fixture, spec)) = &facts {
+        command.args([
+            "--host-facts",
+            &fixture.facts(spec.cell).to_string_lossy(),
+            "--window-marks",
+            &fixture.marks().to_string_lossy(),
+        ]);
+    } else {
+        // The marks still exist and are still passed: the ONLY thing missing from this invocation is
+        // `--host-facts`, so the refusal it produces cannot be blamed on anything else.
+        let fixture = HostFixture::new(&unique_tag());
+        fixture.write(&host_spec("runc-authentic"));
+        command.args(["--window-marks", &fixture.marks().to_string_lossy()]);
+        let output = command.output().expect("l3c-verify binary must be invocable");
+        return (
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
     }
     let output = command.output().expect("l3c-verify binary must be invocable");
     (
@@ -221,7 +319,7 @@ fn l3c_verify_publishes_an_authentic_spin_under_quota_cell_that_really_throttled
         "runc",
         "0.5",
         "spin",
-        "l3c_host_runc_authentic.json",
+        "runc-authentic",
         "yes",
     );
     assert!(
@@ -249,7 +347,7 @@ fn l3c_verify_publishes_a_backoff_cell_that_never_throttled() {
         "runc",
         "0.5",
         "backoff",
-        "l3c_host_runc_unthrottled.json",
+        "runc-unthrottled",
         "open",
     );
     assert!(
@@ -280,7 +378,7 @@ fn l3c_verify_publishes_a_gvisor_cell_its_host_facts_confirm_even_with_no_proc_v
         "gvisor",
         "0.5",
         "spin",
-        Some(&fixture("l3c_host_runsc_authentic.json")),
+        Some("gvisor-authentic"),
         "yes",
     );
     assert!(
@@ -310,7 +408,7 @@ fn l3c_verify_discloses_a_host_versus_in_pod_fact_divergence_rather_than_droppin
         "gvisor",
         "0.5",
         "spin",
-        Some(&fixture("l3c_host_runsc_authentic.json")),
+        Some("gvisor-authentic"),
         "yes",
     );
     assert!(published, "the host facts authenticate this cell; printed: {printed}");
@@ -342,7 +440,7 @@ fn l3c_verify_refuses_the_naive_cell_trap_a_spin_cell_under_quota_that_never_thr
         "runc",
         "0.5",
         "spin",
-        "l3c_host_runc_unthrottled.json",
+        "runc-unthrottled",
         "yes",
     );
     assert!(
@@ -378,7 +476,7 @@ fn l3c_verify_refuses_a_quota_labelled_cell_with_no_quota_attached() {
             "runc",
             "0.5",
             idle,
-            "l3c_host_runc_no_quota.json",
+            "runc-no-quota",
             expect,
         );
         assert!(
@@ -408,7 +506,7 @@ fn l3c_verify_refuses_a_measured_quota_that_contradicts_the_label() {
         "runc",
         "0.5",
         "spin",
-        "l3c_host_runc_quota_two_cpu.json",
+        "runc-quota-two-cpu",
         "yes",
     );
     assert!(
@@ -439,7 +537,7 @@ fn l3c_verify_refuses_a_sandbox_label_that_contradicts_the_host_runtime_handler(
         "gvisor",
         "0.5",
         "spin",
-        Some(&fixture("l3c_host_runc_authentic.json")),
+        Some("runc-authentic"),
         "yes",
     );
     assert!(
@@ -458,7 +556,7 @@ fn l3c_verify_refuses_a_sandbox_label_that_contradicts_the_host_runtime_handler(
         "runc",
         "0.5",
         "spin",
-        Some(&fixture("l3c_host_runsc_authentic.json")),
+        Some("gvisor-authentic"),
         "yes",
     );
     assert!(
@@ -539,7 +637,7 @@ fn l3c_verify_refuses_a_gvisor_cell_whose_host_facts_contradict_its_in_pod_alibi
         "gvisor",
         "0.5",
         "spin",
-        Some(&fixture("l3c_host_runsc_no_quota.json")),
+        Some("gvisor-no-quota"),
         "yes",
     );
     assert!(
@@ -555,7 +653,7 @@ fn l3c_verify_refuses_a_gvisor_cell_whose_host_facts_contradict_its_in_pod_alibi
         "gvisor",
         "0.5",
         "spin",
-        Some(&fixture("l3c_host_runsc_unthrottled.json")),
+        Some("gvisor-unthrottled"),
         "yes",
     );
     assert!(
@@ -601,7 +699,7 @@ fn l3c_verify_refuses_a_cell_with_no_environment_facts_at_all() {
             sandbox,
             cpu_limit,
             idle,
-            "l3c_host_runc_authentic.json",
+            "runc-authentic",
             expect,
         );
         assert!(
@@ -615,7 +713,7 @@ fn l3c_verify_refuses_a_cell_with_no_environment_facts_at_all() {
 
     // The un-fakeable input: a REAL committed D10 baseline, authentic in every other way.
     let committed = Path::new(env!("CARGO_MANIFEST_DIR")).join("baselines/session-tcp-rt.json");
-    let (published, printed) = verify(&committed, "runc", "0.5", "spin", "l3c_host_runc_authentic.json", "yes");
+    let (published, printed) = verify(&committed, "runc", "0.5", "spin", "runc-authentic", "yes");
     assert!(
         !published,
         "the committed session-tcp-rt baseline is a REAL measurement — and it still must be REFUSED as an \
@@ -645,14 +743,7 @@ fn l3c_verify_refuses_a_cell_with_no_environment_facts_at_all() {
 fn l3c_verify_authenticates_a_cadence_cell_by_the_same_environment_rules() {
     let cadence = fixture("l3c_cell_cadence_unthrottled.json");
 
-    let (published, printed) = verify(
-        &cadence,
-        "runc",
-        "0.5",
-        "backoff",
-        "l3c_host_runc_unthrottled.json",
-        "open",
-    );
+    let (published, printed) = verify(&cadence, "runc", "0.5", "backoff", "runc-unthrottled", "open");
     assert!(
         published,
         "a cadence cell (metric node-cadence-idle — an iteration rate, NOT a tail curve) must be verifiable \
@@ -661,7 +752,7 @@ fn l3c_verify_authenticates_a_cadence_cell_by_the_same_environment_rules() {
          ≈1.63× margin rests on — completely unauthenticated; printed: {printed}"
     );
 
-    let (published, printed) = verify(&cadence, "runc", "0.5", "spin", "l3c_host_runc_unthrottled.json", "yes");
+    let (published, printed) = verify(&cadence, "runc", "0.5", "spin", "runc-unthrottled", "yes");
     assert!(
         !published,
         "the SAME cadence cell labelled `spin` must be REFUSED: a busy-spinning duty loop under a 0.5-CPU \
@@ -693,7 +784,7 @@ fn l3c_verify_publishes_a_cadence_cell_whose_wall_cpu_identity_does_not_close() 
         "gvisor",
         "0.5",
         "spin",
-        "l3c_host_runsc_authentic.json",
+        "gvisor-authentic",
         "yes",
     );
     assert!(
@@ -732,7 +823,7 @@ fn l3c_verify_refuses_a_self_truncated_cadence_cell() {
         "runc",
         "0.5",
         "backoff",
-        "l3c_host_runc_unthrottled.json",
+        "runc-unthrottled",
         "open",
     );
     assert!(
@@ -767,7 +858,7 @@ fn l3c_verify_refuses_an_unmeasured_cell_however_authentic_its_environment() {
         "runc",
         "0.5",
         "spin",
-        "l3c_host_runc_authentic.json",
+        "runc-authentic",
         "yes",
     );
     assert!(
@@ -793,10 +884,19 @@ fn l3c_verify_refuses_an_unmeasured_cell_however_authentic_its_environment() {
 fn l3c_verify_fails_closed_on_an_incomplete_label_missing_host_facts_or_an_unreadable_file() {
     let cell = fixture("l3c_cell_spin_throttled.json");
     let cell_arg = cell.to_string_lossy().into_owned();
-    let host_arg = fixture("l3c_host_runc_authentic.json").to_string_lossy().into_owned();
+    let spec = host_spec("runc-authentic");
+    let host = HostFixture::new(&unique_tag());
+    host.write(&spec);
+    let host_arg = host.facts(spec.cell).to_string_lossy().into_owned();
+    let marks_arg = host.marks().to_string_lossy().into_owned();
     let missing_cell = fixture("l3c_cell_does_not_exist.json").to_string_lossy().into_owned();
     let missing_host = fixture("l3c_host_does_not_exist.json").to_string_lossy().into_owned();
 
+    // THE COMPLETE INVOCATION, minus exactly ONE thing. **This is a fix, not a refactor:** the old version
+    // never passed `--label-expect-throttle` or `--expect-cell` at all, so every case below exited non-zero
+    // because of THOSE missing flags — and would have gone on passing even if the defect it names (a
+    // defaulted `--label-sandbox`, an unreadable cell) had been silently accepted. A test that refuses for
+    // the wrong reason is a test that has stopped guarding anything.
     let full = |cell: &str, sandbox: Option<&str>, cpu: Option<&str>, idle: Option<&str>, host: Option<&str>| {
         let mut args: Vec<String> = vec!["--cell".into(), cell.into()];
         if let Some(v) = sandbox {
@@ -815,10 +915,34 @@ fn l3c_verify_fails_closed_on_an_incomplete_label_missing_host_facts_or_an_unrea
             args.push("--host-facts".into());
             args.push(v.into());
         }
+        args.push("--label-expect-throttle".into());
+        args.push("yes".into());
+        args.push("--expect-cell".into());
+        args.push(spec.cell.into());
+        args.push("--expect-pod-uid".into());
+        args.push(spec.pod_uid.into());
+        args.push("--window-marks".into());
+        args.push(marks_arg.clone());
         args
     };
 
     let h = Some(host_arg.as_str());
+
+    // POSITIVE CONTROL: the COMPLETE invocation PUBLISHES. Without it, every refusal below would be
+    // satisfied by a gate that refuses everything — and by a test whose "complete" invocation was not.
+    let complete = full(&cell_arg, Some("runc"), Some("0.5"), Some("spin"), h);
+    let output = Command::new(env!("CARGO_BIN_EXE_l3c-verify"))
+        .args(&complete)
+        .output()
+        .expect("l3c-verify binary must be invocable");
+    assert!(
+        output.status.success(),
+        "POSITIVE CONTROL: the complete invocation must PUBLISH this authentic cell, or the refusals below \
+         prove nothing (they would all be firing on the SAME missing flag);\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
     let cases: Vec<(&str, Vec<String>)> = vec![
         (
             "no --label-sandbox",
@@ -862,6 +986,35 @@ fn l3c_verify_fails_closed_on_an_incomplete_label_missing_host_facts_or_an_unrea
                 "spin".into(),
                 "--host-facts".into(),
                 host_arg.clone(),
+                "--label-expect-throttle".into(),
+                "yes".into(),
+                "--expect-cell".into(),
+                spec.cell.into(),
+                "--expect-pod-uid".into(),
+                spec.pod_uid.into(),
+                "--window-marks".into(),
+                marks_arg.clone(),
+            ],
+        ),
+        (
+            "no --window-marks (the SUBJECT's host-observed measurement window)",
+            vec![
+                "--cell".into(),
+                cell_arg.clone(),
+                "--label-sandbox".into(),
+                "runc".into(),
+                "--label-cpu-limit".into(),
+                "0.5".into(),
+                "--label-idle".into(),
+                "spin".into(),
+                "--host-facts".into(),
+                host_arg.clone(),
+                "--label-expect-throttle".into(),
+                "yes".into(),
+                "--expect-cell".into(),
+                spec.cell.into(),
+                "--expect-pod-uid".into(),
+                spec.pod_uid.into(),
             ],
         ),
     ];
@@ -905,7 +1058,8 @@ fn l3c_verify_fails_closed_on_an_incomplete_label_missing_host_facts_or_an_unrea
 /// agree on the same bytes.
 #[test]
 fn floor_writes_the_facts_l3c_verify_reaches_its_verdict_from() {
-    let root = std::env::temp_dir().join(format!("conclave-l3c-pipeline-{}", std::process::id()));
+    const CELL: &str = "l3c-1-pipeline";
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("l3c-pipeline-env");
     let _ = std::fs::remove_dir_all(&root);
     let cgroup = root.join("sys/fs/cgroup");
     let proc_dir = root.join("proc");
@@ -923,7 +1077,12 @@ fn floor_writes_the_facts_l3c_verify_reaches_its_verdict_from() {
     )
     .unwrap();
 
-    let cell = std::env::temp_dir().join(format!("conclave-l3c-pipeline-{}.json", std::process::id()));
+    // The SUBJECT stamps its own MEASUREMENT WINDOW (design D3) into the shared directory the host-side
+    // collector also sees. This is the production wiring of `--mark-window`, exercised through the real
+    // binary: if the flag were accepted-and-ignored, `write_around_stamped_marks` below finds no marks and
+    // this test dies — and the gate would have had nothing to bracket its counter samples against.
+    let host = HostFixture::new(&unique_tag());
+    let cell = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("l3c-pipeline.json");
     let floor_ok = {
         let _serial = common::floor_serial();
         Command::new(env!("CARGO_BIN_EXE_floor"))
@@ -936,30 +1095,74 @@ fn floor_writes_the_facts_l3c_verify_reaches_its_verdict_from() {
                 "2000",
                 "--env-root",
                 &root.to_string_lossy(),
+                "--mark-window",
+                &host.marks().to_string_lossy(),
                 "--env-note",
-                "l3c-1-pipeline",
+                CELL,
                 "--run",
-                "l3c-1-pipeline",
+                CELL,
             ])
             .status()
             .expect("floor binary must be invocable")
             .success()
     };
-    assert!(floor_ok, "floor --env-root <fixture> must exit zero");
+    assert!(
+        floor_ok,
+        "floor --env-root <fixture> --mark-window <dir> must exit zero"
+    );
 
-    // The host's view of the SAME container: runc, the same 0.5-CPU quota, and (like the in-pod capture)
-    // no throttling during the window. Host and in-pod AGREE here, so no divergence should be reported.
-    let host = std::env::temp_dir().join(format!("conclave-l3c-pipeline-host-{}.json", std::process::id()));
-    std::fs::write(
-        &host,
-        r#"{"cell":"l3c-1-pipeline","runtime_handler":"runc","cpu_max":"50000 100000",
-            "cpu_stat_delta":{"nr_periods":200,"nr_throttled":0,"throttled_usec":0,"usage_usec":19800000},
-            "source":"l3c-1-pipeline test host-facts","container_id":"pipeline-test"}"#,
-    )
-    .unwrap();
+    // The host's view of the SAME pod, bracketing the window `floor` JUST STAMPED: runc, the same 0.5-CPU
+    // quota, and (like the in-pod capture) no throttling during the window — though the pod DID throttle 95
+    // periods at boot, before the window opened, which must decide nothing.
+    let facts = Host::new(
+        CELL,
+        hostfacts::RUNC,
+        "50000 100000",
+        CgroupCounters {
+            usage_usec: 19_800_000,
+            nr_periods: 200,
+            nr_throttled: 0,
+            throttled_usec: 0,
+        },
+    );
+    host.write_around_stamped_marks(&facts);
+
+    let run = |sandbox: &str, idle: &str, expect: &str| -> (bool, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_l3c-verify"))
+            .args([
+                "--cell",
+                &cell.to_string_lossy(),
+                "--label-sandbox",
+                sandbox,
+                "--label-cpu-limit",
+                "0.5",
+                "--label-idle",
+                idle,
+                "--label-expect-throttle",
+                expect,
+                "--expect-cell",
+                CELL,
+                "--expect-pod-uid",
+                facts.pod_uid,
+                "--host-facts",
+                &host.facts(CELL).to_string_lossy(),
+                "--window-marks",
+                &host.marks().to_string_lossy(),
+            ])
+            .output()
+            .expect("l3c-verify binary must be invocable");
+        (
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    };
 
     // A parked node that never exhausted its quota: the honest, expected result ⇒ PUBLISH.
-    let (published, printed) = verify_with_host(&cell, "runc", "0.5", "backoff", Some(&host), "open");
+    let (published, printed) = run("runc", "backoff", "open");
     assert!(
         published,
         "l3c-verify must PUBLISH the cell floor just wrote under a backoff label — the quota IS attached \
@@ -969,20 +1172,20 @@ fn floor_writes_the_facts_l3c_verify_reaches_its_verdict_from() {
     );
 
     // The SAME files under a spin label: the quota never bit ⇒ the naive-cell trap ⇒ REFUSE.
-    let (published, printed) = verify_with_host(&cell, "runc", "0.5", "spin", Some(&host), "yes");
+    let (published, printed) = run("runc", "spin", "yes");
     assert!(
         !published,
         "the SAME artifact under a spin label must be REFUSED — the cpu.stat delta floor stamped is zero \
          (and the host confirms it), so the quota never bit and the cell proves nothing; printed: {printed}"
     );
 
-    // The SAME files under a gVisor label: the HOST says the runtime handler was runc ⇒ REFUSE.
-    let (published, printed) = verify_with_host(&cell, "gvisor", "0.5", "backoff", Some(&host), "open");
+    // The SAME files under a gVisor label: the HOST KERNEL's exe links say runc ⇒ REFUSE.
+    let (published, printed) = run("gvisor", "backoff", "open");
     assert!(
         !published,
-        "the SAME artifact under a gvisor label must be REFUSED — the HOST reports runtime_handler=runc \
-         (the authoritative sandbox identity; the in-pod /proc/version is never the evidence); \
-         printed: {printed}"
+        "the SAME artifact under a gvisor label must be REFUSED — the HOST's /proc/<pid>/exe links resolve \
+         to the app binary, not to runsc (the authoritative sandbox identity; the in-pod /proc/version is \
+         never the evidence); printed: {printed}"
     );
 
     // And with NO host facts at all, even the honest backoff cell must be REFUSED — the rule admits no
@@ -995,7 +1198,6 @@ fn floor_writes_the_facts_l3c_verify_reaches_its_verdict_from() {
     );
 
     let _ = std::fs::remove_file(&cell);
-    let _ = std::fs::remove_file(&host);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1020,9 +1222,12 @@ fn floor_writes_the_facts_l3c_verify_reaches_its_verdict_from() {
 #[test]
 fn l3c_verify_refuses_an_invocation_missing_expect_throttle_or_expect_cell() {
     let cell = fixture("l3c_cell_spin_throttled.json");
-    let host = fixture("l3c_host_runc_authentic.json");
+    let spec = host_spec("runc-authentic");
+    let host = HostFixture::new(&unique_tag());
+    host.write(&spec);
     let cell_arg = cell.to_string_lossy().into_owned();
-    let host_arg = host.to_string_lossy().into_owned();
+    let host_arg = host.facts(spec.cell).to_string_lossy().into_owned();
+    let marks_arg = host.marks().to_string_lossy().into_owned();
 
     let run = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_l3c-verify"))
@@ -1050,17 +1255,16 @@ fn l3c_verify_refuses_an_invocation_missing_expect_throttle_or_expect_cell() {
         "spin",
         "--host-facts",
         &host_arg,
+        "--window-marks",
+        &marks_arg,
+        "--expect-pod-uid",
+        spec.pod_uid,
     ];
 
     // POSITIVE CONTROL: the COMPLETE invocation publishes. Without this, the refusals below would be
     // satisfied by a gate that refuses everything.
     let mut complete = base.clone();
-    complete.extend([
-        "--label-expect-throttle",
-        "yes",
-        "--expect-cell",
-        "runc-cpu0.5-session-spin",
-    ]);
+    complete.extend(["--label-expect-throttle", "yes", "--expect-cell", spec.cell]);
     let (published, printed) = run(&complete);
     assert!(
         published,
@@ -1070,7 +1274,7 @@ fn l3c_verify_refuses_an_invocation_missing_expect_throttle_or_expect_cell() {
 
     // Missing --label-expect-throttle.
     let mut no_throttle = base.clone();
-    no_throttle.extend(["--expect-cell", "runc-cpu0.5-session-spin"]);
+    no_throttle.extend(["--expect-cell", spec.cell]);
     let (published, printed) = run(&no_throttle);
     assert!(
         !published,
@@ -1090,6 +1294,32 @@ fn l3c_verify_refuses_an_invocation_missing_expect_throttle_or_expect_cell() {
          on a re-run the gate authenticates THIS run's numbers against LAST run's environment, and cannot \
          tell. The fact is present, authentic, and about something else entirely — a STALE fact defeats \
          `an absent fact is a mismatch`; printed: {printed}"
+    );
+
+    // ★ Missing --expect-pod-uid ★ — and THIS is the one that catches the stale re-run. WRITE THE RATIO:
+    // `--expect-cell` compares the cell name against the cell name, on every run, forever; the term that
+    // CHANGES on a re-run (the pod UID) appears in neither side of it. A gate you can forget to arm is not a
+    // gate — and this is the flag whose absence the R1 gate could not even notice.
+    let mut no_uid: Vec<&str> = vec![
+        "--cell",
+        &cell_arg,
+        "--label-sandbox",
+        "runc",
+        "--label-cpu-limit",
+        "0.5",
+        "--label-idle",
+        "spin",
+        "--host-facts",
+        &host_arg,
+        "--window-marks",
+        &marks_arg,
+    ];
+    no_uid.extend(["--label-expect-throttle", "yes", "--expect-cell", spec.cell]);
+    let (published, printed) = run(&no_uid);
+    assert!(
+        !published,
+        "omitting --expect-pod-uid must REFUSE: it is the ONLY flag that binds the facts to THIS RUN; \
+         printed: {printed}"
     );
 }
 
@@ -1127,7 +1357,7 @@ fn l3c_verify_publishes_a_backoff_cell_that_throttled_and_refuses_open_for_a_spi
         "runc",
         "0.5",
         "backoff",
-        "l3c_host_runc_backoff_throttled.json",
+        "runc-backoff-throttled",
         "open",
     );
     assert!(
@@ -1145,7 +1375,7 @@ fn l3c_verify_publishes_a_backoff_cell_that_throttled_and_refuses_open_for_a_spi
         "runc",
         "0.5",
         "spin",
-        "l3c_host_runc_unthrottled.json",
+        "runc-unthrottled",
         "open",
     );
     assert!(

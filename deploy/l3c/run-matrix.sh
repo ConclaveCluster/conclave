@@ -1,223 +1,807 @@
 #!/usr/bin/env bash
-# L3.C (SPEC §8 D16) — run the characterization matrix, authenticate every cell, then destroy the cluster.
+# L3.C (SPEC §8 D16) — run the RATIFIED characterization matrix, authenticate every cell, then destroy the
+# cluster.
 #
 # DISCLOSED, NON-GATING. The D10 pinned Graviton stays the FROZEN ruler: `just ci` gains no line and no
 # committed baseline is re-recorded. Nothing here can move a gated number.
 #
 # THE CO-EQUAL ORACLE IS ENVIRONMENT AUTHENTICITY (the S0.3 lesson generalised):
 #   *A cell that cannot prove it ran under a quota, and actually throttled, is not evidence — it is a label.*
-# So every artifact is fed to `l3c-verify` with BOTH fact sources (in-pod AND host-side), and a cell that
-# fails is NOT published. **A refusal is the gate WORKING. Do not route around it.**
+# Every artifact is fed to `l3c-verify` with the HOST-SIDE facts, and a cell that fails is NOT published.
+# **A refusal is the gate WORKING. Do not route around it.**
+#
+# ═══════════════════════════════════════════════════════════════════════════════════════════════════════
+# ★ THE ONE STRUCTURAL RULE THIS FILE EXISTS TO OBEY (D8 / CLAUDE.md rule 7 / RC7) ★
+#
+#   THERE IS EXACTLY ONE CELL ENUMERATION: `enumerate_executions`. `--list-cells` PRINTS it; the EXECUTION
+#   LOOP ITERATES THE SAME FUNCTION; `--render-manifests` renders THE SAME FUNCTION'S output.
+#
+# RC7 was live through two review rounds in exactly this shape: a runner that ran N=1 where PLAN ratified
+# N=3×M=3, with a dead `case 3` branch that READ AS COVERAGE. A `--list-cells` that printed the ratified
+# matrix while the loop below ran something else would re-commit that defect INSIDE THE FIX FOR IT, and no
+# offline test could catch it. The oracle (`bench/tests/l3c_matrix_manifest.rs`) compares this enumeration to
+# `matrix.json`; it is worth something ONLY because the loop cannot diverge from the thing being compared.
+# **If you find yourself writing a second list, stop.**
+# ═══════════════════════════════════════════════════════════════════════════════════════════════════════
+#
+# GEOMETRY → MANIFEST. Three templates, each with ONE job:
+#   pod-single.yaml   THE SUBJECT, one container: the cell's quota, the runtime under test. Used by every
+#                     single-pod probe AND by the subject of both two-pod geometries.
+#   pod-driver.yaml   THE OTHER POD of a two-pod cell: always runc, always Guaranteed at an EXPLICIT limit.
+#                     (An unquota'd driver becomes BURSTABLE — its cgroup moves to kubepods-burstable.slice
+#                     and the instrument-integrity evidence moves with it.)
+#   pod-session.yaml  THE runc SINGLE-POD GEOMETRY CONTROL: driver + node, two containers, ONE pod. M9 kills
+#                     this geometry under gVisor ONLY. Under runc the per-container cgroups are real, and
+#                     this cell is what turns `(2-pod) − (1-pod)` into THE CNI HOP instead of an
+#                     unattributable confound (D7).
+#
+# WHO LISTENS IN A TWO-POD CELL — READ FROM THE BINARIES, NOT GUESSED. In BOTH geometries the PEER pod is the
+# LISTENER and is created FIRST; the SUBJECT connects OUT to it (each listener binds its OWN pod IP via the
+# downward API, never 0.0.0.0):
+#   * `session` two-pod — the PEER/DRIVER pod runs `floor --probe session --listen --listen-addr $(POD_IP)`
+#     (it is the pacer, and it marks the window); the SUBJECT pod runs `conclave-node --connect <peer-ip>:7777`.
+#   * `tcp-pod2pod`     — the PEER pod runs `tcp-echo --listen $(POD_IP):7777` (the echo); the SUBJECT pod runs
+#     `floor --probe tcp --peer <peer-ip>:7777` — floor IS the measured process, so it connects OUT.
+#   ⇒ In BOTH: create the PEER first, read its `.status.podIP`, then render the SUBJECT against it.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-OUT="${OUT:-$HERE/results}"
-IMAGE="${IMAGE:?set IMAGE to the ECR ref}"
 
-# The node's log must hold the whole sweep: 3 rates x 200k samples x 24 B = 14.4 MB. The 8 MiB DEFAULT
-# WEDGES it (`Log::append` -> LogFull -> ClientConnection treats it as ABORT/redeliver -> the frame is never
-# answered, and the driver simply stops getting responses). In LISTEN mode `floor` has no child to size, so
-# sizing it is the manifest's job. 64 MiB, comfortably clear, inside the 1Gi memory limit.
+# ★ FF1 — THE POSITIVE CONTROL IS PART OF THE PROBE (CLAUDE.md rule 8). Sourced, not decorative: every
+# premise this script establishes (a tool exists, a pod is there, a file is non-empty) is authenticated
+# BEFORE its silence is read as a fact. `find` exited 127 once and cost this slice a redesign.
+. "${HERE}/lib/probe.sh"
+
+OUT="${OUT:-$HERE/results}"
+MATRIX="${MATRIX:-$HERE/matrix.json}"
+# FF5 — the smoke is the MANDATORY EXIT CRITERION, and this runner REFUSES TO START without its receipt.
+PREFLIGHT="${PREFLIGHT:-$HERE/smoke-results/preflight-ok.json}"
+
+# The node's log must hold the whole sweep: 4 rates × up to 3 M samples × 24 B. The 8 MiB DEFAULT WEDGES it
+# (`Log::append` → LogFull → the frame is never answered and the driver simply stops getting responses).
 LOG_CAPACITY="${LOG_CAPACITY:-67108864}"
 
-# M2: LOW anchors. The committed 500k-2M grid is UNSUSTAINABLE under a 0.5-CPU quota — every point would be
-# RUN INVALID and the curve would come back EMPTY. At these rates work << quota, so idle-burn is the only
-# discriminating variable, which is what the D13 hypothesis actually needs.
-# P2-E: the committed `session-tcp-rt` baseline records max_throughput = 50k on a FULL D10 core, so at
-# cpu=0.5 BOTH the 50k and 100k anchors may be unsustainable — leaving a ONE-POINT curve at 10k and voiding
-# the "low anchors where work << quota" rationale M2 was raised to establish. A 5k anchor guarantees every
-# 0.5-CPU cell at least two sustainable points.
+# M2 / P2-E: LOW anchors. The committed 500k–2M grid is UNSUSTAINABLE under a 0.5-CPU quota — every point
+# would be RUN INVALID and the curve would come back EMPTY.
+# ★ MEASURED, not assumed (the free local reproduction, `docker --cpus=0.5`, linux/arm64 — CLAUDE.md rule
+#   3b): a session cell at cpu=0.5 sustains 5 000 / 10 000 / 50 000 and goes Unsustainable at 100 000
+#   (achieved 73 903 ops/s). Three valid points; p99 = 54 ms, min = 2.4 µs — the tail is entirely CFS-stall.
+#   The 100k anchor STAYS: it is sustainable at the generous tiers, and `run_probe` RECORDS an invalid rate
+#   rather than hiding it.
 RATES="${RATES:-5000,10000,50000,100000}"
-# P1-B (Step-4.5 + Step-4.7): `--n` is a CEILING over DEBT-4's `max(50k, rate*30)` rule. At --n 200000 the
-# 100k anchor got min(200k, 3M) = 200k samples = a **2.0-SECOND window** — and the CFS period is 100 ms, so the
-# p99.9 would rest on ~20 INDEPENDENT STALL EVENTS. The estimator's effective n is ~20, not 200k: it will not
-# reproduce run-to-run, and D10's median-of-medians cannot rescue an estimator that is unstable WITHIN a run.
-# 3,000,000 gives EVERY anchor exactly a 30-second window (~300 stall events) and cannot inflate the low rates,
-# because the ceiling is `rate*30`. Cost: 90 s of sweep per cell.
+# P1-B: `--n` is a CEILING over DEBT-4's `max(50k, rate×30)` rule, so every anchor gets a ~30-SECOND window
+# (≈300 independent CFS stall events at a 100 ms period) instead of a 2-second one where the p99.9 would rest
+# on ~20 of them. Cost: ~2 minutes of sweep per cell.
 SAMPLES="${SAMPLES:-3000000}"
 CADENCE_SECS="${CADENCE_SECS:-20}"
 
-# P1-4: resolve the gate ONCE, before any cluster spend. A bare `l3c-verify` that is not on PATH exits 127,
-# the `if` takes the else branch, and EVERY cell prints "REFUSED" — a missing binary masquerading as the gate.
-L3C_VERIFY="${L3C_VERIFY:-$(command -v l3c-verify || echo "$HERE/../../target/release/l3c-verify")}"
-[ -x "$L3C_VERIFY" ] || { echo "FATAL: l3c-verify not found (set L3C_VERIFY, or \`cargo build --release\`)"; exit 1; }
+# The hostPath directories every pod on the node shares (and where the gate runs).
+OUT_DIR_IN_POD="/out"
+FACTS_DIR_IN_POD="/facts"
+# The two-pod peer/driver's CPU. GENEROUS ON PURPOSE and EXPLICIT: its busy-spinning pacer must never compete
+# with the subject (CLAUDE.md rule 4), and it must stay Guaranteed (see pod-driver.yaml).
+#
+# FIND-2-4: it is 2× the ~1000 mc pacer demand — rule 4 needs 2×, not 1.5×, for a "will not throttle" claim.
+# It is a RATIFIED parameter, so it lives in `matrix.json` (`driver_cpu`) and is asserted by the manifest
+# oracle (`bench/tests/l3c_matrix_manifest.rs`): the runner READS it here, so the plan and the code cannot
+# diverge (CLAUDE.md rule 7). Schedulable: the largest co-scheduled subject is cpu=1 ⇒ 1000+2000 = 3000 ≤
+# ~3695 mc allocatable on a c7g.xlarge.
+DRIVER_CPU="${DRIVER_CPU:-$(jq -r '.driver_cpu' "$MATRIX")}"
+# The port every two-pod cell rendezvouses on.
+PEER_PORT=7777
 
-# P2: the DaemonSets are not optional — without the collector there are NO host facts and every cell is refused
-# AFTER the full run is paid for. Assert them BEFORE the loop, never assume.
-kubectl -n kube-system rollout status ds/l3c-hostfacts --timeout=5m
-kubectl -n kube-system rollout status ds/gvisor-installer --timeout=10m
+usage() {
+    cat >&2 <<'USAGE'
+usage: run-matrix.sh [--list-cells | --render-manifests <dir> | --run]
 
-mkdir -p "$OUT"
-
-# --- the gate -------------------------------------------------------------------------------------------
-verify_cell() { # cell runtime cpu idle
-  local cell="$1" runtime="$2" cpu="$3" idle="$4" node hf a ok=0
-  node=$(kubectl get "pod/l3c-${cell}" -o jsonpath='{.spec.nodeName}')
-  hf=$(kubectl get pods -n kube-system -l name=l3c-hostfacts \
-        -o jsonpath="{.items[?(@.spec.nodeName=='${node}')].metadata.name}")
-  # HOST-side facts (trap M6). The sandbox cannot be trusted to describe its own cgroup — for a gVisor cell
-  # the in-pod capture is the sandbox reporting its OWN ALIBI, including the throttling counters that are the
-  # naive-cell trap's only evidence. Absent => the gate REFUSES, which is the correct outcome.
-  kubectl cp "kube-system/${hf}:/facts/${cell}.json" "$OUT/${cell}.hostfacts.json" >/dev/null 2>&1 || true
-
-  for a in "$OUT/${cell}.json"; do
-    [ -s "$a" ] || { echo "  !!! ${cell}: NO ARTIFACT (or empty) — not published"; return 1; }
-    # Flag names are `l3c-verify`'s, verified against the binary's own usage string — NOT guessed.
-    # (The first draft passed --candidate/--label-runtime/--label-cpu, none of which exist: every cell would
-    # have died on an argument error and the whole 54-cell run would have published NOTHING.)
-    # `--label-cpu-limit` takes `max|N.N`; the matrix's CPU values are already in that form.
-    # THE PRE-REGISTRATION (CLAUDE.md rule 6): gate on PHYSICS, never on the HYPOTHESIS.
-    #   spin / none  + a TIGHT quota  => `yes`  — a busy-spin loop (or the driver's PACER, for a `none` cell)
-    #                                             wants a whole core, so a tight quota MUST throttle it.
-    #   spin / none  + a GENEROUS quota => `no`  — one thread cannot exhaust 2+ CPUs. The unthrottled CONTROL.
-    #   backoff      + a TIGHT quota  => `open` — THIS IS D13'S QUESTION. A parked loop that throttles anyway
-    #                                             is D13 REFUTED: the most valuable result this campaign can
-    #                                             bring home. Gating it would delete the refutation as a fault.
-    #   backoff      + a GENEROUS quota => `no`  — a parked loop cannot exhaust 2+ CPUs. Physics again.
-    # NO `bc` (P1-3): it is absent on AL2023 and debian-slim, and an empty substitution inside a conditional
-    # does NOT trip `set -e` — it would silently mis-register every control cell.
-    local expect generous=no
-    case "$cpu" in 2|2.0|3|3.0) generous=yes ;; esac
-    if [ "$generous" = yes ]; then
-      expect=no                                     # one thread cannot exhaust 2+ CPUs. PHYSICS.
-    elif [ "$idle" = "backoff" ]; then
-      expect=open      # D13'S QUESTION: a parked loop that throttles anyway is D13 REFUTED. Disclose, never gate.
-    else
-      expect=yes       # a spin cell (or a `none` cell, whose busy-spinning PACER burns the CPU instead) under
-    fi                 # a tight quota MUST throttle. PHYSICS.
-    # --subject-facts: for a TWO-container cell the artifact's emitter is the DRIVER, which cannot see the
-    # subject's cgroup. The SUBJECT writes its own via `conclave-node --env-out`. Absent => the gate REFUSES
-    # (it will not authenticate a cell against the wrong container's facts).
-    local subj=()
-    # `-s` (NON-EMPTY), never `-f`: a two-container cell writes this via `conclave-node --env-out`; a
-    # single-container cell never does, and the failed `cat` below still LEAVES A ZERO-BYTE FILE behind.
-    [ -s "$OUT/${cell}.subject.json" ] && subj=(--subject-facts "$OUT/${cell}.subject.json")
-    if "$L3C_VERIFY" --cell "$a" --host-facts "$OUT/${cell}.hostfacts.json" \
-                  --expect-cell "$cell" \
-                  --label-sandbox "$runtime" --label-cpu-limit "$cpu" --label-idle "$idle" \
-                  --label-expect-throttle "$expect" "${subj[@]}" \
-                  >>"$OUT/${cell}.verify.txt" 2>&1; then
-      echo "  PUBLISH ${cell}"
-    else
-      echo "  !!! REFUSED ${cell} — NOT published (see $OUT/${cell}.verify.txt)"; ok=1
-    fi
-  done
-  return $ok
+  --list-cells            ONE JSON object per PLANNED EXECUTION (cell × replica × run) on stdout, exit 0.
+                          No cluster, no $IMAGE, no kubectl — a pure enumeration cannot need any of them,
+                          and if it did, the plan could not be checked BEFORE the money is spent.
+  --render-manifests DIR  render every planned execution's manifests into DIR. No cluster, no kubectl.
+  --run                   run the matrix (needs $IMAGE, a cluster, and the smoke's PREFLIGHT-OK receipt).
+USAGE
 }
 
-run_pod() { # cell manifest runtime cpu idle
-  local cell="$1" manifest="$2" runtime="$3" cpu="$4" idle="$5"
-  kubectl delete pod "l3c-${cell}" --ignore-not-found --wait=true >/dev/null 2>&1 || true
-  kubectl apply -f "$manifest" >/dev/null
-  if ! kubectl wait --for=jsonpath='{.status.phase}'=Succeeded "pod/l3c-${cell}" --timeout=25m; then
-    echo "  !!! ${cell}: pod did not Succeed — NOT published. Logs:"
-    kubectl logs "pod/l3c-${cell}" --all-containers --tail=40 || true
+# ═══════════════════════════════════════════════════════════════════════════════════════════════════════
+# ★ THE ONE ENUMERATION ★  Everything below iterates THIS. There is no other list.
+# ═══════════════════════════════════════════════════════════════════════════════════════════════════════
+enumerate_executions() {
+    require_tool jq
+    [ -f "$MATRIX" ] || probe_die "the RATIFIED matrix $MATRIX is missing — there is nothing to run, and a
+  runner that invents its own cell list is precisely the defect (RC7) this file exists to make impossible."
+    jq -c '
+        .replicas as $replicas
+        | .runs as $runs
+        | .cells[] as $cell
+        | range(1; $replicas + 1) as $replica
+        | range(1; $runs + 1) as $run
+        | $cell + {replica: $replica, run: $run}
+    ' "$MATRIX"
+}
+
+field() { # <exec-json> <field>
+    printf '%s' "$1" | jq -r ".$2"
+}
+
+# The execution KEY: unique per (cell, replica, run). It names the pod, the artifact, the facts file, the
+# window marks, `--run` AND `--expect-cell` — all of them, deliberately:
+#   * `floor --mark-window` names its marks by the `--run` id, and `l3c-verify --window-marks` finds them by
+#     `--expect-cell`. Those two MUST be the same string or the gate finds no bracket and REFUSES.
+#   * D6 / the N=3×M=3 HARD PREREQ: nine same-named pods per cell against one cell-keyed facts file is a
+#     silent run-mixer. Keying every artifact by the EXECUTION makes a cross-run bracket impossible.
+execution_key() { # <exec-json>
+    printf '%s' "$1" | jq -r '"\(.cell)-n\(.replica)-r\(.run)"'
+}
+
+# `cpu` label → milli-cores, mirroring `conclave_bench::env::label_millicpu` (which is the authority: the
+# ratified-parameter oracle parses the same strings with it). Needed here only to SPLIT a single-pod session
+# cell's pod quota across its two containers — the pod slice's `cpu.max` is the SUM of the container limits.
+to_millicores() { # <cpu-label>
+    if [ "$1" = "max" ]; then
+        printf 'max'
+        return
+    fi
+    local whole="${1%%.*}" frac=""
+    case "$1" in *.*) frac="${1#*.}" ;; esac
+    frac="${frac}000"
+    frac="${frac:0:3}"
+    printf '%d' "$((whole * 1000 + 10#$frac))"
+}
+
+# ── COMMAND LINES. Derived in ONE place from the ratified cell, so a probe cannot be enumerated one way and
+#    executed another.
+#
+# `--mark-window` goes to EXACTLY ONE process per execution: the one that runs the SWEEP (`floor`). Two
+# writers would race on the same `<key>.sweep-begin` and its mtime would be the LAST toucher's — the bracket
+# must be the MEASUREMENT's, not the pod's (D3: pod creation is not measurement start). `conclave-node`
+# accepts the flag and is deliberately NOT given it.
+#
+# ★ THE METRIC ID IS **DERIVED FROM THE ADDRESS**, NEVER FROM A FLAG (`tcp_metric_for`, `session_metric_for`).
+#   A loopback peer/bind ⇒ the committed loopback ids (`tcp-loopback-rt`, `session-tcp-rt`); a ROUTABLE one ⇒
+#   the pod2pod ids (`tcp-pod2pod-rt`, `session-pod2pod-rt`). So the runner cannot record a pod-to-pod path
+#   under the committed loopback baseline's id even by mistake — and `matrix.json` declares exactly the ids
+#   these addresses produce.
+floor_command() { # <exec-json> <key> <mode: solo|listen-loopback|listen-podip|peer> <peer-ip>
+    local exec_json="$1" key="$2" mode="$3" peer_ip="$4"
+    local probe idle note wire=""
+    probe=$(field "$exec_json" probe)
+    idle=$(field "$exec_json" idle)
+    note="L3.C cell=$(field "$exec_json" cell) replica=$(field "$exec_json" replica) run=$(field "$exec_json" run) (D16; DISCLOSED, NON-GATING)"
+
+    case "$mode" in
+    solo) wire="" ;;
+    # DEFAULT bind address — NO `--listen-addr`. This is the topology the committed `session-tcp-rt` baseline
+    # was recorded through, which is why the single-pod session cell keeps that metric id.
+    listen-loopback) wire="--listen ${PEER_PORT} --listen-timeout 300" ;;
+    # The pod IP, via the downward API. `$(POD_IP)` is expanded by the KUBELET, not by the shell — never
+    # 0.0.0.0, so the §7 posture stays as tight as a pod allows. A routable bind ⇒ `session-pod2pod-rt`.
+    listen-podip) wire="--listen ${PEER_PORT} --listen-addr \$(POD_IP) --listen-timeout 300" ;;
+    # `floor --probe tcp --peer <ip:port>` CONNECTS OUT to a `tcp-echo --listen` in the peer pod. floor is the
+    # measured process here (it is a FLOOR), so it runs in the SUBJECT pod — and because it does not `--listen`,
+    # it stamps its cgroup facts into `env_facts` (the SUBJECT's slot), which is exactly right.
+    peer)
+        [ -n "$peer_ip" ] || probe_die "floor_command: --peer mode without a peer IP"
+        wire="--peer ${peer_ip}:${PEER_PORT}"
+        ;;
+    *) probe_die "floor_command: unknown mode $mode" ;;
+    esac
+
+    case "$probe" in
+    ring | framed)
+        printf 'floor --probe %s --rates %s --n %s --mark-window %s --out %s/%s.json --env-note "%s" --run "%s"' \
+            "$probe" "$RATES" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
+        ;;
+    # M3: `--read-timeout 30`. The committed default is 1 s, and a >1 s CFS-throttle stall would become a
+    # LostSample that VOIDS THE WHOLE RATE — deleting the exact tail this campaign came for.
+    tcp | tcp-pod2pod)
+        printf 'floor --probe tcp %s --rates %s --n %s --read-timeout 30 --mark-window %s --out %s/%s.json --env-note "%s" --run "%s"' \
+            "$wire" "$RATES" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
+        ;;
+    log)
+        printf 'floor --probe log --idle %s --rates %s --n %s --mark-window %s --out %s/%s.json --env-note "%s" --run "%s"' \
+            "$idle" "$RATES" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
+        ;;
+    cadence)
+        printf 'floor --probe cadence --idle %s --duration %s --mark-window %s --out %s/%s.json --env-note "%s" --run "%s"' \
+            "$idle" "$CADENCE_SECS" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
+        ;;
+    session)
+        # `--idle` is NOT passed: floor's session arm ignores it (the NODE takes its own `--idle`), and a flag
+        # that is accepted-and-ignored reads as a label somebody set.
+        printf 'floor --probe session %s --rates %s --n %s --read-timeout 30 --mark-window %s --out %s/%s.json --env-note "%s" --run "%s"' \
+            "$wire" "$RATES" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
+        ;;
+    *)
+        probe_die "unknown probe \`$probe\` in the ratified matrix — the runner REFUSES to invent a command
+  line for a cell whose CPU demand nobody derived."
+        ;;
+    esac
+}
+
+# The SUBJECT node's command in a session cell (single-pod: loopback; two-pod: the driver's pod IP).
+# `--timeout 300` caps a failed cell at five minutes: today a failed driver leaves the node BUSY-SPINNING A
+# CORE FOR AN HOUR beside every subsequent cell on the same box.
+node_command() { # <exec-json> <key> <connect-ip>
+    local exec_json="$1" key="$2" ip="$3"
+    [ -n "$ip" ] || probe_die "node_command: no connect IP"
+    printf 'conclave-node --connect %s:%s --connect-timeout 120 --idle %s --timeout 300 --log-capacity %s --env-out %s/%s.subject.json' \
+        "$ip" "$PEER_PORT" "$(field "$exec_json" idle)" "$LOG_CAPACITY" "$OUT_DIR_IN_POD" "$key"
+}
+
+# ── render a template: `render <template> NAME=VALUE …`. No value may contain `|` (the sed delimiter).
+render() {
+    local template="$1"
+    shift
+    local args=() kv name value
+    for kv in "$@"; do
+        name="${kv%%=*}"
+        value="${kv#*=}"
+        args+=(-e "s|__${name}__|${value}|g")
+    done
+    sed "${args[@]}" "$template"
+}
+
+runtime_line() { # <runtime>  — the runtimeClassName line, or nothing for runc (the node's default handler)
+    case "$1" in
+    gvisor) printf 'runtimeClassName: gvisor' ;;
+    runc) printf '' ;;
+    *) probe_die "unknown runtime $1" ;;
+    esac
+}
+
+# The subject's CPU request / limit.
+#   * A QUOTA'D cell is Guaranteed (requests == limits), so the pod slice's `cpu.max` IS the cell's label and
+#     the host-side gate can authenticate the label against the kernel.
+#   * `cpu: max` is UNQUOTA'D BY CONSTRUCTION — there is no way to express "no CFS quota" in a Guaranteed
+#     pod. The cell is Burstable and its slice lives under `kubepods-burstable.slice/`. MEASURED locally: an
+#     unquota'd cgroup reports `cpu.max = max 100000`, `nr_periods = 0`, `nr_throttled = 0` and a FULL
+#     `usage_usec` — exactly what DEBT-7's coefficient needs, and why D4's `nr_periods == 0 ⇒ REFUSE` tooth
+#     is conditioned on a quota being ATTACHED.
+cpu_request() { # <cpu> <demand-millicores>
+    if [ "$1" = "max" ]; then printf '%sm' "$2"; else printf '%s' "$1"; fi
+}
+cpu_limit_line() { # <cpu>
+    if [ "$1" = "max" ]; then printf ''; else printf 'cpu: "%s"' "$1"; fi
+}
+
+# ── render ONE planned execution's manifests. Pure: no cluster, no kubectl. `<peer-ip>` is a placeholder when
+#    rendering offline and the REAL pod IP when running.
+render_subject() { # <exec-json> <key> <node> <peer-ip> -> stdout
+    local exec_json="$1" key="$2" node="$3" peer_ip="$4"
+    local cpu demand geometry probe rline cpureq cpulim
+    cpu=$(field "$exec_json" cpu)
+    demand=$(field "$exec_json" demand_millicores)
+    geometry=$(field "$exec_json" geometry)
+    probe=$(field "$exec_json" probe)
+    rline=$(runtime_line "$(field "$exec_json" runtime)")
+    cpureq=$(cpu_request "$cpu" "$demand")
+    cpulim=$(cpu_limit_line "$cpu")
+
+    if [ "$geometry" = "single-pod" ] && [ "$probe" = "session" ]; then
+        # THE GEOMETRY CONTROL. The pod slice's quota is the SUM of the two containers' limits, so the cell's
+        # `cpu` label is SPLIT between them: the driver needs its own cgroup (that split IS the M1 fix under
+        # runc) and the node needs the rest. MEASURED (docker --cpus=0.5, the same shared-cgroup shape): the
+        # cell still produces a curve, but its p99 is 54 ms of pure CFS stall and the pacer is starved
+        # alongside the subject — DISCLOSED, and the reason the attributable CNI-hop number comes from the
+        # UNQUOTA'D pair, where neither half throttles.
+        local milli driver_milli node_milli driver_req driver_lim node_req node_lim
+        milli=$(to_millicores "$cpu")
+        if [ "$milli" = "max" ]; then
+            driver_req="$DRIVER_CPU"
+            node_req="1000m"
+            driver_lim=""
+            node_lim=""
+        else
+            driver_milli=$((milli / 2))
+            node_milli=$((milli - driver_milli))
+            driver_req="${driver_milli}m"
+            node_req="${node_milli}m"
+            driver_lim="cpu: \"${driver_milli}m\""
+            node_lim="cpu: \"${node_milli}m\""
+        fi
+        # No RUNTIME_LINE: this geometry is runc-ONLY (M9), and the template has no placeholder for one.
+        render "$HERE/pod-session.yaml" \
+            "CELL=$key" "NODE=$node" \
+            "DRIVER_CPU_REQUEST=$driver_req" "DRIVER_CPU_LIMIT_LINE=$driver_lim" \
+            "NODE_CPU_REQUEST=$node_req" "NODE_CPU_LIMIT_LINE=$node_lim" \
+            "IMAGE=$IMAGE" \
+            "DRIVER_COMMAND=$(floor_command "$exec_json" "$key" listen-loopback "")" \
+            "NODE_COMMAND=$(node_command "$exec_json" "$key" 127.0.0.1)"
+        return
+    fi
+
+    local command
+    case "${geometry}:${probe}" in
+    # The node connects to the driver pod's `floor --probe session --listen`.
+    two-pod:session) command=$(node_command "$exec_json" "$key" "$peer_ip") ;;
+    # The FLOOR connects OUT to the peer pod's `tcp-echo --listen`. floor is the measured process, so it lives
+    # HERE, in the subject. (Both two-pod geometries therefore create the PEER first and read its pod IP —
+    # there is no inverted case. My first draft had one, from assuming `tcp-echo` could only `--connect`; the
+    # binary's own usage string says otherwise, and rule 2 exists for exactly that.)
+    two-pod:tcp-pod2pod) command=$(floor_command "$exec_json" "$key" peer "$peer_ip") ;;
+    single-pod:*) command=$(floor_command "$exec_json" "$key" solo "") ;;
+    *) probe_die "no subject command for ${geometry}/${probe}" ;;
+    esac
+    render "$HERE/pod-single.yaml" \
+        "CELL=$key" "RUNTIME_LINE=$rline" "NODE=$node" \
+        "CPU_REQUEST=$cpureq" "CPU_LIMIT_LINE=$cpulim" \
+        "IMAGE=$IMAGE" "COMMAND=$command"
+}
+
+# The PEER/DRIVER pod. In BOTH two-pod geometries it is the LISTENER, so it is created FIRST and the subject
+# is rendered against its pod IP.
+render_peer() { # <exec-json> <key> <node> -> stdout
+    local exec_json="$1" key="$2" node="$3"
+    local probe command
+    probe=$(field "$exec_json" probe)
+    case "$probe" in
+    # `tcp-echo --listen <addr>` binds ITS OWN pod IP (downward API, kubelet-expanded) and accepts ONE driver.
+    # `--accept-timeout 600` covers the subject pod's schedule + image start + connect; if the driver never
+    # arrives, the peer exits rather than sitting on the node forever beside the next cell.
+    tcp-pod2pod) command="tcp-echo --listen \$(POD_IP):${PEER_PORT} --accept-timeout 600" ;;
+    session) command=$(floor_command "$exec_json" "$key" listen-podip "") ;;
+    *) probe_die "probe $probe has no two-pod peer" ;;
+    esac
+    render "$HERE/pod-driver.yaml" \
+        "CELL=$key" "NODE=$node" "CPU_REQUEST=$DRIVER_CPU" "CPU_LIMIT_LINE=cpu: \"$DRIVER_CPU\"" \
+        "IMAGE=$IMAGE" "COMMAND=$command"
+}
+
+# Render EVERY planned execution's manifests. The runner does this before the first cell and validates each
+# one client-side: a broken template must cost 5 seconds, not the price of the matrix.
+render_all_manifests() { # <dir>
+    local dir="$1" exec_json key
+    mkdir -p "$dir"
+    while IFS= read -r exec_json; do
+        key=$(execution_key "$exec_json")
+        render_subject "$exec_json" "$key" "a-measured-node" "10.255.255.255" >"$dir/${key}.subject.yaml"
+        if [ "$(field "$exec_json" geometry)" = "two-pod" ]; then
+            render_peer "$exec_json" "$key" "a-measured-node" >"$dir/${key}.peer.yaml"
+        fi
+    done < <(enumerate_executions)
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════════════════
+# The cluster half. None of this runs for `--list-cells` / `--render-manifests`.
+# ═══════════════════════════════════════════════════════════════════════════════════════════════════════
+
+# The collector pod on a node. It is the ONLY way to reach a completed cell's artifact (`kubectl cp` is
+# exec+tar and CANNOT exec into a pod whose containers have all terminated) — and it is where the GATE runs,
+# because the window marks' HOST-SET mtimes exist only on that node.
+collector_on() { # <node>
+    kubectl get pods -n kube-system -l name=l3c-hostfacts \
+        -o jsonpath="{.items[?(@.spec.nodeName=='${1}')].metadata.name}"
+}
+
+# Read a file out of the node through the collector. FAILS CLOSED and LOUDLY: an empty artifact handed to the
+# gate is how "the pod never wrote anything" becomes "the gate refused it and nobody knows why".
+fetch_from_node() { # <collector> <path-in-pod> <local-path>
+    local tmp="${3}.tmp"
+    if ! kubectl exec -n kube-system "$1" -- cat "$2" >"$tmp"; then
+        rm -f "$tmp"
+        printf '  !!! could not read %s from the node (the error is above — it is EVIDENCE)\n' "$2" >&2
+        return 1
+    fi
+    if [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        printf '  !!! %s is EMPTY on the node — that is not evidence\n' "$2" >&2
+        return 1
+    fi
+    mv "$tmp" "$3"
+}
+
+# ── Poll a pod's `.status.phase` until it is <want> OR terminal, breaking on either (P2-9/12). Prints the
+#    final phase; returns 0 iff phase == <want>.
+#
+#    `kubectl wait --for=jsonpath='{.status.phase}'=Succeeded` CANNOT short-circuit on `Failed`: a cell that
+#    dies at second 3 burns the WHOLE 25-minute timeout before the runner learns it failed. Polling and
+#    breaking on `Succeeded|Failed` turns a failed cell from 25 wasted minutes into ~2 seconds. `sleep 2` is a
+#    2 s poll cadence, not a synchronisation primitive — the terminal states are absorbing, so the phase we
+#    print is the phase that stuck.
+wait_pod_phase() { # <pod> <timeout-seconds> <want-phase>
+    local pod="$1" timeout="$2" want="$3" waited=0 phase
+    while [ "$waited" -lt "$timeout" ]; do
+        phase=$(kubectl get "pod/$pod" --ignore-not-found -o jsonpath='{.status.phase}')
+        case "$phase" in
+        "$want")
+            printf '%s' "$phase"
+            return 0
+            ;;
+        Succeeded | Failed)
+            # A TERMINAL phase that is not the one we wanted (e.g. we waited for Running and it Failed): stop
+            # NOW instead of burning the timeout, and report it as a non-match.
+            printf '%s' "$phase"
+            return 1
+            ;;
+        esac
+        sleep 2
+        waited=$((waited + 2))
+    done
+    printf 'Timeout(last=%s)' "${phase:-<none>}"
     return 1
-  fi
-  # P0-6: read the artifacts off the hostPath VIA THE COLLECTOR (a DaemonSet, permanently Running).
-  # `kubectl cp` is exec+tar and CANNOT exec into a pod whose containers have all terminated.
-  local node hf
-  node=$(kubectl get "pod/l3c-${cell}" -o jsonpath='{.spec.nodeName}')
-  hf=$(kubectl get pods -n kube-system -l name=l3c-hostfacts \
-        -o jsonpath="{.items[?(@.spec.nodeName=='${node}')].metadata.name}")
-  # Write to a temp and only KEEP it if non-empty — a shell redirect creates the target BEFORE the command
-  # runs, so `cat missing > f || true` leaves a zero-byte `f` that every downstream `[ -f ]` then trusts.
-  for f in "${cell}.json" "${cell}.subject.json"; do
-    if kubectl exec -n kube-system "$hf" -- cat "/out/${f}" >"$OUT/${f}.tmp" 2>/dev/null && [ -s "$OUT/${f}.tmp" ]; then
-      mv "$OUT/${f}.tmp" "$OUT/${f}"
-    else
-      rm -f "$OUT/${f}.tmp" "$OUT/${f}"
+}
+
+# ── ONE PLANNED EXECUTION, end to end.
+execute_one() { # <exec-json> <node>
+    local exec_json="$1" node="$2"
+    local key cell runtime cpu probe idle expect geometry
+    key=$(execution_key "$exec_json")
+    cell=$(field "$exec_json" cell)
+    runtime=$(field "$exec_json" runtime)
+    cpu=$(field "$exec_json" cpu)
+    probe=$(field "$exec_json" probe)
+    idle=$(field "$exec_json" idle)
+    expect=$(field "$exec_json" expect_throttle)
+    geometry=$(field "$exec_json" geometry)
+
+    local subject="l3c-${key}" peer="l3c-${key}-peer" collector
+    collector=$(collector_on "$node")
+    if [ -z "$collector" ]; then
+        printf '  !!! %s: no host-facts collector on node %s — the cell would be unauthenticatable\n' \
+            "$key" "$node" >&2
+        return 1
     fi
-  done
-  verify_cell "$cell" "$runtime" "$cpu" "$idle"
+
+    printf '=== %s  [node=%s runtime=%s cpu=%s probe=%s idle=%s geometry=%s expect_throttle=%s]\n' \
+        "$key" "$node" "$runtime" "$cpu" "$probe" "$idle" "$geometry" "$expect"
+
+    # ── LIFECYCLE, BEFORE: delete BOTH pods unconditionally, and WAIT. (`--ignore-not-found` already exits 0;
+    #    a `|| true` here would hide a real failure to delete — which is CONTAMINATION, not noise.)
+    kubectl delete pod "$subject" "$peer" --ignore-not-found --wait=true
+    # ── PRE-FLIGHT: the node must be EMPTY of l3c pods. `sed -n …p` (never `grep`) so "no match" is not an
+    #    error status we would then have to swallow.
+    local on_node squatters
+    on_node=$(kubectl get pods -o jsonpath="{range .items[?(@.spec.nodeName=='${node}')]}{.metadata.name}{'\n'}{end}")
+    squatters=$(printf '%s\n' "$on_node" | sed -n 's|^\(l3c-.*\)$|\1|p')
+    if [ -n "$squatters" ]; then
+        printf '  !!! %s: node %s is NOT EMPTY — these l3c pods are still on it:\n%s\n' \
+            "$key" "$node" "$squatters" >&2
+        return 1
+    fi
+    # ── D6: the facts file, the artifact and the window marks are deleted PER EXECUTION. A stale sample from
+    #    a previous pod, bracketed against this run's marks, is a fabricated delta the gate cannot see.
+    kubectl exec -n kube-system "$collector" -- rm -f \
+        "${FACTS_DIR_IN_POD}/${key}.jsonl" "${FACTS_DIR_IN_POD}/${key}-peer.jsonl" \
+        "${OUT_DIR_IN_POD}/${key}.json" "${OUT_DIR_IN_POD}/${key}.subject.json" \
+        "${OUT_DIR_IN_POD}/${key}.sweep-begin" "${OUT_DIR_IN_POD}/${key}.sweep-end"
+
+    mkdir -p "$OUT/manifests"
+    local subject_yaml="$OUT/manifests/${key}.subject.yaml" peer_yaml="$OUT/manifests/${key}.peer.yaml"
+    local floor_pod="$subject" ip=""
+
+    case "$geometry" in
+    two-pod)
+        # ONE ORDER FOR BOTH TWO-POD GEOMETRIES: **the peer LISTENS, so the peer goes first.**
+        #   * `session`     — the peer IS the driver: `floor --probe session --listen --listen-addr $(POD_IP)`.
+        #                     It runs the sweep ⇒ it writes the artifact and marks the window.
+        #   * `tcp-pod2pod` — the peer is the echo: `tcp-echo --listen $(POD_IP):7777`. The SUBJECT runs
+        #                     `floor --probe tcp --peer <ip>` ⇒ the subject writes the artifact.
+        # (Both peers are LISTENERS in the shipped binaries. Read the usage strings, do not guess: my first
+        # draft inverted this geometry and would have rendered a `tcp-echo --connect` that does not exist.)
+        render_peer "$exec_json" "$key" "$node" >"$peer_yaml"
+        kubectl apply -f "$peer_yaml"
+        # Poll, so a peer that FAILS (bad image, OOM, bind error) aborts in ~2 s instead of burning 15 minutes.
+        if [ "$(wait_pod_phase "$peer" 900 Running)" != "Running" ]; then
+            printf '  !!! %s: the peer pod did not reach Running (it Failed or timed out) — ABORTING the cell\n' \
+                "$key" >&2
+            return 1
+        fi
+        ip=$(kubectl get "pod/$peer" -o jsonpath='{.status.podIP}')
+        if [ -z "$ip" ]; then
+            printf '  !!! %s: the peer pod has no podIP\n' "$key" >&2
+            return 1
+        fi
+        render_subject "$exec_json" "$key" "$node" "$ip" >"$subject_yaml"
+        kubectl apply -f "$subject_yaml"
+        # NOT `[ … ] && floor_pod=…` : under `set -e` a FALSE test makes that statement return 1 and kills the
+        # function. That is the M-class defect that killed the last runner on cell #1 (a `set -u` expansion).
+        if [ "$probe" = "session" ]; then
+            floor_pod="$peer" # the DRIVER runs the sweep, so IT is the pod that finishes when the measurement does
+        fi
+        ;;
+    single-pod)
+        render_subject "$exec_json" "$key" "$node" "" >"$subject_yaml"
+        kubectl apply -f "$subject_yaml"
+        ;;
+    *) probe_die "unknown geometry ${geometry}" ;;
+    esac
+
+    local failed=0
+    if [ "$geometry" = "two-pod" ]; then
+        # Both halves MUST land on the same node, or the "CNI hop" we are measuring is a cross-AZ network
+        # hop. `nodeSelector` (NEVER `nodeName`) keeps the scheduler — and with it the anti-affinity M9
+        # measured working — in the loop, so this is an ASSERTION, not a hope.
+        local subject_node peer_node
+        subject_node=$(kubectl get "pod/$subject" -o jsonpath='{.spec.nodeName}')
+        peer_node=$(kubectl get "pod/$peer" -o jsonpath='{.spec.nodeName}')
+        if [ "$subject_node" != "$peer_node" ]; then
+            printf '  !!! %s: subject on [%s] but peer on [%s] — ABORTING the cell\n' \
+                "$key" "$subject_node" "$peer_node" >&2
+            kubectl delete pod "$subject" "$peer" --ignore-not-found --wait=true
+            return 1
+        fi
+    fi
+
+    # ── WAIT on the pod that runs the SWEEP: it is the one that finishes when the MEASUREMENT is over. Poll
+    #    (P2-9/12), so a cell that FAILS mid-sweep aborts in ~2 s instead of holding the node for 25 minutes.
+    local sweep_phase
+    sweep_phase=$(wait_pod_phase "$floor_pod" 1500 Succeeded)
+    if [ "$sweep_phase" != "Succeeded" ]; then
+        printf '  !!! %s: %s did not Succeed (phase=%s) — NOT published. Logs:\n' \
+            "$key" "$floor_pod" "$sweep_phase" >&2
+        if ! kubectl logs "pod/$floor_pod" --all-containers --tail=40; then
+            printf '  !!! %s: …and its logs are unreadable too\n' "$key" >&2
+        fi
+        failed=1
+    fi
+
+    # ── The evidence, THROUGH THE COLLECTOR (the cell's containers have terminated).
+    if [ "$failed" -eq 0 ]; then
+        fetch_from_node "$collector" "${OUT_DIR_IN_POD}/${key}.json" "$OUT/${key}.json" || failed=1
+    fi
+    if [ "$failed" -eq 0 ]; then
+        fetch_from_node "$collector" "${FACTS_DIR_IN_POD}/${key}.jsonl" "$OUT/${key}.hostfacts.jsonl" || failed=1
+    fi
+    # ── THE INSTRUMENT'S OWN CGROUP (two-pod cells). The driver is Guaranteed at an EXPLICIT limit precisely
+    #    so this file exists and can answer *"did the pacer itself throttle — and therefore manufacture this
+    #    curve?"*. For `tcp-pod2pod` the peer is the ECHO: a throttled echo peer inflates every measured RTT,
+    #    so the tail would be the PEER's, not the subject's. CLAUDE.md rule 4 is not a preference — a cell
+    #    whose instrument-integrity cannot be READ has not proven it ran outside the subject's cgroup, so it
+    #    is not evidence. FAIL CLOSED.
+    if [ "$failed" -eq 0 ] && [ "$geometry" = "two-pod" ]; then
+        fetch_from_node "$collector" "${FACTS_DIR_IN_POD}/${key}-peer.jsonl" \
+            "$OUT/${key}-peer.hostfacts.jsonl" || failed=1
+    fi
+
+    # ── THE GATE, RUN ON THE NODE. The window marks' mtimes are set by the HOST kernel and exist only there;
+    #    copying them to a laptop would hand the gate a timestamp set by `tar`. The REAL producer's bytes go
+    #    to the REAL consumer with no transport in between (CLAUDE.md rule 3).
+    if [ "$failed" -eq 0 ]; then
+        local uid
+        uid=$(kubectl get "pod/$subject" -o jsonpath='{.metadata.uid}')
+        if [ -z "$uid" ]; then
+            printf '  !!! %s: cannot read the subject pod UID — the facts cannot be bound to THIS run (D6)\n' \
+                "$key" >&2
+            failed=1
+        else
+            # RECORDED, because the pod is deleted at the end of this function and the UID dies with it. D6:
+            # `--expect-cell` is MATHEMATICALLY INVARIANT to the stale-facts error it was documented to catch
+            # (the cell name is identical on every re-run, forever; the term that changes — the pod UID —
+            # appears nowhere in the comparison). The UID is the only thing that binds these facts to THIS RUN,
+            # so it is kept as evidence and re-used by anything that re-examines the cell (smoke.sh does).
+            printf '%s' "$uid" >"$OUT/${key}.pod-uid"
+        fi
+    fi
+    if [ "$failed" -eq 0 ]; then
+        # A two-pod / two-container cell's artifact is written by the DRIVER, which cannot see the SUBJECT's
+        # cgroup. The subject writes its own facts (`conclave-node --env-out`); absent ⇒ the gate refuses.
+        local subject_facts=()
+        if [ "$probe" = "session" ] &&
+            kubectl exec -n kube-system "$collector" -- test -s "${OUT_DIR_IN_POD}/${key}.subject.json"; then
+            subject_facts=(--subject-facts "${OUT_DIR_IN_POD}/${key}.subject.json")
+        fi
+        # FIND-2-3: the INSTRUMENT'S facts (the driver/echo peer, fetched above) are now READ by the gate, not
+        # merely declared "FAIL CLOSED" and left phantom. `--instrument-facts` REFUSES the cell if the pacer
+        # (session) or the echo (tcp-pod2pod) throttled DURING the measurement window — a throttled instrument
+        # manufactures the curve (rule 4), so a two-pod cell whose peer throttled is not evidence.
+        local instrument_facts=()
+        if [ "$geometry" = "two-pod" ]; then
+            instrument_facts=(--instrument-facts "${FACTS_DIR_IN_POD}/${key}-peer.jsonl")
+        fi
+        if kubectl exec -n kube-system "$collector" -- l3c-verify \
+            --cell "${OUT_DIR_IN_POD}/${key}.json" \
+            --host-facts "${FACTS_DIR_IN_POD}/${key}.jsonl" \
+            --window-marks "$OUT_DIR_IN_POD" \
+            --expect-cell "$key" \
+            --expect-pod-uid "$uid" \
+            --label-sandbox "$runtime" \
+            --label-cpu-limit "$cpu" \
+            --label-idle "$idle" \
+            --label-expect-throttle "$expect" \
+            ${subject_facts[@]+"${subject_facts[@]}"} \
+            ${instrument_facts[@]+"${instrument_facts[@]}"} >"$OUT/${key}.verify.txt" 2>&1; then
+            printf '  PUBLISH %s\n' "$key"
+        else
+            printf '  !!! REFUSED %s — NOT published (see %s)\n' "$key" "$OUT/${key}.verify.txt" >&2
+            failed=1
+        fi
+    fi
+
+    # ── LIFECYCLE, AFTER: unconditionally, both pods, and WAIT. The next cell on this node starts clean.
+    kubectl delete pod "$subject" "$peer" --ignore-not-found --wait=true
+    return "$failed"
 }
 
-render() { # template + substitutions on stdin -> stdout
-  sed -e "s|__CELL__|${CELL}|g" -e "s|__RUNTIME__|${RC}|g" -e "s|__NODE_CPU__|${CPU}|g" \
-      -e "s|__PROBE__|${PROBE}|g" -e "s|__IDLE__|${IDLE}|g" -e "s|__IDLE_ARG__|${IDLE_ARG}|g" \
-      -e "s|__PROBE_ARGS__|${PROBE_ARGS}|g" -e "s|__RATES__|${RATES}|g" \
-      -e "s|__IMAGE__|${IMAGE}|g" -e "s|__LOG_CAPACITY__|${LOG_CAPACITY}|g" "$1"
+# ── ONE MEASURED NODE: this replica's executions, SERIALLY (one cell per node at a time).
+#    ★ It iterates `enumerate_executions` — THE SAME FUNCTION `--list-cells` prints. The replica filter is a
+#      PROJECTION of the one list, never a second list. ★
+#    The N replicas run in PARALLEL, one per node. (The correction that cost a review round: the
+#    `requiredDuringScheduling` anti-affinity's topologyKey is `kubernetes.io/hostname`, so it forbids two
+#    cells PER NODE, not per cluster. It serialized on the ONE-NODE smoke cluster and a VENUE property was
+#    promoted into a DESIGN property.)
+run_replica() { # <replica> <node>
+    local replica="$1" node="$2" exec_json
+    while IFS= read -r exec_json; do
+        [ "$(field "$exec_json" replica)" = "$replica" ] || continue
+        if ! execute_one "$exec_json" "$node"; then
+            printf '%s\n' "$(execution_key "$exec_json")" >>"$OUT/failed.$replica"
+        fi
+    done < <(enumerate_executions)
 }
 
-failed=()
-for RUNTIME in runc gvisor; do
-  RC=""; [ "$RUNTIME" = "gvisor" ] && RC="runtimeClassName: gvisor"
-  for CPU in 2 1 0.5; do
+# ── FF5: the smoke's receipt. This runner REFUSES TO START without it. It is bound to the IMAGE DIGEST (the
+#    digest check is `require_running_image_digest`, AFTER the collector rolls out — the collector must be
+#    running to read its imageID) — NOT to HEAD (P2-8: the smoke's "COMMIT the evidence" step moves HEAD, so a
+#    HEAD-equality gate deadlocks; the digest is the immutable binding).
+require_preflight() {
+    require_tool jq
+    [ -f "$PREFLIGHT" ] || probe_die "no PREFLIGHT-OK receipt at $PREFLIGHT.
 
-    # ---- session: the ONLY two-container cell, and the CLEAN instrument -----------------------------
-    # M1: the quota is on `conclave-node` ALONE; the busy-spinning driver sits in its own generous cgroup and
-    # therefore cannot throttle the subject. This is the PRIMARY D13 instrument and carries hypothesis (b)'s
-    # clean syscall-bound evidence. `--idle` is varied because a cell that cannot vary it cannot test D13 at
-    # all — hypothesis (c) would be silently untestable WHILE APPEARING COVERED.
-    for IDLE in spin backoff; do
-      # P0-1: `set -u` + render()'s unconditional ${IDLE_ARG}/${PROBE_ARGS} expansion killed the script on
-      # cell #1. pod-session.yaml has no such placeholders, but the EXPANSION still happens. Set them empty.
-      PROBE=session; CELL="${RUNTIME}-cpu${CPU}-session-${IDLE}"
-      IDLE_ARG=""; PROBE_ARGS=""
-      echo "=== ${CELL} (2-container: quota on conclave-node ONLY) ==="
-      render "$HERE/pod-session.yaml" >"$OUT/${CELL}.pod.yaml"
-      run_pod "$CELL" "$OUT/${CELL}.pod.yaml" "$RUNTIME" "$CPU" "$IDLE" || failed+=("$CELL")
+  \`smoke.sh\` is the MANDATORY EXIT CRITERION (CLAUDE.md rule 3) and the ONLY thing that has ever fed the
+  REAL collector's REAL bytes to the REAL gate on a REAL node, in all four geometries. Five separate P0s each
+  zeroed a whole 54-cell run on their own. RUN THE SMOKE."
+    local ok image
+    ok=$(jq -r '.preflight' "$PREFLIGHT")
+    [ "$ok" = "OK" ] || probe_die "the preflight receipt does not say OK: $PREFLIGHT"
+    image=$(jq -r '.image' "$PREFLIGHT")
+    [ "$image" = "$IMAGE" ] || probe_die "the preflight receipt was written for IMAGE=$image but this run uses
+  IMAGE=$IMAGE. A smoke that validated a DIFFERENT image has validated nothing about this one."
+    jq -e 'all(.verdicts[]; . == "PASS")' "$PREFLIGHT" >/dev/null \
+        || probe_die "the preflight receipt carries a verdict that is not PASS: $(jq -c '.verdicts' "$PREFLIGHT")"
+
+    # M4 (FIND-2-8): DEMAND IS A MEASURED FACT. The smoke measured the real pod-slice demand of each cpu:max
+    # cadence cell's (runtime, probe, geometry) class — a gVisor slice's includes the sentry tax D9's model
+    # OMITS. REFUSE if any ratified `demand_millicores` is >20% BELOW its class's measured demand: D9's
+    # `no ⇒ demand ≤ 0.5×quota` legality proof computed from a demand that understates reality passes a control
+    # that is really contaminated. (`5·declared < 4·measured` ⟺ `declared < 0.8·measured`, integer-exact.)
+    local cell_json runtime probe geometry declared class measured cell_name
+    while IFS= read -r cell_json; do
+        runtime=$(field "$cell_json" runtime)
+        probe=$(field "$cell_json" probe)
+        geometry=$(field "$cell_json" geometry)
+        declared=$(field "$cell_json" demand_millicores)
+        cell_name=$(field "$cell_json" cell)
+        class="${runtime}|${probe}|${geometry}"
+        measured=$(jq -r --arg c "$class" '.measured_demand[$c] // "none"' "$PREFLIGHT")
+        # Only classes the smoke MEASURED (the cpu:max cadence cells) are gated; the rest have no comparand.
+        if [ "$measured" = "none" ]; then
+            continue
+        fi
+        if [ "$((declared * 5))" -lt "$((measured * 4))" ]; then
+            probe_die "M4 / FIND-2-8: cell \`$cell_name\` declares demand ${declared} mc, but its
+  (runtime,probe,geometry) class \`$class\` MEASURED ${measured} mc in the smoke — MORE than 20% higher. The
+  ratified demand UNDERSTATES the real pod-slice demand (a gVisor slice carries the sentry tax D9's model
+  omits), so this cell's D9 legality proof (\`no ⇒ demand ≤ 0.5×quota\`, \`yes ⇒ demand ≥ 1.5×quota\`) is
+  computed from a fiction. Re-derive \`demand_millicores\` for this class from the MEASURED value in
+  $PREFLIGHT and re-ratify the matrix — do NOT route around it."
+        fi
+    done < <(jq -c '.cells[]' "$MATRIX")
+
+    printf 'PREFLIGHT-OK accepted: image=%s (git provenance=%s)\n' "$image" "$(jq -r '.git' "$PREFLIGHT")"
+}
+
+# ── P2-8: bind the receipt to the IMAGE DIGEST. Run AFTER the collector rolls out (its imageID is only
+#    readable when it is running). A re-pushed mutable tag between the smoke and this run would otherwise
+#    validate one image and run another.
+require_running_image_digest() {
+    local running receipt
+    running=$(kubectl get pods -n kube-system -l name=l3c-hostfacts \
+        -o jsonpath='{.items[0].status.containerStatuses[0].imageID}')
+    receipt=$(jq -r '.image_digest' "$PREFLIGHT")
+    [ -n "$running" ] || probe_die "cannot read the running collector's imageID — the receipt cannot be bound
+  to the image DIGEST (P2-8). The collector is not reporting a container status."
+    [ "$running" = "$receipt" ] || probe_die "the smoke validated collector image DIGEST
+    $receipt
+  but the collector now running on the matrix cluster is
+    $running
+  A mutable tag ($IMAGE) was re-pushed between the smoke and this run — the smoke validated a DIFFERENT image.
+  Re-run the smoke against the image this matrix will actually use."
+    printf 'IMAGE-DIGEST accepted: %s\n' "$running"
+}
+
+main() {
+    case "${1:---run}" in
+    --list-cells)
+        enumerate_executions
+        exit 0
+        ;;
+    --render-manifests)
+        IMAGE="${IMAGE:-IMAGE-NOT-SET}"
+        render_all_manifests "${2:?--render-manifests requires a directory}"
+        exit 0
+        ;;
+    --run) ;;
+    *)
+        usage
+        exit 2
+        ;;
+    esac
+
+    require_tool kubectl jq sed
+    IMAGE="${IMAGE:?set IMAGE to the ECR ref}"
+    require_preflight
+    mkdir -p "$OUT" "$OUT/manifests"
+
+    # P2: the DaemonSets are not optional — without the collector there are NO host facts and every cell is
+    # refused AFTER the run is paid for. APPLY them (idempotent), then ASSERT the rollout. Applying here and
+    # not in a runbook step is deliberate: the smoke runs on its OWN cluster, which it destroys, so the matrix
+    # cluster has never seen them. "The operator remembers to apply the collector" is not a mechanism.
+    # ★ SEQUENCE THE APPLIES (P1-4). ★ The collector reads `runsc --version` ONCE at startup and the gate
+    # REFUSES a gVisor cell whose `runtime_version` is `LookupFailed`. Apply BOTH and wait on BOTH and the
+    # collector can start before the installer's `cp runsc` lands ⇒ a PERMANENT LookupFailed ⇒ every cell on
+    # that node refused. So the installer's rollout must COMPLETE before the collector is even applied.
+    kubectl apply -f "$HERE/gvisor-installer.yaml"
+    kubectl -n kube-system rollout status ds/gvisor-installer --timeout=10m
+    render "$HERE/hostfacts-collector.yaml" "IMAGE=$IMAGE" | kubectl apply -f -
+    kubectl -n kube-system rollout status ds/l3c-hostfacts --timeout=5m
+
+    # The GATE must EXIST where we will run it. A bare `l3c-verify` that is not there exits 127, the `if`
+    # takes the else branch, and EVERY cell prints "REFUSED" — a missing binary masquerading as the gate.
+    local first_collector
+    first_collector=$(kubectl get pods -n kube-system -l name=l3c-hostfacts -o jsonpath='{.items[0].metadata.name}')
+    [ -n "$first_collector" ] || probe_die "no l3c-hostfacts pod exists — no cell could be authenticated"
+    kubectl exec -n kube-system "$first_collector" -- l3c-verify --help >/dev/null \
+        || probe_die "l3c-verify is not runnable inside the collector pod — the gate would be a missing binary"
+
+    # P2-8: NOW that the collector is running, bind the smoke's receipt to the image DIGEST it actually runs.
+    require_running_image_digest
+
+    # N MEASURED NODES, one replica each. D8 ratified N=3×M=3 and `cluster.yaml` provisions exactly three. A
+    # run on fewer is NOT the ratified reduction, and DEBT-7 cannot close on a single draw from a lottery S0.4
+    # measured at 5.35× spread.
+    local nodes replicas node_count
+    nodes=$(kubectl get nodes -l conclave/role=measured -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+    replicas=$(jq -r '.replicas' "$MATRIX")
+    node_count=$(printf '%s\n' "$nodes" | sed -n '/[^[:space:]]/p' | wc -l | tr -d ' ')
+    [ "$node_count" -eq "$replicas" ] || probe_die "the matrix ratifies N=$replicas replicas but the cluster
+  has $node_count measured nodes. One cell per node at a time, one replica per node, in parallel — that is
+  what N=$replicas MEANS. Fix the cluster; do not reduce the plan."
+
+    # Render EVERY planned manifest and validate it client-side. A broken template must cost five seconds,
+    # not the price of the matrix (five P0s in one round were manifest defects that nobody had executed).
+    printf 'validating every planned manifest client-side (no cluster spend)…\n'
+    render_all_manifests "$OUT/manifests-preflight"
+    local manifest
+    for manifest in "$OUT/manifests-preflight"/*.yaml; do
+        kubectl create --dry-run=client -f "$manifest" >/dev/null \
+            || probe_die "a planned manifest does not even parse: $manifest"
     done
+    printf 'every planned manifest parses.\n'
 
-    # ---- cadence: DEBT-7's cycle_cost. Its OWN cell, and CLEAN (no pacer => nothing competes) --------
-    # Depends only on (runtime, cpu, idle) — NOT on the probe — so it is 12 cells, not 60. Piggybacking it in
-    # another cell's container would both waste 48 runs AND time the duty loop in a cgroup that just ran a
-    # sweep. This is the number DEBT-7's entire ~1.63x margin rests on; it gets a cgroup of its own.
-    for IDLE in spin backoff; do
-      PROBE=cadence; CELL="${RUNTIME}-cpu${CPU}-cadence-${IDLE}"
-      IDLE_ARG="--idle ${IDLE}"; PROBE_ARGS="--duration ${CADENCE_SECS}"
-      echo "=== ${CELL} (1-container, CLEAN: no pacer) ==="
-      render "$HERE/pod-single.yaml" >"$OUT/${CELL}.pod.yaml"
-      run_pod "$CELL" "$OUT/${CELL}.pod.yaml" "$RUNTIME" "$CPU" "$IDLE" || failed+=("$CELL")
+    rm -f "$OUT"/failed.*
+
+    local replica=1 node
+    for node in $nodes; do
+        run_replica "$replica" "$node" &
+        replica=$((replica + 1))
     done
+    wait
 
-    # ---- log: the ZERO-SYSCALL control for hypothesis (b), idle varied. DISCLOSED single-container. ---
-    # If `log` inflates under gVisor too, the cost is Sentry/Go-runtime, NOT the netstack => (b) as stated is
-    # REFUTED. Single-container, so the pacer shares this cgroup: a DISCLOSED delta cell, not the primary.
-    for IDLE in spin backoff; do
-      PROBE=log; CELL="${RUNTIME}-cpu${CPU}-log-${IDLE}"
-      IDLE_ARG="--idle ${IDLE}"; PROBE_ARGS="--rates ${RATES} --n ${SAMPLES}"
-      echo "=== ${CELL} (1-container, DISCLOSED: pacer shares this cgroup) ==="
-      render "$HERE/pod-single.yaml" >"$OUT/${CELL}.pod.yaml"
-      run_pod "$CELL" "$OUT/${CELL}.pod.yaml" "$RUNTIME" "$CPU" "$IDLE" || failed+=("$CELL")
+    printf '\n==================== L3.C MATRIX COMPLETE ====================\n'
+    printf 'artifacts: %s\n' "$OUT"
+    # No `cat … || true`: a glob that matches nothing is not a failure to swallow, it is a loop that runs
+    # zero times.
+    local failures="" failure_file
+    for failure_file in "$OUT"/failed.*; do
+        [ -e "$failure_file" ] || continue
+        failures="${failures}$(cat "$failure_file")
+"
     done
+    if [ -n "$failures" ]; then
+        printf '\nREFUSED / FAILED executions — NOT evidence, NOT published:\n%s' "$failures"
+        printf '\nA refusal is the gate WORKING. Fix the cell, or record why it cannot run — do NOT route around it.\n'
+    fi
+    printf '\nNOW DESTROY THE CLUSTER:\n'
+    printf '  eksctl delete cluster -f %s/cluster.yaml --disable-nodegroup-eviction\n' "$HERE"
+}
 
-    # ---- ring / framed / tcp: no duty loop => no `--idle` to vary (it would be 2x the cells for one) ---
-    # LABEL NOTE (corrected — an earlier draft passed `spin` here and was WRONG):
-    # `--label-idle` USED to drive the naive-cell trap, so "does this cgroup busy-spin?" was the question and
-    # `spin` was arguably honest. **That is no longer true.** `--label-expect-throttle <yes|no|open>` now carries
-    # EVERY throttle semantic, so `--label-idle` is pure DESCRIPTIVE PROVENANCE: it names **the NODE's duty-loop
-    # strategy** in the published record.
-    # These probes have **NO NODE and NO DUTY LOOP.** The thing that spins is the harness PACER — a different
-    # subject entirely. Labelling them `spin` would ASSERT A DUTY LOOP BUSY-SPUN WHERE NONE EXISTS: a false
-    # label on 18 of 54 cells, contradicted by the measurement — the exact class of thing this gate exists to
-    # refuse. `none` is the only accurate value.
-    # `--label-expect-throttle` stays `yes` under a tight quota, and correctly so: the PACER does spin the
-    # cgroup, so the quota MUST bite and the naive-cell trap applies in full. The throttle expectation is about
-    # WHAT BURNS CPU IN THE CGROUP; the idle label is about WHAT THE NODE DOES. They are different questions,
-    # and separating them is what made `none` necessary rather than speculative.
-    for PROBE in ring framed tcp; do
-      IDLE=none; CELL="${RUNTIME}-cpu${CPU}-${PROBE}"
-      IDLE_ARG=""; PROBE_ARGS="--rates ${RATES} --n ${SAMPLES}"
-      [ "$PROBE" = "tcp" ] && PROBE_ARGS="${PROBE_ARGS} --read-timeout 30"
-      echo "=== ${CELL} (1-container) ==="
-      render "$HERE/pod-single.yaml" >"$OUT/${CELL}.pod.yaml"
-      run_pod "$CELL" "$OUT/${CELL}.pod.yaml" "$RUNTIME" "$CPU" "$IDLE" || failed+=("$CELL")
-    done
-
-  done
-done
-
-echo
-echo "==================== L3.C MATRIX COMPLETE ===================="
-echo "artifacts: $OUT"
-if [ ${#failed[@]} -gt 0 ]; then
-  echo
-  echo "REFUSED / FAILED cells (${#failed[@]}) — NOT evidence, NOT published:"
-  printf '  - %s\n' "${failed[@]}"
-  echo
-  echo "A refusal is the gate WORKING. Fix the cell or record why it cannot run — do NOT route around it."
+# EXECUTED ⇒ run the matrix. SOURCED ⇒ define the functions and do nothing else.
+#
+# `smoke.sh` SOURCES this file and calls `execute_one` on REAL cells from THE RATIFIED MATRIX. That is the
+# whole point of FF5: the smoke must exercise the code the campaign will actually run, on the cells the
+# campaign will actually run — not a parallel implementation of it that agrees with itself. (The last smoke
+# had its own copy of the cell pipeline AND its own copy of the evidence-reading logic. Both drifted. One of
+# them then printed a fabricated design verdict out of a schema mismatch.)
+if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
+    main "$@"
 fi
-echo
-echo "NOW DESTROY THE CLUSTER:"
-echo "  eksctl delete cluster -f $HERE/cluster.yaml --disable-nodegroup-eviction"

@@ -131,6 +131,76 @@ one of them is true.
 
 ---
 
+## ★ RC8 — THE UNAUTHENTICATED INSTRUMENT ★  *(added at L3.C-3; it outranks RC1–RC7)*
+
+> **A null result from a probe that has never produced a positive is not a fact — it is the probe's silence.**
+
+**RC1–RC7 each bind an ARTIFACT UNDER TEST** — code, a gate, a manifest, a plan. **Nothing binds the operator's
+own investigation: the shell in which the FACTS THAT BECOME PREMISES are established.** The slice's founding
+axiom is *"a measurement that cannot prove its environment is not evidence, it is a label."* **We never applied
+it to the measurements we make ABOUT the environment.** `l3c-verify` authenticates *numbers*. **Nothing
+authenticated *facts*** — and the instrument that authenticates the instrument was itself unauthenticated.
+
+RC3 is the closest relative and **explicitly did not prevent this**: RC3 binds a *fail-closed gate* (a code
+artifact, with tests). RC8's errors happened in **ad-hoc operator shell**, which produces no artifact any gate
+consumes. **It produces PREMISES.** RC2 is its inverse: RC2 is *"you wrote an invocation you never executed"*;
+RC8 is *"you EXECUTED it, it FAILED SILENTLY, and you believed its SILENCE."*
+
+### Three sub-mechanisms — all six L3.C-3 errors are one of them
+
+1. **TOOL ABSENCE.** The binary isn't there; exit `127` + `2>/dev/null` ⇒ empty output ⇒ read as a measurement.
+   → `find` is **not in `amazonlinux:2023`**. It produced **three false "no cgroup exists" verdicts** and one
+   false *"crictl is absent from the node"* — the latter **written into a durable evidence document as a
+   premise**, and it was used to justify dropping a dependency.
+2. **VISIBILITY ABSENCE.** The namespace/mount isn't there ⇒ empty. → a debug pod without `hostPID`, so host
+   `/proc/<pid>` reads returned nothing — **and the code defaulted that absence to `runc`.** (Also: a
+   `hostPath: /` mount does **NOT** include `/sys` — submounts are not recursive.)
+3. **FIELD INFIDELITY.** *The field read is not the field that identifies the thing.* → `/proc/<pid>/comm` was
+   grepped for "runsc". **gVisor's sentry re-execs itself and sets `comm` to literally `exe`**, so a real gVisor
+   cell was labelled **`runc`**. `comm` is a 15-char, **process-controlled** string; `/proc/<pid>/exe` is a
+   kernel-maintained symlink. **This is not absence at all — it is MISLEADING evidence, and no fixture can
+   catch it.**
+
+### The amplifier: THE FAILURE IS DIRECTIONAL
+
+An unauthenticated probe fails toward *"nothing is there"* / *"it's the default"* — and **a null is exactly the
+shape of a design conclusion.** *"No cgroup exists"* ⇒ **redesign the matrix**. *"It's runc"* ⇒ **the gVisor arm
+is fine**. *"crictl is absent"* ⇒ **drop crictl**.
+
+> **RC8 does not produce a wrong NUMBER. It produces a wrong DECISION — and the decision then rewrites the code
+> that RC1–RC7 guard.** That is why it outranks them. Two of the six errors were **already load-bearing in a
+> design document** before the board caught them.
+
+### The forcing functions (mechanisms, not exhortations)
+
+* **FF1 — THE POSITIVE CONTROL IS PART OF THE PROBE.** Before any silence is believed, the same command, in the
+  same context, must find something you KNOW exists. `2>/dev/null` / `|| true` **FORBIDDEN** on any command whose
+  output becomes evidence — **a greppable lint**.
+* **FF2 — THE DIFFERENTIAL CONTROL FOR ANY DISCRIMINATOR.** A probe that **assigns a label** is trusted only if,
+  in the same run, it returns **different answers on both arms of a known-different pair.** *The `comm` probe
+  answers "runc" for both runtimes and fails this in one second.* **This is the only mechanism that catches field
+  infidelity.**
+* **FF3 — THE EVIDENCE TRANSCRIPT.** No factual claim enters a durable artifact without the **exact command, its
+  EXIT STATUS, and its raw output** — and a claim of **absence** additionally requires its **positive-control
+  transcript**. Enforced **by review today; by `just test` once M1 (`evidence_transcripts.rs`) lands** — as of
+  L3.C-3 R2 nothing in `bench/tests/` reads `deploy/l3c/evidence/`, so this was corrected from a false
+  "Enforced in `just test`" claim. *(A false claim about a rule is the very thing the rule exists to prevent.)*
+* **FF4 — WORKFLOW STEP 0.5, FACT INTAKE.** The adversarial loop had steps for **code** and **none for facts**.
+  Facts now enter as *(probe + transcript + positive control)*, **reviewed by the same seats as code**. *"Ad-hoc
+  operator shell" ceases to exist as a producer of premises.*
+* **FF5 — THE RECURSION CLOSER.** The smoke test becomes **the instrument's own gate**: the real collector's real
+  output must PUBLISH the honest label **and** REFUSE a mislabelled copy of the same bytes, and the identity probe
+  must **discriminate** the runtimes. `run-matrix.sh` refuses to start without its `PREFLIGHT-OK`.
+
+### The tripwire
+
+**A RETRACTION in a durable evidence document is not a correction — it is a TRIPPED WIRE.** It means an
+unauthenticated instrument produced a premise. **Stop and go find the others.** *(`M9-EVIDENCE.md` accumulated
+**two** — `crictl is absent` and a fabricated `exe=/app/floor` — and the second was already load-bearing in the
+identity rule.)*
+
+---
+
 ## What the rigor actually bought
 
 **Every one of these was caught before a single number was published.** The instrument itself is sound: the
@@ -140,3 +210,26 @@ number moved.** The Step-4 seat's audit was explicit: **no test in this slice is
 
 The failure was never the tests. It was **twelve stories that nobody made me falsify**, three seams nobody
 crossed, and one ratified plan that nothing enforced.
+
+---
+
+## Postscript — L3.C-3: the fix for these 35 defects contained ~28 more
+
+The redesign written to close RC1–RC7 was **REJECTED by a four-seat board**, and **all four seats independently
+found the same P0**: *"the pod slice's counters start at zero, therefore the absolute value IS the delta."*
+Zero-start is true; **pod creation is not measurement start.** The lifetime counter would have made the
+naive-cell trap a rubber stamp, falsely refused every unthrottled control, and — worst — made **every backoff
+cell print "★ D13 REFUTATION CANDIDATE ★" from container start-up.** The campaign would have come home having
+"refuted" a ratified §8 decision using sandbox boot.
+
+**`bench/src/env.rs:30-35` says this will happen, in those words.** The lead had read that file, in full, in the
+same session, and quoted it approvingly — then deleted the pre/post delta machinery that exists to prevent it, in
+order to fix a *keying* bug inside it. **Mechanism-deletion dressed as root-cause analysis.**
+
+Two findings outlived the bug:
+* **A repo-wide doctrine was FALSE.** Three files asserted that removing `#[serde(default)]` makes a missing key
+  a parse error. **It does not, for any `Option<T>` — with or without the attribute.** The one time the rule
+  appeared to hold, it held by accident. ⇒ **rule 5 now reads: an evidence field must not be an `Option`;** it is
+  a non-defaulting tagged enum that names its states.
+* **RC8** (above) — named by the Step-4 seat, and it is the answer to the operator's question *"find our
+  weaknesses in implementation **or planning**."* It is a planning hole, not a coding one.

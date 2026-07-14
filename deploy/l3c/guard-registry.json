@@ -1,0 +1,28 @@
+{
+  "guards": [
+    {
+      "test": "l3c_verify_refuses_a_sandbox_label_that_contradicts_the_host_runtime_handler",
+      "hazard": "M18 — without it, an operator's `--label-sandbox` is trusted blindly, so a gVisor cell mislabelled `runc` (or a runc cell mislabelled `gvisor`) PUBLISHES. The host kernel's `/proc/<pid>/exe` identity would no longer gate the label, and every sandbox comparison in hypothesis (b) could be run under the wrong runtime and never caught."
+    },
+    {
+      "test": "l3c_verify_refuses_host_facts_it_cannot_fully_parse",
+      "hazard": "The producer/consumer seam — without it, a host-facts document the gate cannot fully deserialize (a schema drift, a missing/unknown/`null` field) could be tolerated instead of refused, and `absent != null != 0` collapses back into a silent `Ok(None)`. This is the P0 that survived 47 green tests across two rounds."
+    },
+    {
+      "test": "the_gate_consumes_the_collectors_real_output_and_reads_the_evidence_in_it",
+      "hazard": "RC3 — without it, the gate is validated against hand-built fixtures shaped like what it wants, never against the REAL `l3c-hostfacts` bytes. Both halves tested against each other's mirror validates nothing; this is the one test that feeds the real producer to the real consumer across the seam."
+    },
+    {
+      "test": "l3c_verify_publishes_the_unthrottled_control_and_refuses_a_contaminated_one",
+      "hazard": "RC6 — without it, a contaminated cell (the pacer or subject throttled inside the measured window) could PUBLISH, and an honest unthrottled control could be refused. The differential is what proves the throttle check discriminates rather than always-refusing or always-passing."
+    },
+    {
+      "test": "the_second_witness_is_host_derived_and_absent_is_not_zero",
+      "hazard": "RC5 — without it, an ABSENT host-side counter could read as `0` and publish as `did not throttle` (the outcome D13 predicts) on a fabricated witness. The host-derived second witness and the `absent != 0` rule are what keep a read failure from becoming a finding."
+    },
+    {
+      "test": "l3c_verify_refuses_any_cell_with_no_host_facts",
+      "hazard": "Without it, a cell could publish with NO host-side authentication at all — a label, not evidence. This is the floor the whole D16 campaign stands on: a number that cannot prove it ran under a quota and actually throttled is not a measurement."
+    }
+  ]
+}

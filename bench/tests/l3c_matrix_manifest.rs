@@ -1,0 +1,553 @@
+//! L3.C-3 — **THE RATIFIED-PARAMETER ORACLE** (design D8; CLAUDE.md measurement-integrity rule 7).
+//!
+//! > **★ A RATIFIED `PLAN.md` PARAMETER MUST BE ASSERTED BY AN EXECUTABLE ORACLE. ★**
+//! > The drift gate binds performance; the tests bind behaviour; **NOTHING bound a ratified PLAN decision
+//! > to the artifact meant to implement it.** PLAN ratified an N=3×M=3 reduction; the runner did N=1, and
+//! > silently dropped a whole ratified cell. ***"The plan says X" and "the code does X" are TWO DIFFERENT
+//! > FACTS — until something checks them against each other, only one of them is true.***
+//!
+//! RC7 is STILL LIVE after two review rounds. `run-matrix.sh` runs each cell **exactly once**, and every
+//! one of these is RATIFIED and UNIMPLEMENTED:
+//!  * **N=3 pods × M=3 runs** — `cluster.yaml` already provisions 3 measured nodes. **DEBT-7 cannot close
+//!    on a single draw from a lottery S0.4 measured at 5.35× spread.**
+//!  * **`tcp-pod2pod-rt`** — does not exist. *Renaming a layer cell is not running a floor cell*: the
+//!    two-pod session LAYER would have no same-geometry FLOOR to stand on (the L1/L2/L3.1a gating
+//!    discipline).
+//!  * **the cpu=3 headroom tier** — never generated. The runner's own `case` has a dead `3` branch **that
+//!    reads as coverage.**
+//!  * **the `cpumax` cadence cell** — no unquota'd cell exists (tiers are 2/1/0.5), so **no cell supplies
+//!    DEBT-7's coefficient**, which must be the UNQUOTA'D, CPU-derived spin `cycle_cost_ns`.
+//!  * **M20's drop of the tight-quota in-process cells** — `log-backoff@0.5` is still generated: an
+//!    independent second route to a fabricated D13 refutation.
+//!
+//! # The contract
+//!
+//! ```text
+//! deploy/l3c/matrix.json          the RATIFIED matrix: replicas × runs × cells (the PLAN, machine-readable)
+//! deploy/l3c/run-matrix.sh --list-cells
+//!                                 the runner's OWN enumeration: one JSON object per PLANNED EXECUTION
+//!                                 (cell × replica × run) on stdout, exit 0, WITHOUT a cluster, an image,
+//!                                 or kubectl — a pure enumeration cannot need any of them.
+//! ```
+//! **Anything emitted-and-not-ratified, or ratified-and-not-emitted, FAILS `just test`.**
+//!
+//! # Why a manifest alone would be worthless
+//!
+//! A manifest committed to match whatever the runner happens to emit is a mirror, and this file would then
+//! prove that the runner agrees with itself. So the manifest must ALSO satisfy, on its own, every ratified
+//! parameter the design names — the N, the tiers, the geometries, the controls, the drops, and D9's
+//! demand-vs-quota rule for a gated pre-registration. **The two halves are checked against the DESIGN, and
+//! then against each other.**
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use conclave_bench::env::label_millicpu;
+use serde::Deserialize;
+
+/// The RATIFIED matrix — the PLAN, in a form an oracle can read.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    /// N — measured pods per cell (D8: three, one per measured node in `cluster.yaml`).
+    replicas: u32,
+    /// M — runs per pod (D8: three; the D10 two-stage median-of-medians shape).
+    runs: u32,
+    /// The two-pod peer/driver's CPU request+limit, as a k8s millicpu string (`"2000m"`). RATIFIED
+    /// (FIND-2-4): the busy-spinning pacer is the INSTRUMENT, and CLAUDE.md rule 4 demands ≥2× its ~1-core
+    /// demand for a "will not throttle" claim. `run-matrix.sh` READS this, so the plan and the code cannot
+    /// diverge (CLAUDE.md rule 7).
+    driver_cpu: String,
+    cells: Vec<Cell>,
+}
+
+/// One ratified cell. Every field is load-bearing for at least one refusal or one attribution.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cell {
+    cell: String,
+    /// `runc` | `gvisor` — the label the gate authenticates against the host kernel's exe links.
+    runtime: String,
+    /// `max` | `3` | `2` | `1` | `0.5` — the label the gate authenticates against `cpu.max`.
+    cpu: String,
+    /// `ring` | `framed` | `tcp` | `log` | `session` | `cadence` | `tcp-pod2pod`.
+    probe: String,
+    /// The metric id the artifact carries. **THE DIFFER KEYS ON `metric`** — a pod-to-pod path recorded
+    /// under the loopback baseline's id (`session-tcp-rt`) would be diffed against a curve from a
+    /// different geometry.
+    metric: String,
+    /// `spin` | `backoff` | `none` — the NODE's duty-loop strategy (descriptive provenance).
+    idle: String,
+    /// `yes` | `no` | `open` — the cell's PRE-REGISTERED outcome. **Gate only where it is PHYSICS.**
+    expect_throttle: String,
+    /// The cell's CPU demand, in milli-cores, read from the code (D9). The harness pacer busy-spins IN THE
+    /// SAME THREAD as `round_trip()`, so `ring`/`framed`/`tcp`/a session driver demand ≈1 core; `cadence`
+    /// ≈1 core; `log` spawns the node duty loop ⇒ **≈2 cores.**
+    demand_millicores: u64,
+    /// `single-pod` | `two-pod`.
+    geometry: String,
+}
+
+/// One PLANNED EXECUTION the runner enumerates: a cell, at a replica, at a run.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Execution {
+    #[serde(flatten)]
+    cell: Cell,
+    /// 1..=N.
+    replica: u32,
+    /// 1..=M.
+    run: u32,
+}
+
+impl Execution {
+    /// A canonical, sortable key — every field, so a difference in ANY of them is a difference.
+    fn key(&self) -> String {
+        let c = &self.cell;
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|replica={}|run={}",
+            c.cell,
+            c.runtime,
+            c.cpu,
+            c.probe,
+            c.metric,
+            c.idle,
+            c.expect_throttle,
+            c.demand_millicores,
+            c.geometry,
+            self.replica,
+            self.run
+        )
+    }
+}
+
+fn deploy_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/l3c")
+}
+
+fn manifest() -> Manifest {
+    let path = deploy_dir().join("matrix.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "the RATIFIED matrix manifest {} must be committed: {e}\n\n\
+             CLAUDE.md rule 7 — a ratified PLAN parameter must be asserted by an EXECUTABLE ORACLE. Without \
+             this file, `the plan says N=3×M=3` and `the runner does N=3×M=3` are two different facts and \
+             only one of them is checked. The last time they diverged, the runner did N=1 and silently \
+             dropped a whole ratified cell — and nothing anywhere went red.",
+            path.display()
+        )
+    });
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{} must parse as the ratified matrix: {e}", path.display()))
+}
+
+/// The runner's OWN enumeration of what it will execute. Pure: no cluster, no image, no kubectl.
+fn enumerated() -> Vec<Execution> {
+    let script = deploy_dir().join("run-matrix.sh");
+    let output = Command::new("bash")
+        .arg(&script)
+        .arg("--list-cells")
+        .env_remove("IMAGE")
+        .output()
+        .expect("bash must be invocable");
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "`run-matrix.sh --list-cells` must exit ZERO and print its planned executions — WITHOUT a cluster, \
+         WITHOUT an IMAGE, and WITHOUT kubectl. An enumeration that needs a paid-for cluster to answer `what \
+         will you run?` cannot be checked against the plan before the money is spent, which is precisely when \
+         checking it is worth anything;\nprinted: {printed}"
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|e| {
+                panic!(
+                    "every line of `--list-cells` must be ONE planned execution as JSON, carrying the same \
+                     fields as the ratified manifest plus `replica` and `run`: {e}\nline: {line}"
+                )
+            })
+        })
+        .collect()
+}
+
+/// PROVES (**★ CLAUDE.md rule 7 ★**): the runner's ENUMERATED CELL LIST equals the RATIFIED list, exactly —
+/// same cells, same parameters, same N, same M. Anything emitted-and-not-ratified, or
+/// ratified-and-not-emitted, FAILS.
+///
+/// P0 MADE UN-REPEATABLE (process P0-7/P0-8, RC7, live through TWO review rounds): PLAN ratified N=3×M=3;
+/// `run-matrix.sh` runs each cell EXACTLY ONCE. It also silently drops the ratified `tcp-pod2pod-rt` floor
+/// cell and the ratified cpu=3 headroom tier — whose dead `case` branch **reads as coverage**. Nothing in
+/// the repo compares the plan to the runner, so the divergence was invisible for two rounds. **DEBT-7 cannot
+/// close on a single draw from a lottery S0.4 measured at 5.35× spread.**
+///
+/// ANTI-FAKE: the equality is a MULTISET over every field of every planned execution, including `replica`
+/// and `run` — so N=1 emits 1/9 of the lines and fails on 8 missing executions per cell; a renamed metric
+/// fails; a mis-registered `expect_throttle` fails. And the manifest cannot simply be written to match a
+/// deficient runner, because the companion test below holds the MANIFEST against the DESIGN.
+#[test]
+fn the_runners_enumerated_cell_list_equals_the_ratified_matrix_manifest() {
+    let manifest = manifest();
+    let mut ratified: Vec<String> = Vec::new();
+    for cell in &manifest.cells {
+        for replica in 1..=manifest.replicas {
+            for run in 1..=manifest.runs {
+                ratified.push(
+                    Execution {
+                        cell: cell.clone(),
+                        replica,
+                        run,
+                    }
+                    .key(),
+                );
+            }
+        }
+    }
+    let mut emitted: Vec<String> = enumerated().iter().map(Execution::key).collect();
+    ratified.sort();
+    emitted.sort();
+
+    let missing: Vec<&String> = ratified.iter().filter(|k| !emitted.contains(k)).collect();
+    let extra: Vec<&String> = emitted.iter().filter(|k| !ratified.contains(k)).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "the runner's enumeration must EQUAL the ratified matrix.\n\n\
+         RATIFIED but NOT EMITTED ({} — the runner will not run these; the last time this happened it was \
+         N=3×M=3 reduced to N=1, a whole ratified cell, and the cpu=3 tier whose dead `case` branch read as \
+         coverage):\n  {}\n\n\
+         EMITTED but NOT RATIFIED ({} — the runner will spend cluster time on cells nobody approved, and \
+         M20's ratified DROP of the tight-quota in-process cells is exactly this shape):\n  {}\n\n\
+         `the plan says X` and `the code does X` are TWO DIFFERENT FACTS.",
+        missing.len(),
+        missing.iter().map(|k| k.as_str()).collect::<Vec<_>>().join("\n  "),
+        extra.len(),
+        extra.iter().map(|k| k.as_str()).collect::<Vec<_>>().join("\n  ")
+    );
+    assert!(
+        !ratified.is_empty(),
+        "an empty matrix trivially equals an empty enumeration — the manifest must ratify some cells"
+    );
+}
+
+/// PROVES (**the manifest is held against the DESIGN, not against the runner**): every ratified parameter
+/// the R2 design names is present in the matrix, and every pre-registration it contains is PHYSICS.
+///
+/// P0 MADE UN-REPEATABLE: without this, the equality test above is a MIRROR — commit a manifest that echoes
+/// today's deficient runner and both halves agree, forever, about the wrong matrix. **A manifest checked
+/// only against the artifact it was written from validates nothing** (CLAUDE.md rule 3, applied to a plan
+/// instead of a schema).
+///
+/// The ratified parameters, each traced to the design:
+///  * **N=3 × M=3** (D8) — DEBT-7 cannot close on a single draw.
+///  * **the cpu=3 headroom tier** (D8, M11/M20) — two-thread probes (`log`, every session cell) demand ≈2
+///    cores, so at cpu=2 the `expect=no` CONTROL sits EXACTLY ON THE BOUNDARY and is refused as CONTAMINATED.
+///  * **an unquota'd `cpumax` spin cadence cell, per runtime** (D8/D11) — DEBT-7's coefficient must be the
+///    UNQUOTA'D, CPU-derived spin `cycle_cost_ns`; no cell in the current matrix supplies it.
+///  * **a `tcp-pod2pod-rt` FLOOR cell** (D7/D8) — *renaming a layer cell is not running a floor cell.* The
+///    pod2pod LAYER needs a same-geometry FLOOR to stand on.
+///  * **the two-pod session geometry, and the runc SINGLE-POD GEOMETRY CONTROL at the same quota** (D7) —
+///    M9 kills the in-pod two-container geometry only under gVisor. Moving EVERY session cell to two pods
+///    makes runc-vs-gVisor clean by making **pod-vs-ruler unattributable**: the CNI/veth hop is worth
+///    ~10–30 µs and **its coefficient does not transfer across sandboxes** (under gVisor the packet goes
+///    through the sentry's userspace netstack). With the control, `(runc 2-pod) − (runc 1-pod)` MEASURES the
+///    CNI hop and `(gvisor 2-pod) − (runc 2-pod)` is a CLEAN sandbox delta. **The confound is removed, not
+///    moved.**
+///  * **M20's drop of `log` at the tight quota** — an independent second route to a fabricated D13 refutation.
+///  * **D9's demand rule** — `yes ⇒ demand ≥ 1.5× quota`, `no ⇒ demand ≤ 0.5× quota`. Everything measured to
+///    date is at demand = 2× quota; **the 1.0 boundary has never been measured.** A cpu=1 spin cell demands
+///    exactly its quota — the CFS accounting boundary, where zero throttled periods is perfectly valid — and
+///    the runner today pre-registers it `yes`, so the gate refuses it as THE NAIVE-CELL TRAP. `open` is
+///    forbidden for spin. **The operator's only escape is to lie.**
+///  * **backoff ⇒ `open`, always** (CLAUDE.md rule 6) — a parked loop's CPU demand IS D13's question, so it
+///    is not a physical constant that may be pre-registered and gated. Gating it deletes the refutation.
+#[test]
+fn the_ratified_matrix_satisfies_every_parameter_the_design_ratified() {
+    let manifest = manifest();
+    let cells = &manifest.cells;
+
+    assert_eq!(
+        (manifest.replicas, manifest.runs),
+        (3, 3),
+        "D8 ratified N=3 pods × M=3 runs (cluster.yaml already provisions 3 measured nodes). DEBT-7 cannot \
+         close on a SINGLE DRAW from a lottery S0.4 measured at 5.35× spread."
+    );
+
+    // ── FIND-2-4: THE DRIVER (the instrument) IS NOT EXEMPT FROM ITS OWN RULE. The busy-spinning pacer
+    //    demands ~1 core; CLAUDE.md rule 4 needs ≥2× that for a "will not throttle" claim (1.5× was the
+    //    original slip). It must ALSO be schedulable beside the largest co-scheduled subject on one node.
+    let driver_mc = manifest
+        .driver_cpu
+        .strip_suffix('m')
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "driver_cpu must be a k8s millicpu string like \"2000m\"; got {:?}",
+                manifest.driver_cpu
+            )
+        });
+    const PACER_DEMAND_MC: u64 = 1000; // the harness pacer busy-spins one thread ⇒ ~1 core (D9).
+    assert!(
+        driver_mc >= 2 * PACER_DEMAND_MC,
+        "driver_cpu = {} mc is LESS than 2× the ~{PACER_DEMAND_MC} mc pacer demand. The two-pod driver holds \
+         the busy-spinning pacer, and a cell's instrument-integrity evidence is the answer to `did the PACER \
+         itself throttle and manufacture this curve?`. CLAUDE.md rule 4 demands the instrument have HEADROOM \
+         its own rule enforces on every other cell — 1.5× (the original value) is NOT 2×.",
+        driver_mc
+    );
+    // Schedulability: the driver co-schedules with the two-pod SUBJECT on ONE node (anti-affinity forbids any
+    // OTHER cell). The subject's request is its quota (Guaranteed) or its declared demand (a `cpu: max`
+    // Burstable subject requests `demand_millicores`).
+    let largest_two_pod_subject_mc = cells
+        .iter()
+        .filter(|c| c.geometry == "two-pod")
+        .map(|c| match label_millicpu(&c.cpu) {
+            Ok(Some(q)) => q,
+            _ => c.demand_millicores, // `cpu: max` ⇒ Burstable ⇒ the pod requests its declared demand
+        })
+        .max()
+        .expect("the matrix ratifies at least one two-pod cell");
+    const NODE_ALLOCATABLE_MC: u64 = 3695; // c7g.xlarge (4 vCPU) minus kube/system reservations.
+    assert!(
+        driver_mc + largest_two_pod_subject_mc <= NODE_ALLOCATABLE_MC,
+        "driver_cpu ({driver_mc} mc) + the largest two-pod subject request ({largest_two_pod_subject_mc} mc) \
+         = {} mc exceeds a c7g.xlarge's ~{NODE_ALLOCATABLE_MC} mc allocatable. Both halves land on ONE node \
+         (nodeSelector + anti-affinity); a driver that cannot be co-scheduled deadlocks the cell.",
+        driver_mc + largest_two_pod_subject_mc
+    );
+
+    let mut names: Vec<&str> = cells.iter().map(|c| c.cell.as_str()).collect();
+    names.sort_unstable();
+    let unique = {
+        let mut n = names.clone();
+        n.dedup();
+        n.len()
+    };
+    assert_eq!(
+        unique,
+        names.len(),
+        "cell names must be unique — they key the facts file"
+    );
+
+    for cell in cells {
+        let name = &cell.cell;
+        assert!(
+            ["runc", "gvisor"].contains(&cell.runtime.as_str()),
+            "{name}: runtime must be runc|gvisor"
+        );
+        assert!(
+            ["single-pod", "two-pod"].contains(&cell.geometry.as_str()),
+            "{name}: geometry must be single-pod|two-pod"
+        );
+        assert!(
+            ["spin", "backoff", "none"].contains(&cell.idle.as_str()),
+            "{name}: idle must be spin|backoff|none"
+        );
+        assert!(
+            !cell.metric.is_empty(),
+            "{name}: a cell with no metric cannot be diffed"
+        );
+        assert!(
+            cell.demand_millicores > 0,
+            "{name}: a cell must DECLARE its CPU demand in milli-cores (D9) — the pre-registration is only \
+             physics if the demand is known"
+        );
+        let quota = label_millicpu(&cell.cpu)
+            .unwrap_or_else(|e| panic!("{name}: cpu must be `max` or a decimal CPU count: {e}"));
+
+        // ★ THE DEMAND IS DERIVED FROM THE CODE — it is not a free declaration. ★
+        //
+        // Otherwise D9's rule below is trivially satisfiable by LYING: declare demand=2000 for a cpu=1 spin
+        // cell and its `yes` pre-registration passes, while the cell still sits exactly on the CFS
+        // accounting boundary and will be refused as the naive-cell trap — after the cluster is paid for.
+        // The design reads the demand off the source: **the harness pacer busy-spins IN THE SAME THREAD as
+        // `round_trip()`**, so a sweep probe wants ~1 core; `log` additionally spawns the node duty loop
+        // (2 cores); a SINGLE-POD session cell holds the busy-spinning driver AND the node duty loop in one
+        // cgroup (2 cores), while a TWO-POD session cell's measured pod holds only the node (1 core).
+        let derived_demand = match (cell.probe.as_str(), cell.geometry.as_str()) {
+            ("log", _) => 2000,
+            ("session", "single-pod") => 2000,
+            ("session", "two-pod") => 1000,
+            ("ring" | "framed" | "tcp" | "cadence" | "tcp-pod2pod", _) => 1000,
+            (probe, _) => panic!(
+                "{name}: unknown probe {probe:?}. A cell's CPU demand must be DERIVED FROM THE CODE and \
+                 written into the design (D9) before the cell can pre-register anything — a demand nobody \
+                 derived is a demand somebody guessed, and the pre-registration it justifies is not physics."
+            ),
+        };
+        assert_eq!(
+            cell.demand_millicores, derived_demand,
+            "{name}: declared demand {} mc ≠ the demand DERIVED FROM THE CODE ({derived_demand} mc) for a \
+             {}/{} cell. D9's `yes ⇒ demand ≥ 1.5× quota` rule is only a physics test if the demand is a \
+             FACT about the binary; a freely-declared demand makes it a formality that any cell can pass by \
+             writing a bigger number.",
+            cell.demand_millicores, cell.probe, cell.geometry
+        );
+
+        match (cell.idle.as_str(), cell.expect_throttle.as_str()) {
+            // ★ CLAUDE.md rule 6. A parked loop's demand is THE HYPOTHESIS, not a constant.
+            ("backoff", "open") => {}
+            ("backoff", other) => panic!(
+                "{name}: a BACKOFF cell must pre-register `open`, not {other:?}. D13 PREDICTS a parked loop \
+                 does not exhaust its quota — so a backoff cell that throttles is **D13 REFUTED**, the single \
+                 most valuable result this matrix can produce. Gating it (`no` ⇒ refuse on contradiction) \
+                 deletes the refutation as a fault, and the operator reads an empty ENVELOPE row and \
+                 concludes `nothing to report` when the runtime's core assumption just broke."
+            ),
+            (_, "open") => panic!(
+                "{name}: `open` is FORBIDDEN for a spin/none cell. There the expectation is PHYSICS (a \
+                 busy-spin loop wants a whole core), so `open` is not honesty about an unknown — it is a BACK \
+                 DOOR: label every suspicious spin cell `open` and the naive-cell trap never fires again."
+            ),
+            (_, "yes") => {
+                let quota = quota.unwrap_or_else(|| {
+                    panic!("{name}: an UNQUOTA'D cell cannot be throttled — it must pre-register `no`")
+                });
+                assert!(
+                    cell.demand_millicores * 2 >= quota * 3,
+                    "{name}: D9 — `yes` may only be pre-registered where throttling is PHYSICS: demand \
+                     ({} mc) ≥ 1.5 × quota ({quota} mc). This cell sits at or below the CFS accounting \
+                     BOUNDARY, where zero throttled periods is perfectly valid — the gate then refuses it as \
+                     THE NAIVE-CELL TRAP, `open` is forbidden for spin, and **the operator's only escape is \
+                     to lie.** Everything measured to date (docker 100/100; M9 284/296) is at demand = 2× \
+                     quota; the 1.0 boundary has NEVER been measured.",
+                    cell.demand_millicores
+                );
+            }
+            (_, "no") => match quota {
+                None => {} // no quota attached ⇒ nothing can throttle. Physics.
+                Some(quota) => assert!(
+                    cell.demand_millicores * 2 <= quota,
+                    "{name}: D9 — `no` may only be pre-registered where NOT throttling is PHYSICS: demand \
+                     ({} mc) ≤ 0.5 × quota ({quota} mc). A control that sits on the boundary is not a \
+                     control: it will be refused as CONTAMINATED the first time the box breathes on it.",
+                    cell.demand_millicores
+                ),
+            },
+            (_, other) => panic!("{name}: expect_throttle must be yes|no|open, got {other:?}"),
+        }
+
+        if quota.is_none() {
+            assert_eq!(
+                cell.expect_throttle, "no",
+                "{name}: a cell with NO QUOTA cannot throttle — it must pre-register `no`"
+            );
+        }
+    }
+
+    // ── The cpu=3 HEADROOM TIER (M11/M20): the runner's own `case` has a dead `3` branch that READS AS
+    //    COVERAGE. Two-thread probes demand ≈2 cores, so at cpu=2 the `no` control sits on the boundary.
+    assert!(
+        cells.iter().any(|c| c.cpu == "3"),
+        "the ratified cpu=3 HEADROOM TIER is missing. `log` and every session cell demand ≈2 cores (the \
+         pacer busy-spins in the same thread as round_trip(); `log` additionally spawns the node duty loop), \
+         so at cpu=2 the `expect=no` CONTROL sits EXACTLY on the CFS accounting boundary and will be refused \
+         as CONTAMINATED. The runner's `case` already has a dead `3` branch — it reads as coverage and \
+         generates nothing."
+    );
+
+    // ── DEBT-7's coefficient: the UNQUOTA'D, spin, cadence cell. Per runtime (D8), consumed for runc (D11).
+    for runtime in ["runc", "gvisor"] {
+        assert!(
+            cells
+                .iter()
+                .any(|c| { c.runtime == runtime && c.cpu == "max" && c.probe == "cadence" && c.idle == "spin" }),
+            "the ratified `{runtime}-cpumax-cadence-spin` cell is missing. The matrix's tiers are 2/1/0.5, so \
+             NO CELL IS UNQUOTA'D — and DEBT-7's coefficient must be the UNQUOTA'D, CPU-derived spin \
+             `cycle_cost_ns` (D11: quota'd, sentry-inclusive pod CPU publishes 3.26× where the truth is \
+             1.63×). ~40 s of cluster time, zero code change."
+        );
+    }
+
+    // ── The pod2pod FLOOR. *Renaming a layer cell is not running a floor cell.*
+    assert!(
+        cells.iter().any(|c| c.metric == "tcp-pod2pod-rt"),
+        "the ratified `tcp-pod2pod-rt` FLOOR cell is missing. `TcpProbe` has NO external-peer mode — it binds \
+         127.0.0.1:0 and spawns its echo child locally — so this cell does not exist and cannot be conjured \
+         by renaming the session LAYER cell. Without it the pod2pod layer has no same-geometry floor to stand \
+         on, which is the L1/L2/L3.1a gating discipline."
+    );
+
+    // ── The session geometry, and the CONTROL that makes it attributable (D7).
+    for cell in cells.iter().filter(|c| c.probe == "session") {
+        match cell.geometry.as_str() {
+            "two-pod" => assert_eq!(
+                cell.metric, "session-pod2pod-rt",
+                "{}: a POD-TO-POD path must NOT be recorded under `session-tcp-rt` — that is the committed \
+                 LOOPBACK baseline's id, and **the differ keys on `metric`**. It would be diffed against a \
+                 curve from a different geometry.",
+                cell.cell
+            ),
+            "single-pod" => assert_eq!(
+                cell.metric, "session-tcp-rt",
+                "{}: a single-pod session cell is the loopback geometry — the committed baseline's id.",
+                cell.cell
+            ),
+            other => panic!("{}: unknown geometry {other:?}", cell.cell),
+        }
+    }
+    assert!(
+        cells
+            .iter()
+            .filter(|c| c.probe == "session" && c.runtime == "gvisor")
+            .all(|c| c.geometry == "two-pod"),
+        "every gVisor SESSION cell must be TWO PODS (M9, measured): under runsc a driver + node in one pod \
+         land in ONE unlimited sandbox scope under ONE shared pod quota. The driver's CPU would silently eat \
+         the node's budget AND the pacer itself would throttle — injecting coordinated omission directly into \
+         the instrument. Those cells would have published confident, wrong numbers."
+    );
+    let two_pod_runc_quotas: Vec<&str> = cells
+        .iter()
+        .filter(|c| c.probe == "session" && c.runtime == "runc" && c.geometry == "two-pod")
+        .map(|c| c.cpu.as_str())
+        .collect();
+    assert!(
+        !two_pod_runc_quotas.is_empty(),
+        "at least one runc TWO-POD session cell must exist, or `(gvisor 2-pod) − (runc 2-pod)` — the clean \
+         sandbox delta — cannot be formed at all"
+    );
+    for quota in two_pod_runc_quotas {
+        assert!(
+            cells.iter().any(|c| {
+                c.probe == "session" && c.runtime == "runc" && c.geometry == "single-pod" && c.cpu == quota
+            }),
+            "★ THE GEOMETRY CONTROL ★ — a runc SINGLE-POD session cell is missing at cpu={quota}, where a runc \
+             TWO-POD session cell exists. M9 kills the one-pod geometry only under gVisor. Moving every \
+             session cell to two pods makes runc-vs-gVisor clean by making POD-vs-RULER unattributable: the \
+             CNI/veth hop is worth ~10–30 µs and its coefficient DOES NOT TRANSFER ACROSS SANDBOXES (under \
+             gVisor the packet goes through the sentry's userspace netstack). With the control, \
+             `(runc 2-pod) − (runc 1-pod)` MEASURES the CNI hop and `(gvisor 2-pod) − (runc 2-pod)` is a CLEAN \
+             sandbox delta. Cost: 3 cells. The confound is REMOVED, not MOVED."
+        );
+    }
+
+    // ── M20: the tight-quota in-process cells are RATIFIED DROPPED.
+    let tight_log: Vec<&str> = cells
+        .iter()
+        .filter(|c| c.probe == "log" && label_millicpu(&c.cpu).ok().flatten().is_some_and(|q| q <= 1000))
+        .map(|c| c.cell.as_str())
+        .collect();
+    assert!(
+        tight_log.is_empty(),
+        "M20 ratified the DROP of the tight-quota in-process cells, and these are still ratified in the \
+         manifest: {tight_log:?}. The `log` probe spawns the node duty loop IN THE SAME CGROUP as the \
+         busy-spinning pacer (demand ≈2 cores), so under a ≤1.0 quota the PACER throttles — coordinated \
+         omission injected directly into the instrument — and a backoff cell that 'throttled' is then an \
+         independent SECOND route to a fabricated D13 refutation."
+    );
+
+    // ── Every cell must be reachable by the gate's own vocabulary (a cell nobody can verify is not a cell).
+    let by_runtime: BTreeMap<&str, usize> = cells.iter().fold(BTreeMap::new(), |mut acc, c| {
+        *acc.entry(c.runtime.as_str()).or_default() += 1;
+        acc
+    });
+    assert!(
+        by_runtime.get("runc").copied().unwrap_or_default() > 0
+            && by_runtime.get("gvisor").copied().unwrap_or_default() > 0,
+        "the matrix must contain BOTH runtimes — hypothesis (b) is decided by comparing them: {by_runtime:?}"
+    );
+}

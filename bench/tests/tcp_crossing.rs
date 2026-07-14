@@ -37,7 +37,8 @@
 //!     set on the accepted stream; fallible (bind / spawn / accept can each fail).
 //!   * `TcpProbe::with_corrupt_echo() -> io::Result<TcpProbe>` — spawns `tcp-echo --corrupt`
 //!     (echoes `token + 1`), the anti-phantom test seam.
-//!   * `TcpProbe::child_pid(&self) -> u32` — the OS pid of the spawned `tcp-echo` child.
+//!   * `TcpProbe::child_pid(&self) -> Option<u32>` — the OS pid of the spawned `tcp-echo` child
+//!     (`None` only in the L3.C two-pod `--peer` mode, where the echo runs in another POD).
 //!   * `TcpProbe::stream(&self) -> &std::net::TcpStream` — a shared reference to the
 //!     driver's OWN accepted, connected loopback stream (the same one `round_trip` writes
 //!     and reads), so a test can query its real `TCP_NODELAY` socket option via
@@ -128,7 +129,12 @@ fn a_corrupting_child_is_detected_so_the_round_trip_really_crosses_the_connectio
 fn the_echo_runs_in_a_separate_os_process_with_a_distinct_pid() {
     let probe = TcpProbe::new().expect("binding the listener, spawning the tcp-echo child, and accepting must succeed");
 
-    let child = probe.child_pid();
+    // `child_pid()` is `Option<u32>` since the L3.C two-pod floor (`--peer`), where the echo is a process in
+    // ANOTHER POD that this driver did not spawn and must not reap — an honest `None` rather than a `0`
+    // sentinel, because this test feeds the pid to `kill(1)`. The SPAWN path always owns a child.
+    let child = probe
+        .child_pid()
+        .expect("the spawn path owns a tcp-echo child, so it must report that child's pid");
     let driver = std::process::id();
     assert_ne!(
         child, driver,
@@ -168,7 +174,9 @@ fn killing_the_echo_process_makes_the_round_trip_fail_proving_it_is_a_real_proce
         "precondition: the live identity echo process must round-trip cleanly before the kill"
     );
 
-    let child = probe.child_pid();
+    let child = probe
+        .child_pid()
+        .expect("the spawn path owns a tcp-echo child, so it must report that child's pid");
     let driver = std::process::id();
     // Safety guard: NEVER signal ourselves. A fake that returned the driver's own pid is
     // caught here BEFORE any kill is issued, so this test can never SIGKILL the test runner

@@ -60,16 +60,36 @@
 //! standard.
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use crate::harness::{Probe, ProbeError};
 
-/// The metric id this probe records under — the artifact `metric` and the drift baseline
-/// filename stem.
+/// The metric id the LOOPBACK transport floor records under — the artifact `metric` and the drift
+/// baseline filename stem.
 pub const TCP_METRIC: &str = "tcp-loopback-rt";
+
+/// The metric id the TWO-POD transport floor records under (design D7/D8).
+///
+/// **The pod-to-pod session LAYER needs a same-geometry FLOOR to stand on** — that is the L1/L2/L3.1a
+/// gating discipline: a layer is diffed against the floor beneath it, and a layer measured across a
+/// CNI/veth hop cannot be diffed against a floor measured over loopback without publishing the hop as
+/// layer overhead. *Renaming a layer cell is not running a floor cell*, so this floor is a real `tcp`
+/// probe against a real external `tcp-echo` peer in another pod.
+pub const TCP_POD2POD_METRIC: &str = "tcp-pod2pod-rt";
+
+/// Which metric a TCP floor sweep records under, **DERIVED FROM THE PHYSICAL PATH the packets take** —
+/// never from a flag the operator could forget. A loopback peer is the loopback floor (the committed
+/// baseline's path); a routable peer is a pod-to-pod floor, one CNI/veth hop away.
+pub fn tcp_metric_for(peer: IpAddr) -> &'static str {
+    if peer.is_loopback() {
+        TCP_METRIC
+    } else {
+        TCP_POD2POD_METRIC
+    }
+}
 
 /// The fixed offered-rate grid (round-trips/sec) the TCP-loopback floor is swept over,
 /// strictly ascending. STARTING grid, to be validated + pruned by the first two-stage D10
@@ -197,6 +217,91 @@ pub fn echo_serve(addr: SocketAddr, transform: fn(u64) -> u64) -> io::Result<()>
     }
 }
 
+/// Serve one echo process the OTHER way round (`tcp-echo --listen <addr>`): BIND `addr`, announce it,
+/// accept ONE driver, and reflect tokens until it goes away — **the peer half of the `tcp-pod2pod-rt`
+/// FLOOR** (design D7/D8).
+///
+/// # Why the echo listens instead of connecting (SPEC §7, and a live test)
+///
+/// [`echo_serve`] REFUSES a non-loopback `--connect` target, and that refusal is pinned by
+/// `tcp_crossing.rs::tcp_echo_refuses_a_non_loopback_connect_target`. It is a real guard — a measurement
+/// peer must never be pointed at an off-host target — and the pod-to-pod floor does **not** need it
+/// weakened: it needs the geometry INVERTED. The echo binds its own pod IP (the downward API's
+/// `status.podIP`) and the DRIVER connects out. The measured path is the same one either way (an
+/// established TCP connection across one CNI/veth hop; the direction of the initial SYN is not on the
+/// measured hot path), and no measurement peer ever gains the ability to connect off-host.
+///
+/// The WILDCARD is refused for the same reason `SessionTcpListener::bind` refuses it: a pod binds the ONE
+/// address it was given, keeping the §7 posture as tight as a pod allows.
+///
+/// It announces `LISTEN addr=<ip:port>` on stdout BEFORE it blocks — that line is this binary's DATA
+/// output, and an ephemeral port (`:0`) has no other way of reaching the driver. FAIL-CLOSED: a driver
+/// that never arrives inside `accept_timeout` is an error, never a hang and never a fake success.
+pub fn echo_listen(addr: SocketAddr, transform: fn(u64) -> u64, accept_timeout: Duration) -> io::Result<()> {
+    if addr.ip().is_unspecified() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "tcp-echo --listen {addr} is the WILDCARD: bind the ONE address the driver will reach this \
+                 peer on (its own pod IP), never every address on the host"
+            ),
+        ));
+    }
+    let listener = TcpListener::bind(addr)?;
+    println!("LISTEN addr={}", listener.local_addr()?);
+
+    let mut stream = accept_external(&listener, accept_timeout)?;
+    drop(listener);
+    // Anti-Nagle on the peer's end (§ module doc): Nagle here would coalesce the reply and the floor
+    // would measure the batching timer instead of the transport.
+    stream.set_nodelay(true)?;
+
+    let mut buf = [0u8; 8];
+    loop {
+        match stream.read_exact(&mut buf) {
+            Ok(()) => {
+                let echoed = transform(u64::from_ne_bytes(buf));
+                if stream.write_all(&echoed.to_ne_bytes()).is_err() {
+                    return Ok(());
+                }
+            }
+            // EOF (the driver's `shutdown`) or any socket error (a killed driver's reset): exit cleanly.
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
+/// Poll a listener for the external driver's connection against an explicit deadline — the same bounded
+/// condition wait the spawn path uses, minus the `try_wait` (there is no child to reap). A driver that
+/// never arrives is a `TimedOut` error: an unmeasured cell must fail closed rather than hang the job.
+fn accept_external(listener: &TcpListener, accept_timeout: Duration) -> io::Result<TcpStream> {
+    listener.set_nonblocking(true)?;
+    let deadline = Instant::now() + accept_timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                // Back to blocking: the child's `read_exact` must block, not spin.
+                stream.set_nonblocking(false)?;
+                return Ok(stream);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "no driver connected within {}s — the driver pod never arrived, so this peer \
+                             measured nothing",
+                            accept_timeout.as_secs()
+                        ),
+                    ));
+                }
+                std::thread::sleep(ACCEPT_POLL_INTERVAL);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// A real same-host, cross-process TCP-loopback round-trip probe.
 ///
 /// Owns the driver's accepted `TcpStream` (the one `round_trip` writes and reads) and a handle
@@ -211,8 +316,13 @@ pub struct TcpProbe {
     recv_buf: [u8; 8],
     /// Monotonic token written into each request so the echo can be verified.
     next_token: u64,
-    /// The spawned echo process, retired on `Drop`.
-    child: Child,
+    /// The spawned echo process, retired on `Drop`. `None` in EXTERNAL-PEER mode
+    /// ([`TcpProbe::connect_to_peer`]), where the echo is a process in another POD that this driver did
+    /// not spawn and must not reap.
+    child: Option<Child>,
+    /// The metric this probe's curve is recorded under — DERIVED from the peer's address
+    /// ([`tcp_metric_for`]), never chosen.
+    metric: &'static str,
 }
 
 impl TcpProbe {
@@ -242,8 +352,12 @@ impl TcpProbe {
     /// The OS process id of the spawned echo child. Distinct from the driver's
     /// `std::process::id()` — the proof that the echo is a SEPARATE process (the S0.4 lineage),
     /// not the ring's cross-thread hand-off.
-    pub fn child_pid(&self) -> u32 {
-        self.child.id()
+    ///
+    /// `None` in EXTERNAL-PEER mode: there is no child, because the echo runs in another POD. An honest
+    /// `None` rather than a `0` sentinel — the anti-phantom tests feed this pid to `kill(1)`, and a
+    /// sentinel there would be a live footgun (the `SessionTcpProbe::child_pid` lineage).
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
     }
 
     /// A shared reference to the driver's OWN accepted, connected loopback stream — the same
@@ -307,11 +421,15 @@ impl TcpProbe {
 
         // From here the probe owns the child + connection, so its Drop cleans up on any further
         // error (the socket-option calls below).
+        //
+        // The spawn path always binds `127.0.0.1`, so it is ALWAYS the loopback metric — the topology the
+        // committed `tcp-loopback-rt` baseline was recorded through, byte-identical.
         let probe = TcpProbe {
             stream,
             recv_buf: [0u8; 8],
             next_token: 1,
-            child,
+            child: Some(child),
+            metric: TCP_METRIC,
         };
         // The accepted stream is blocking by default (Rust's `accept` does not inherit the
         // listener's non-blocking flag); make that explicit because the bounded read timeout
@@ -323,11 +441,64 @@ impl TcpProbe {
         probe.stream.set_read_timeout(Some(read_timeout))?;
         Ok(probe)
     }
+
+    /// EXTERNAL-PEER mode (`floor --probe tcp --peer <addr>`): connect OUT to a `tcp-echo --listen` peer
+    /// that somebody else started — **the `tcp-pod2pod-rt` FLOOR** (design D7/D8).
+    ///
+    /// # Why the driver CONNECTS here, while the session driver LISTENS
+    ///
+    /// `tcp-echo --connect` REFUSES a non-loopback target ([`echo_serve`], SPEC §7) and that refusal is a
+    /// live behavioural test — so the cross-pod peer cannot be reached by handing the echo a routable
+    /// address. It is therefore the ECHO that binds its own pod IP and the DRIVER that connects out. The
+    /// measured path is identical either way (one established TCP connection across one CNI/veth hop; the
+    /// direction of the initial SYN is not on the measured hot path), and the §7 posture is strictly
+    /// tighter: no measurement peer ever accepts an operator-supplied off-host *connect* target.
+    ///
+    /// FAIL-CLOSED: `connect_timeout` bounds a RETRY of a REFUSED connection only (the echo pod may still
+    /// be starting — the same container-start race `conclave-node --connect-timeout` exists for). Every
+    /// other error returns at once; a retry loop that swallowed every error would turn a real fault into a
+    /// slow timeout.
+    pub fn connect_to_peer(
+        peer: SocketAddr,
+        read_timeout: Duration,
+        connect_timeout: Duration,
+    ) -> io::Result<TcpProbe> {
+        let stream = connect_with_retry(peer, connect_timeout)?;
+        stream.set_nonblocking(false)?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(read_timeout))?;
+        Ok(TcpProbe {
+            stream,
+            recv_buf: [0u8; 8],
+            next_token: 1,
+            child: None,
+            metric: tcp_metric_for(peer.ip()),
+        })
+    }
+}
+
+/// Connect to `addr`, RETRYING a refused connection until `timeout` elapses (`Duration::ZERO` ⇒ exactly
+/// one attempt). Mirrors `conclave-node`'s `connect_with_retry`, and for the same measured reason: the
+/// kubelet starts pods independently, so the driver races the peer pod's `bind`.
+fn connect_with_retry(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    /// Backoff between attempts. Short: the peer binds within milliseconds of starting.
+    const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match TcpStream::connect(addr) {
+            Ok(stream) => return Ok(stream),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused && Instant::now() < deadline => {
+                std::thread::sleep(RETRY_INTERVAL);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 impl Probe for TcpProbe {
     fn metric(&self) -> &str {
-        TCP_METRIC
+        self.metric
     }
 
     fn round_trip(&mut self) -> Result<(), ProbeError> {
@@ -355,19 +526,24 @@ impl Probe for TcpProbe {
 
 impl Drop for TcpProbe {
     fn drop(&mut self) {
-        // Close the connection so the child's blocking `read_exact` returns EOF and it exits.
+        // Close the connection so the peer's blocking `read_exact` returns EOF and it exits. In
+        // EXTERNAL-PEER mode this is the ONLY shutdown signal the other pod's echo gets (we did not spawn
+        // it and must not signal it) — and it is enough: the echo exits on EOF.
         let _ = self.stream.shutdown(Shutdown::Both);
         // Bounded wait for a graceful exit, then SIGKILL as a last resort, so no echo process
         // leaks across the many probes a test run creates. Every operation is best-effort: an
         // error here (e.g. the child was already reaped after a failed accept handshake) cannot
         // be propagated out of Drop and is discarded (a Drop must not panic).
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
         let deadline = Instant::now() + STOP_TIMEOUT;
         loop {
-            match self.child.try_wait() {
+            match child.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) if Instant::now() >= deadline => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
+                    let _ = child.kill();
+                    let _ = child.wait();
                     break;
                 }
                 Ok(None) => std::thread::sleep(STOP_POLL_INTERVAL),

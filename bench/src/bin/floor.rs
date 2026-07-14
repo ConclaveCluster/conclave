@@ -28,6 +28,7 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -36,14 +37,15 @@ use conclave_bench::drift::Provenance;
 use conclave_bench::env;
 use conclave_bench::fmt::render_curve_table;
 use conclave_bench::harness::run_probe;
+use conclave_bench::hostfacts::{WindowMark, mark_window};
 use conclave_bench::probes::cadence::{CADENCE_METRIC, kernel_witness, measure_idle_cadence};
 use conclave_bench::probes::fdatasync::{FDATASYNC_OFFERED_RATES_OPS_PER_SEC, FdatasyncProbe};
 use conclave_bench::probes::framed::{FRAMED_OFFERED_RATES_OPS_PER_SEC, FramedRingProbe};
 use conclave_bench::probes::log_apply::{LOG_OFFERED_RATES_OPS_PER_SEC, LogApplyProbe, log_capacity_for_sweep};
 use conclave_bench::probes::ring::{RING_OFFERED_RATES_OPS_PER_SEC, RingProbe};
 use conclave_bench::probes::session_tcp::{
-    DEFAULT_READ_TIMEOUT as SESSION_DEFAULT_READ_TIMEOUT, SESSION_TCP_OFFERED_RATES_OPS_PER_SEC, SessionTcpListener,
-    SessionTcpProbe, session_log_capacity_for_sweep,
+    DEFAULT_LISTEN_ADDR, DEFAULT_READ_TIMEOUT as SESSION_DEFAULT_READ_TIMEOUT, SESSION_TCP_OFFERED_RATES_OPS_PER_SEC,
+    SessionTcpListener, SessionTcpProbe, session_log_capacity_for_sweep,
 };
 use conclave_bench::probes::shm::{SHM_OFFERED_RATES_OPS_PER_SEC, ShmProbe};
 use conclave_bench::probes::tcp::{
@@ -83,6 +85,48 @@ const LISTEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// it (which is what makes the capture natively testable on a box that has no cgroup at all).
 const DEFAULT_ENV_ROOT: &str = "/";
 
+/// Stamp one end of the MEASURED WINDOW on the shared hostPath, when `--mark-window <dir>` asked for it
+/// (design D3). The mark's MTIME is set by the HOST kernel — through the gofer, under gVisor — so the
+/// host-side collector can bracket its counter samples against a timestamp the sandbox did not write.
+///
+/// OFF THE MEASURED PATH: called ONCE before the first offered rate and ONCE after the last, never per
+/// sample. FAIL-CLOSED: a window that could not be stamped is a cell the gate must refuse anyway, so
+/// `floor` fails NOW rather than burning the sweep and the cluster time to produce an unauthenticatable
+/// number.
+fn stamp_window(cli: &Cli, mark: WindowMark) -> Result<(), String> {
+    let Some(dir) = &cli.mark_window else {
+        return Ok(());
+    };
+    mark_window(dir, &cli.run, mark).map_err(|error| {
+        format!(
+            "failed to stamp the measurement window ({mark:?}) in {}: {error} — a cell whose window is not \
+             host-observed cannot be authenticated (the collector would have nothing to bracket its \
+             samples against, and every delta would silently become a pod-LIFETIME absolute)",
+            dir.display()
+        )
+    })
+}
+
+/// Sweep the grid with the window STAMPED around it: `.sweep-begin` immediately before the first offered
+/// rate and `.sweep-end` immediately after the last.
+///
+/// The brackets are TIGHT around [`run_probe`] and nothing else — probe construction (spawning the echo /
+/// node child, the accept handshake, the session handshake) happens BEFORE the begin mark, so its CPU and
+/// its throttled periods fall OUTSIDE the window the gate authenticates. That is the whole point of D3:
+/// **pod creation is not measurement start**, and neither is probe construction.
+fn swept_run(
+    cli: &Cli,
+    probe: &mut impl conclave_bench::harness::Probe,
+    rates: &[u64],
+    n: u64,
+    provenance: Provenance,
+) -> Result<(conclave_bench::drift::RunArtifact, Vec<String>), String> {
+    stamp_window(cli, WindowMark::Begin)?;
+    let swept = run_probe(probe, rates, n, cli.warmup, provenance);
+    stamp_window(cli, WindowMark::End)?;
+    Ok(swept)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -93,8 +137,9 @@ fn main() -> ExitCode {
             eprintln!(
                 "usage: floor --probe <ring|framed|log|tcp|session|udp|fdatasync|shm|cadence> --out <path> \
                  --n <N> [--warmup <N>] [--rates <r1,r2,…>] [--read-timeout <secs>] [--idle <spin|backoff>] \
-                 [--listen <port>] [--listen-timeout <secs>] [--duration <secs>] [--scratch-dir <path>] \
-                 [--env-root <dir>] --env-note <s> --run <id>"
+                 [--listen <port>] [--listen-addr <ip>] [--peer <ip:port>] [--listen-timeout <secs>] \
+                 [--mark-window <dir>] [--duration <secs>] [--scratch-dir <path>] [--env-root <dir>] \
+                 --env-note <s> --run <id>"
             );
             return ExitCode::FAILURE;
         }
@@ -135,11 +180,11 @@ fn main() -> ExitCode {
     // `grid(cli, committed)` is the probe's COMMITTED grid unless `--rates` replaced it. Absent the
     // flag every sweep is byte-identical to before it existed — which is what keeps the committed D10
     // baselines, and every `just ci` diff against them, meaning what they meant.
-    let (mut artifact, lines) = match cli.probe.as_str() {
+    let swept = match cli.probe.as_str() {
         "ring" => {
             let rates = grid(&cli, RING_OFFERED_RATES_OPS_PER_SEC);
             let mut probe = RingProbe::new();
-            run_probe(&mut probe, rates, n, cli.warmup, provenance)
+            swept_run(&cli, &mut probe, rates, n, provenance)
         }
         "framed" => {
             // The L1 product-code probe: a framed round-trip through the commit-latch ring
@@ -147,7 +192,7 @@ fn main() -> ExitCode {
             // construction is infallible.
             let rates = grid(&cli, FRAMED_OFFERED_RATES_OPS_PER_SEC);
             let mut probe = FramedRingProbe::new();
-            run_probe(&mut probe, rates, n, cli.warmup, provenance)
+            swept_run(&cli, &mut probe, rates, n, provenance)
         }
         "log" => {
             // The L2 product-code probe: a log/apply/respond round-trip through the node composition
@@ -166,7 +211,7 @@ fn main() -> ExitCode {
             // fires millions of round-trips, each a 24-byte append, so the log must hold every one.
             let log_capacity = log_capacity_for_sweep(rates, n, cli.warmup);
             let mut probe = LogApplyProbe::with_log_capacity_and_idle(log_capacity, idle);
-            run_probe(&mut probe, rates, n, cli.warmup, provenance)
+            swept_run(&cli, &mut probe, rates, n, provenance)
         }
         "udp" => {
             let rates = grid(&cli, UDP_OFFERED_RATES_OPS_PER_SEC);
@@ -177,7 +222,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            run_probe(&mut probe, rates, n, cli.warmup, provenance)
+            swept_run(&cli, &mut probe, rates, n, provenance)
         }
         "fdatasync" => {
             // `--scratch-dir` overrides the probe's durable default (`/var/tmp`); absent it,
@@ -195,7 +240,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            run_probe(&mut probe, rates, n, cli.warmup, provenance)
+            swept_run(&cli, &mut probe, rates, n, provenance)
         }
         "shm" => {
             // The shm arm does NOT read `--scratch-dir` (the region lives in the system temp
@@ -210,44 +255,60 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            run_probe(&mut probe, rates, n, cli.warmup, provenance)
+            swept_run(&cli, &mut probe, rates, n, provenance)
         }
         "tcp" => {
-            // The L3.0 client↔node transport floor (SPEC §12 L3.0, §8 D5 = TCP). Constructing it
-            // resolves and spawns the real `tcp-echo` child PROCESS, binds the driver's loopback
-            // listener, and completes the bounded accept handshake; a missing binary or a child
-            // that never connects is a hard error (no stub). It reads no `--scratch-dir`/`--idle`
-            // (TCP has no backing file and no injected idle strategy).
+            // The L3.0 client↔node transport floor (SPEC §12 L3.0, §8 D5 = TCP), in one of TWO
+            // geometries:
+            //
+            //  * DEFAULT (no `--peer`) — resolve and spawn the real `tcp-echo` child PROCESS, bind the
+            //    driver's loopback listener, complete the bounded accept handshake. The topology the
+            //    committed `tcp-loopback-rt` baseline was recorded through; byte-identical.
+            //  * `--peer <addr>` — connect OUT to a `tcp-echo --listen` peer in ANOTHER POD: the
+            //    `tcp-pod2pod-rt` FLOOR the two-pod session LAYER stands on (D7/D8). *Renaming a layer
+            //    cell is not running a floor cell.*
+            //
+            // A missing binary, a peer that never arrives, or a refused connect is a hard error in both
+            // (no stub). It reads no `--scratch-dir`/`--idle` (TCP has no backing file and no injected
+            // idle strategy).
             let rates = grid(&cli, TCP_OFFERED_RATES_OPS_PER_SEC);
-            let mut probe = match TcpProbe::with_read_timeout(read_timeout(&cli, TCP_DEFAULT_READ_TIMEOUT)) {
+            let deadline = read_timeout(&cli, TCP_DEFAULT_READ_TIMEOUT);
+            let created = match cli.peer {
+                Some(peer) => TcpProbe::connect_to_peer(peer, deadline, cli.listen_timeout),
+                None => TcpProbe::with_read_timeout(deadline),
+            };
+            let mut probe = match created {
                 Ok(probe) => probe,
                 Err(error) => {
-                    eprintln!("floor: failed to create the tcp-loopback probe: {error}");
+                    eprintln!("floor: failed to create the tcp transport-floor probe: {error}");
                     return ExitCode::FAILURE;
                 }
             };
-            run_probe(&mut probe, rates, n, cli.warmup, provenance)
+            swept_run(&cli, &mut probe, rates, n, provenance)
         }
         "session" => {
-            // The L3.1a thin-client command layer (SPEC §12 L3.1a), in one of TWO topologies:
+            // The L3.1a thin-client command layer (SPEC §12 L3.1a), in one of THREE topologies:
             //
             //  * DEFAULT (no `--listen`) — spawn the real `conclave-node` child PROCESS on an ephemeral
             //    loopback port, exactly as today. This is the topology the committed `session-tcp-rt`
             //    baseline was recorded through, so it must stay byte-identical.
-            //  * `--listen <port>` — bind a KNOWN port, ANNOUNCE it, and await a node somebody ELSE
-            //    started (the L3.C two-container pod: the quota is on the node's container, the
-            //    busy-spinning driver is generous alongside it, and a driver cannot spawn a process in
-            //    another container). Fails CLOSED if no node arrives.
+            //  * `--listen <port>` — bind a KNOWN port on the DEFAULT loopback address, ANNOUNCE it, and
+            //    await a node somebody ELSE started. Same measured (loopback) path, so the same metric.
+            //  * `--listen <port> --listen-addr <pod IP>` — the same, on a ROUTABLE address, so the node
+            //    can reach it FROM ANOTHER POD (D7: M9 killed the two-container geometry under gVisor —
+            //    driver and node in one runsc pod share ONE unlimited sandbox scope under ONE quota). The
+            //    round-trip then crosses a CNI/veth hop, so it is recorded under `session-pod2pod-rt` —
+            //    DERIVED from the bind address, never from a flag the operator could forget.
             //
             // A missing binary, a node that never connects, or a rejected handshake is a hard error in
-            // both (no stub, and never an unmeasured cell reported as a run).
+            // all three (no stub, and never an unmeasured cell reported as a run).
             let rates = grid(&cli, SESSION_TCP_OFFERED_RATES_OPS_PER_SEC);
             let deadline = read_timeout(&cli, SESSION_DEFAULT_READ_TIMEOUT);
             let created = match cli.listen {
-                Some(port) => match SessionTcpListener::bind(port) {
+                Some(port) => match SessionTcpListener::bind(cli.listen_addr, port) {
                     Ok(listener) => {
-                        // The rendezvous line, printed BEFORE the wait: an ephemeral port the node
-                        // container cannot otherwise discover. Stdout is this binary's DATA channel.
+                        // The rendezvous line, printed BEFORE the wait: an ephemeral port the node pod
+                        // cannot otherwise discover. Stdout is this binary's DATA channel.
                         println!("LISTEN addr={}", listener.local_addr());
                         listener.await_external_node(cli.listen_timeout, deadline)
                     }
@@ -255,8 +316,8 @@ fn main() -> ExitCode {
                 },
                 None => {
                     // The child's non-wrapping log is sized to the WHOLE sweep workload (L2 lineage) so
-                    // it never wedges. In listen mode there is no child to size — the node container
-                    // passes its own `--log-capacity`.
+                    // it never wedges. In listen mode there is no child to size — the node pod passes its
+                    // own `--log-capacity`.
                     let log_capacity = session_log_capacity_for_sweep(rates, n, cli.warmup);
                     SessionTcpProbe::spawning_node(log_capacity, deadline)
                 }
@@ -268,12 +329,22 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            run_probe(&mut probe, rates, n, cli.warmup, provenance)
+            swept_run(&cli, &mut probe, rates, n, provenance)
         }
         other => {
             eprintln!(
                 "floor: unknown probe {other:?} (floor provides `ring`, `framed`, `log`, `tcp`, `session`, `udp`, `fdatasync`, `shm`, and `cadence`)"
             );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // A window that could not be stamped is a cell nothing can authenticate — fail NOW, before the
+    // artifact is written, rather than publishing a number the gate must refuse.
+    let (mut artifact, lines) = match swept {
+        Ok(swept) => swept,
+        Err(message) => {
+            eprintln!("floor: {message}");
             return ExitCode::FAILURE;
         }
     };
@@ -408,6 +479,13 @@ fn run_cadence(cli: &Cli, pre: &env::EnvSnapshot, mut provenance: Provenance) ->
         }
     };
 
+    // The MEASURED WINDOW, stamped host-side (D3) — tight around the duty-loop observation and nothing
+    // else. A cadence cell's window is the one DEBT-7's coefficient is divided by, so it is exactly the
+    // window the host's counter delta must bracket.
+    if let Err(message) = stamp_window(cli, WindowMark::Begin) {
+        eprintln!("floor: {message}");
+        return ExitCode::FAILURE;
+    }
     let report = match measure_idle_cadence(idle, Duration::from_secs(duration)) {
         Ok(report) => report,
         Err(error) => {
@@ -415,6 +493,10 @@ fn run_cadence(cli: &Cli, pre: &env::EnvSnapshot, mut provenance: Provenance) ->
             return ExitCode::FAILURE;
         }
     };
+    if let Err(message) = stamp_window(cli, WindowMark::End) {
+        eprintln!("floor: {message}");
+        return ExitCode::FAILURE;
+    }
     let facts = env::facts(pre, &env::capture(&cli.env_root));
     // The SECOND WITNESS: the kernel's own account of the same window (`cpu.stat`'s `usage_usec`), so the
     // self-witnessed `cycle_cost_ns` is not the only thing standing behind DEBT-7's number.
@@ -630,12 +712,28 @@ struct Cli {
     /// voids the WHOLE rate — deleting the exact tail the cell came to measure.
     read_timeout: Option<Duration>,
     /// EXTERNAL-NODE mode for the `session` probe: bind THIS port and await a node somebody else started
-    /// (the L3.C two-container pod, M1). OPTIONAL; `None` ⇒ spawn a child on `127.0.0.1:0`, exactly as
+    /// (the L3.C two-pod cell, M1/D7). OPTIONAL; `None` ⇒ spawn a child on `127.0.0.1:0`, exactly as
     /// today — the topology the committed `session-tcp-rt` baseline was recorded through.
     listen: Option<u16>,
-    /// How long external-node mode waits for that node before failing CLOSED. Defaults to
+    /// The ADDRESS external-node mode binds. Defaults to `127.0.0.1` ([`DEFAULT_LISTEN_ADDR`]), so the
+    /// committed `session-tcp-rt` recording path is byte-identical. The two-pod cell passes its own pod IP
+    /// (downward API `status.podIP`), which is what makes the driver reachable from the node's pod — and
+    /// which DERIVES the `session-pod2pod-rt` metric, because a CNI/veth hop is a different physical path.
+    listen_addr: IpAddr,
+    /// EXTERNAL-PEER mode for the `tcp` probe: connect OUT to a `tcp-echo --listen` peer in another pod
+    /// (the `tcp-pod2pod-rt` FLOOR, D7/D8). OPTIONAL; `None` ⇒ spawn a local `tcp-echo` child on
+    /// loopback, exactly as today — the topology the committed `tcp-loopback-rt` baseline was recorded
+    /// through.
+    peer: Option<SocketAddr>,
+    /// How long external-node/-peer mode waits for that peer before failing CLOSED. Defaults to
     /// [`LISTEN_TIMEOUT`].
     listen_timeout: Duration,
+    /// Where to stamp the MEASURED WINDOW (design D3): `<dir>/<run>.sweep-begin` before the first offered
+    /// rate, `<dir>/<run>.sweep-end` after the last. OPTIONAL; `None` ⇒ no marks are written and every
+    /// existing invocation is byte-identical. The L3.C cell passes the shared hostPath the host-side
+    /// collector also sees, because **pod creation is not measurement start**: without a host-observed
+    /// window, the collector's counter deltas silently become pod-LIFETIME absolutes.
+    mark_window: Option<PathBuf>,
     /// Wall-clock duration of the `cadence` probe's idle observation window, in seconds. Required by
     /// that probe; ignored by every other.
     duration: Option<u64>,
@@ -670,7 +768,10 @@ impl Cli {
         let mut rates = None;
         let mut read_timeout = None;
         let mut listen = None;
+        let mut listen_addr = None;
+        let mut peer = None;
         let mut listen_timeout = None;
+        let mut mark_window = None;
         let mut duration = None;
         let mut env_root = None;
         let mut env_note = None;
@@ -709,9 +810,33 @@ impl Cli {
                             .map_err(|e| format!("--listen must be a TCP port (0 = ephemeral): {e}"))?,
                     )
                 }
+                // Parsed and validated HERE, before any socket is opened: a mis-rendered pod IP must fail
+                // LOUDLY at once, not after the cluster has been paid for and the sweep has run.
+                "--listen-addr" => {
+                    let value = take_value(args, index, flag)?;
+                    let addr = value
+                        .parse::<IpAddr>()
+                        .map_err(|e| format!("--listen-addr must be an IP address (e.g. 10.0.1.23): {e}"))?;
+                    if addr.is_unspecified() {
+                        return Err(format!(
+                            "--listen-addr {addr} is the WILDCARD: the driver must bind the ONE address the \
+                             node will reach it on (its own pod IP, from the downward API `status.podIP`), \
+                             never every address on the host"
+                        ));
+                    }
+                    listen_addr = Some(addr);
+                }
+                "--peer" => {
+                    peer = Some(
+                        take_value(args, index, flag)?
+                            .parse::<SocketAddr>()
+                            .map_err(|e| format!("--peer must be a socket address (host:port): {e}"))?,
+                    )
+                }
                 "--listen-timeout" => {
                     listen_timeout = Some(parse_seconds(&take_value(args, index, flag)?, "--listen-timeout")?)
                 }
+                "--mark-window" => mark_window = Some(PathBuf::from(take_value(args, index, flag)?)),
                 "--duration" => {
                     duration = Some(
                         take_value(args, index, flag)?
@@ -734,6 +859,24 @@ impl Cli {
         if probe != CADENCE_PROBE && n.is_none() {
             return Err("--n <N> is required".to_string());
         }
+        // ★ WHOSE WINDOW IS IT? ★ — and why `--listen` does NOT forbid `--mark-window`.
+        //
+        // In `--listen` mode this process is the DRIVER of a two-pod cell: the quota under test is on the
+        // `conclave-node` pod and this one sits in its own generous cgroup (that separation IS the fix), so
+        // the SUBJECT is the node and the gate authenticates the NODE's cgroup counters. It would be easy to
+        // conclude that the node must therefore stamp its own window — and to REFUSE this combination. That
+        // conclusion is WRONG, and refusing it would forbid the ratified two-pod geometry outright:
+        //
+        //  * The mark is a HOST-OBSERVED TIMESTAMP on a shared hostPath. Whichever pod touches the file, the
+        //    HOST kernel sets its mtime — so the driver's marks are exactly as trustworthy as the node's.
+        //  * The driver's window is the SWEEP's window, and it is the TIGHTER one. The node's own window runs
+        //    from its `connect` to EOF, which includes the time it sat there BUSY-SPINNING while the driver
+        //    was still constructing and warming up — and under a tight quota that idle spin THROTTLES. A
+        //    node-stamped window would fold that pre-measurement throttling into the cell's evidence and
+        //    inflate the very number the naive-cell trap reads.
+        //
+        // So exactly ONE process per execution stamps, and it is the one that runs the SWEEP. `run-matrix.sh`
+        // enforces that by construction ("--mark-window goes to EXACTLY ONE process per execution").
 
         Ok(Cli {
             probe,
@@ -745,7 +888,10 @@ impl Cli {
             rates,
             read_timeout,
             listen,
+            listen_addr: listen_addr.unwrap_or(DEFAULT_LISTEN_ADDR),
+            peer,
             listen_timeout: listen_timeout.unwrap_or(LISTEN_TIMEOUT),
+            mark_window,
             duration,
             env_root: env_root.unwrap_or_else(|| PathBuf::from(DEFAULT_ENV_ROOT)),
             env_note: env_note.ok_or("--env-note <s> is required")?,
