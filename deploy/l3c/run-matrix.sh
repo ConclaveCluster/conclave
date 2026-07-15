@@ -596,6 +596,20 @@ execute_one() { # <exec-json> <node>
         failed=1
     fi
 
+    # ── THE FLOOR STDOUT LOG (SUCCESS path). The `observed-rendezvous satisfied` line the L3.C-4 BUCKET-1
+    #    rendezvous prints — and every `RUN VALID`/`RUN INVALID` line — lives ONLY in `floor`'s container log,
+    #    which the pod-delete below destroys. `floor_pod` reached Succeeded here, so its log is readable now.
+    #    A PURE ADD (a new `<key>.floor.log`) that changes no measurement or gate logic — an audit trail for the
+    #    paid matrix, and what `smoke.sh`'s gVisor-rendezvous verdict greps. `if !` so an unreadable/already-
+    #    reaped log NOTES and continues, never aborts (no `2>/dev/null`/`|| true`: stderr is redirected to the
+    #    file, not silenced). A cell that FAILED its sweep keeps its `.failed.log` above; a Succeeded one gets
+    #    this `.floor.log`.
+    if [ "$failed" -eq 0 ]; then
+        if ! kubectl logs "pod/$floor_pod" --all-containers >"$OUT/${key}.floor.log" 2>&1; then
+            printf '  (note) %s: could not archive the floor STDOUT log to %s\n' "$key" "$OUT/${key}.floor.log" >&2
+        fi
+    fi
+
     # ── The evidence, THROUGH THE COLLECTOR (the cell's containers have terminated).
     if [ "$failed" -eq 0 ]; then
         fetch_from_node "$collector" "${OUT_DIR_IN_POD}/${key}.json" "$OUT/${key}.json" || failed=1

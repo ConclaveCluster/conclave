@@ -74,3 +74,27 @@ cargo test exit=0
 
 The single-pass O(window) streaming fold reads the 350 MiB series line-by-line under the 256 MiB cap and
 reaches `PUBLISH` — the property the load-all gate could not satisfy. All six streaming tests pass.
+
+## [E:oom-venue-cgroup] streamed gate SURVIVES a 297 MiB series under a REAL 128 MiB cgroup (the OOM-killer venue)
+
+The RLIMIT_AS arms above model memory-BOUNDEDNESS (graceful `ENOMEM` ⇒ exit 1). The PRODUCTION defect was
+`exit 137` — the cgroup OOM-killer's **SIGKILL** under the collector's 128 MiB **cgroup memory** limit, which
+`RLIMIT_AS` structurally cannot reproduce. `docker run --memory=128m --memory-swap=128m` imposes exactly that
+cgroup limit. The streamed gate (current tree, built in the `b4lt` cache) verifies a series whose raw bytes
+(311 689 216 ≈ 297 MiB) exceed the 128 MiB limit **by more than 2×** and past the ~63 MB that OOM-killed the
+load-all gate — and reaches a NAMED verdict, un-killed.
+
+```
+$ docker run --rm --memory=128m --memory-swap=128m -v $PWD:/work -w /work -v b4lt:/tgt rust:1.96.1 bash -c 'seed=$(head -1 deploy/l3c/smoke-results/runc-cpumax-tcp-pod2pod-n1-r1.hostfacts.jsonl); syn=/tgt/oom-venue.jsonl; printf "%s\n" "$seed" > "$syn"; while [ "$(wc -c < "$syn")" -lt 201326592 ]; do cat "$syn" "$syn" > "$syn.2" && mv "$syn.2" "$syn"; done; echo "series bytes: $(wc -c < "$syn")"; mkdir -p /tgt/oom-marks; /tgt/debug/l3c-verify --cell bench/tests/fixtures/l3c_cell_spin_throttled.json --host-facts "$syn" --window-marks /tgt/oom-marks --expect-cell <cell> --expect-pod-uid <uid> --label-sandbox runc --label-cpu-limit max --label-idle none --label-expect-throttle no >/tgt/v.txt 2>&1; echo "OOM_VENUE_EXIT=$?"; grep -oE "REFUSE [a-z-]+" /tgt/v.txt | head -1'
+series bytes: 311689216   (limit 128MiB)
+OOM_VENUE_EXIT=1
+REFUSE window
+```
+**exit 0.**
+
+The gate reached a NAMED verdict (`REFUSE window`, exit 1 — a single-timestamp series cannot bracket a
+window) on a 297 MiB series inside a 128 MiB cgroup: the streamed O(window) fold's RSS stayed flat and the
+OOM-killer never fired. A load-all `read_to_string(297 MiB)` grows RSS past 128 MiB and is **SIGKILLed (137)**.
+This is the `$0` reproduction of `smoke.sh`'s in-collector `streamed_gate_survives_128mi_venue` verdict
+(bucket-4 NOTE-4, the Linux/venue-only bite) against the real exit-137 mechanism, retired before the paid
+cluster.

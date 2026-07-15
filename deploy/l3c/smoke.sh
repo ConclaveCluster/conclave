@@ -709,6 +709,100 @@ finding "bprime_spin_p99_at_5000_ns" "$S5K"
     printf 'strongest authentication either gets).\n'
 } >>"$EVIDENCE"
 
+# ── 5c. ★ BUCKET 4 VENUE ASSERTION (GATED) — the STREAMED gate survives the collector's OWN 128Mi cgroup OOM
+#    pressure: the REAL exit-137 failure mode the offline RLIMIT test CANNOT reproduce (`RLIMIT_AS` ⇒ a
+#    graceful `ENOMEM` ⇒ exit 1; the PRODUCTION defect was the cgroup OOM-killer's SIGKILL under the
+#    collector's 128Mi). Inside the collector pod, DUPLICATE one real host-facts sample into a >128Mi series
+#    (well past the ~63 MB that OOM-killed the load-all gate), run the REAL l3c-verify on it, and assert it
+#    reaches a NAMED verdict (exit 0/1) and does NOT signal-die (137 SIGKILL / 134 SIGABRT, exit ≥ 128).
+#    SIZE-INDEPENDENT of the real cells (post-anchor they sweep short), so bucket 2's shorter sweeps cannot
+#    mask a regression. GATED — a signal death here is the load-all defect, and it blocks the matrix.
+say "5c/7 ★ bucket 4: l3c-verify survives a >128Mi series in the collector's own 128Mi cgroup ★"
+OOM_SEED=$(execution_key "$(cell_json runc-cpumax-tcp)") # a cpu:max cell the collector always observes
+oom_out=$(kubectl exec -n kube-system "$HF" -- bash -c '
+    set -uo pipefail
+    seed="'"$OOM_SEED"'"
+    src="/facts/${seed}.jsonl"
+    if [ ! -s "$src" ]; then echo "OOM_VENUE=NOSRC"; exit 0; fi
+    syn="/out/${seed}.oom-huge.jsonl"
+    head -1 "$src" > "$syn"
+    uid=$(jq -r ".pod_uid" "$syn")
+    cellname=$(jq -r ".cell" "$syn")
+    # Grow to > 128Mi (~192 MiB target) by DOUBLING — O(1) memory, no awk escaping. Past the ~63 MB that
+    # OOM-killed the load-all gate and past the 128Mi cgroup, so a load-all `read_to_string` cannot allocate.
+    while [ "$(wc -c < "$syn")" -lt 201326592 ]; do
+        cat "$syn" "$syn" > "${syn}.2" && mv "${syn}.2" "$syn"
+    done
+    bytes=$(wc -c < "$syn")
+    vout="/out/${seed}.oom-venue.verify.txt"
+    l3c-verify --cell "/out/${seed}.json" --host-facts "$syn" --window-marks /out \
+        --expect-cell "$cellname" --expect-pod-uid "$uid" \
+        --label-sandbox runc --label-cpu-limit max --label-idle none --label-expect-throttle no \
+        > "$vout" 2>&1
+    gate=$?
+    # ★ NOT-VACUOUS proof ★ — the gate READ the whole series iff it reached a POST-STREAM verdict (the window
+    # bracket / publish decision runs AFTER `stream_series` consumed the file). A PRE-stream `--cell could not
+    # be read` exits 1 WITHOUT applying the OOM pressure, which would be a false PASS. A single-timestamp
+    # series can never bracket a window, so the honest post-stream outcome is `REFUSE window`.
+    marker=PRESTREAM
+    if grep -q "REFUSE window" "$vout" || grep -q "PUBLISH cell=" "$vout"; then marker=STREAMED; fi
+    rm -f "$syn"
+    echo "OOM_VENUE_EXIT=${gate} MARKER=${marker} BYTES=${bytes}"
+')
+printf '%s\n' "$oom_out"
+# PASS iff a NAMED verdict (exit 0 publish / 1 refuse) AND the gate actually STREAMED the >128Mi series (the
+# post-stream marker). A signal death (exit ≥ 128 — 137 SIGKILL / 134 SIGABRT) is the load-all OOM defect this
+# bucket removed; a PRESTREAM marker (or no exit / NOSRC) means the venue was not exercised — fail-closed.
+oom_exit=$(printf '%s' "$oom_out" | sed -n 's/.*OOM_VENUE_EXIT=\([0-9][0-9]*\).*/\1/p')
+oom_marker=$(printf '%s' "$oom_out" | sed -n 's/.*MARKER=\([A-Z]*\).*/\1/p')
+if [ -n "$oom_exit" ] && { [ "$oom_exit" -eq 0 ] || [ "$oom_exit" -eq 1 ]; } && [ "$oom_marker" = "STREAMED" ]; then
+    verdict "streamed_gate_survives_128mi_venue" pass
+else
+    printf '  !!! the STREAMED gate did NOT survive a >128Mi series inside the 128Mi collector cgroup\n' >&2
+    printf '      (exit=%s marker=%s; 137=SIGKILL OOM = the load-all defect BUCKET 4 removed; PRESTREAM = the\n' \
+        "${oom_exit:-SIGNAL/NOSRC}" "${oom_marker:-NONE}" >&2
+    printf '      gate exited before reading the series, so the venue was not exercised). REGRESSED.\n' >&2
+    verdict "streamed_gate_survives_128mi_venue" fail
+fi
+
+# ── 5d. ★ CLAIM 10 (DISCLOSED, never gated) — the measured node's allocatable CPU: the rule-8 TRANSCRIPT for
+#    the ~3695mc figure the design carried UNBACKED. It resolves whether a cpu=3.5 (3500m Guaranteed) gVisor
+#    cell could EVER fit (allocatable − the daemonsets' requests ≥ 3500m?). The `gvisor-cpu3-cadence-spin` cell
+#    is DROPPED regardless (illegal under the `no ⇒ demand ≤ ½quota` rule at 1750mc), so this NEVER gates — it
+#    only gives the dropped covariate its honest transcript (rule 8: a LIVE read, not an asserted number).
+say "5d/7 claim 10: the node's allocatable CPU (DISCLOSED — the dropped cpu3 covariate's rule-8 transcript)"
+transcript "smoke-node-allocatable" \
+    "the measured node's allocatable + allocated CPU (claim 10 — could a cpu=3.5 gVisor cell fit? DISCLOSED; the cpu3 cell is dropped regardless)" \
+    kubectl describe node "$NODE"
+
+# ── 5e. ★ BUCKET 1 F2 (GATED) — the OBSERVED RENDEZVOUS actually FIRED THROUGH THE GOFER on a gVisor cell. ★
+#    The rendezvous rests on the sandbox READING a file the HOST appended (`floor --await-observed` polls the
+#    collector's `/facts/<key>.jsonl`), and that host-append→gofer-read path is gVisor-SPECIFIC. A silent
+#    gofer-read regression would make the await time out (60 s) and the cell NOT publish — but the publish
+#    verdict alone would blame the wrong thing. So assert EXPLICITLY that ≥1 gVisor smoke cell's floor log
+#    carries the `observed-rendezvous satisfied` line (`floor.rs`, BUCKET 1). GATED. (`execute_one` archives
+#    every Succeeded cell's floor STDOUT to `<key>.floor.log` — the only place that line survives the pod.)
+say "5e/7 ★ bucket 1: the observed rendezvous fired through the gofer on a gVisor cell ★"
+RDV_TOKEN="observed-rendezvous satisfied"
+rdv_hit=""
+for cell in $SMOKE_CELLS; do
+    case "$cell" in gvisor-*) ;; *) continue ;; esac
+    k=$(execution_key "$(cell_json "$cell")")
+    if [ -f "$OUT/${k}.floor.log" ] && grep -q "$RDV_TOKEN" "$OUT/${k}.floor.log"; then
+        rdv_hit="$cell"
+        break
+    fi
+done
+if [ -n "$rdv_hit" ]; then
+    finding "gvisor_rendezvous_cell" "$rdv_hit — its floor log carries \`$RDV_TOKEN\`"
+    verdict "gvisor_rendezvous_fired_through_gofer" pass
+else
+    printf '  !!! NO gVisor smoke cell floor log carried `%s` — the host-append→gofer-read rendezvous did NOT\n' "$RDV_TOKEN" >&2
+    printf '      fire (a silent gofer-read regression: `floor --await-observed` would time out and the gVisor\n' >&2
+    printf '      cell would not publish). The BUCKET-1 gVisor path regressed.\n' >&2
+    verdict "gvisor_rendezvous_fired_through_gofer" fail
+fi
+
 # ── 6. THE RECEIPT. `run-matrix.sh` refuses to start without it, matching the IMAGE DIGEST (not the mutable
 #      tag, and NOT HEAD — the "COMMIT the evidence" step below moves HEAD, so a HEAD-equality gate would
 #      deadlock. The digest is the immutable binding; see run-matrix.sh's `require_preflight`, P2-8).
