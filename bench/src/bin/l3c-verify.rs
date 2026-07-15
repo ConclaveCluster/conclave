@@ -69,14 +69,16 @@
 //!  * **AN ABSENT FACT IS A MISMATCH, NEVER A PASS** — and `LookupFailed` is not the same fact as
 //!    `AbsentByConstruction`. The collector's silence is not evidence.
 
+use std::collections::BTreeSet;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use conclave_bench::drift::{CurvePoint, EnvFacts, Provenance};
 use conclave_bench::env::{label_millicpu, quota_millicpu};
 use conclave_bench::hostfacts::{
-    CgroupCounters, CgroupSample, Fact, HOST_FACTS_SCHEMA_VERSION, HostFacts, LABEL_GVISOR, LABEL_RUNC,
-    SandboxIdentity, WindowMark, derive_sandbox, window_mark_unix_ns,
+    CgroupCounters, CgroupSample, Fact, HOST_FACTS_SCHEMA_VERSION, HostFacts, LABEL_GVISOR, LABEL_RUNC, RestartBracket,
+    SandboxBracket, SandboxIdentity, WindowMark, pre_bracket_status, window_mark_unix_ns,
 };
 use serde::Deserialize;
 
@@ -137,11 +139,27 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // ★ THE WINDOW IS RESOLVED FIRST ★ (design L3C-4 BUCKET 4), because the streaming fold needs the
+    // begin/end marks to select the bracket EXTREMA in the SAME pass it validates every line. A missing mark
+    // is NOT a hard exit here — it is surfaced by `verify` as a `window` refusal in the same position the
+    // load-all gate produced it, so the refusal order is unchanged. The mtime is the timestamp, never the
+    // file's content (the M6 alibi problem in the TIME dimension).
+    let window_result = load_window(&cli.window_marks, &cli.expect_cell);
+    let window = window_result.as_ref().ok().copied();
+
     // A SERIES with a hole in it is a series with a hole in it: ONE unparseable line refuses the file. A
     // skipped line is a hole in the evidence the operator cannot see — and the bracketing pair may be
-    // exactly the line that was skipped.
-    let series = match load_series(&cli.host_facts) {
-        Ok(series) => series,
+    // exactly the line that failed. STREAMED in a single O(window) pass (claim 9), never a retained
+    // `Vec<HostFacts>` of the whole 63 MB file.
+    let subject = match stream_series(
+        &cli.host_facts,
+        window,
+        Some(BindExpect {
+            expect_cell: &cli.expect_cell,
+            expect_pod_uid: &cli.expect_pod_uid,
+        }),
+    ) {
+        Ok(subject) => subject,
         Err(message) => {
             // NEVER a silent fallback to the in-pod capture: the operator asked for the authoritative
             // source, and quietly authenticating the cell against the sandbox's own alibi instead is the
@@ -169,18 +187,29 @@ fn main() -> ExitCode {
         None => cell.provenance.env_facts.clone(),
     };
 
-    // The PACER's own host-facts series (FIND-2-3). Loaded the same fail-closed way as the subject's: an
-    // unreadable instrument series is a REFUSE, never a silent skip of the coordinated-omission check.
-    let instrument = match cli.instrument_facts.as_deref().map(load_series) {
-        Some(Ok(series)) => Some(series),
-        Some(Err(message)) => {
-            eprintln!("l3c-verify: REFUSE — the pacer's instrument facts could not be read: {message}");
-            return ExitCode::FAILURE;
-        }
+    // The PACER's own host-facts series (FIND-2-3). Streamed the same fail-closed way as the subject's (an
+    // unreadable instrument series is a REFUSE, never a silent skip of the coordinated-omission check), but
+    // WITHOUT a bind fold: the gate never binds the instrument to a cell/UID — it only brackets it against
+    // the subject's window to read the pacer's own windowed throttling.
+    let instrument = match cli.instrument_facts.as_deref() {
+        Some(path) => match stream_series(path, window, None) {
+            Ok(series) => Some(series),
+            Err(message) => {
+                eprintln!("l3c-verify: REFUSE — the pacer's instrument facts could not be read: {message}");
+                return ExitCode::FAILURE;
+            }
+        },
         None => None,
     };
 
-    let verdict = verify(&cell, &cli, &series, subject_facts.as_ref(), instrument.as_deref());
+    let verdict = verify(
+        &cell,
+        &cli,
+        &subject,
+        window_result,
+        subject_facts.as_ref(),
+        instrument.as_ref(),
+    );
     for note in &verdict.notes {
         println!("{note}");
     }
@@ -306,16 +335,18 @@ struct Brackets<'a> {
 fn verify(
     cell: &Cell,
     cli: &Cli,
-    series: &[HostFacts],
+    subject: &StreamedSeries,
+    window_result: Result<Window, String>,
     subject_facts: Option<&EnvFacts>,
-    instrument: Option<&[HostFacts]>,
+    instrument: Option<&StreamedSeries>,
 ) -> Verdict {
     let mut refusals: Vec<Refusal> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let label = &cli.label;
 
-    // ── (0) The SERIES itself: it must be about ONE pod, and about THE pod under test.
-    bind_series_to_the_run(series, cli, &mut refusals);
+    // ── (0) The SERIES itself: it must be about ONE pod, and about THE pod under test. Folded incrementally
+    // over the single streaming pass (claim 9), never a retained `Vec<HostFacts>`.
+    bind_series_to_the_run(subject, cli, &mut refusals);
 
     // ── (1) An UNMEASURED cell is not evidence, however authentic its environment. Three shapes of it: a
     // `valid:false` run, a sweep whose every offered rate went RUN INVALID (M2), and a cadence run that was
@@ -361,23 +392,29 @@ fn verify(
     // ── (2) ★ THE WINDOW ★ (D3). Without a host-observed bracket there is NO delta — and the gate must
     // never fall back to the earliest sample it happens to have, because that fallback IS the R1 P0: the
     // delta silently becomes the pod-LIFETIME absolute and the naive-cell trap becomes a rubber stamp.
-    let window = match load_window(&cli.window_marks, &cli.expect_cell) {
+    // The window is computed in `main` (BEFORE the stream, so the fold knows begin/end and selects the
+    // extrema in one pass); its error is surfaced HERE, in the same position it was before, so the refusal
+    // order is unchanged.
+    let window = match window_result {
         Ok(window) => Some(window),
         Err(message) => {
             refusals.push(Refusal::new("window", message));
             None
         }
     };
-    let brackets = window.and_then(|window| match bracket(series, window) {
-        Ok(brackets) => {
-            notes.push(disclose_window(&brackets, window, cell));
-            Some(brackets)
-        }
-        Err(message) => {
-            refusals.push(Refusal::new("window", message));
-            None
-        }
-    });
+    let brackets =
+        window.and_then(
+            |window| match brackets_from(subject.before.as_ref(), subject.after.as_ref(), window) {
+                Ok(brackets) => {
+                    notes.push(disclose_window(&brackets, window, cell));
+                    Some(brackets)
+                }
+                Err(message) => {
+                    refusals.push(Refusal::new("window", message));
+                    None
+                }
+            },
+        );
 
     // ── (2b) The PACER (FIND-2-3). If the instrument threw off coordinated omission by throttling across
     // the SAME window, the subject's number is contaminated at the source. Checked here, off the subject's
@@ -444,8 +481,8 @@ fn verify(
 /// facts), which is a different error and a real one. **`--expect-pod-uid` is what catches the stale one**,
 /// and it is taken from the CLUSTER (`kubectl get pod -o jsonpath='{.metadata.uid}'`), never from the
 /// document being authenticated: a check whose expectation is derived from its subject cannot fail.
-fn bind_series_to_the_run(series: &[HostFacts], cli: &Cli, refusals: &mut Vec<Refusal>) {
-    if series.is_empty() {
+fn bind_series_to_the_run(subject: &StreamedSeries, cli: &Cli, refusals: &mut Vec<Refusal>) {
+    if !subject.non_empty {
         refusals.push(Refusal::new(
             "host-facts",
             "the host-facts series is EMPTY: no sample of this pod's cgroup was ever taken, so there is \
@@ -454,38 +491,41 @@ fn bind_series_to_the_run(series: &[HostFacts], cli: &Cli, refusals: &mut Vec<Re
         ));
         return;
     }
-    for sample in series {
-        if sample.schema_version != HOST_FACTS_SCHEMA_VERSION {
-            refusals.push(Refusal::new(
-                "host-facts",
-                format!(
-                    "the host facts are schema_version {} and this gate speaks {HOST_FACTS_SCHEMA_VERSION}: a \
-                     producer and a consumer that disagree about the SHAPE of the evidence must fail loudly, \
-                     because every field below would then be interpreted under the wrong contract",
-                    sample.schema_version
-                ),
-            ));
-            break;
-        }
+    // The bind checks were folded incrementally over the streaming pass — the FIRST offending sample of each
+    // kind, and the distinct-pod-UID set — never a retained `Vec<HostFacts>`. The refusals below reconstruct
+    // exactly what the load-all `bind_series_to_the_run` produced, in the same order and with the same text.
+    let bind = subject
+        .bind
+        .as_ref()
+        .expect("the subject stream always folds bind state");
+    if let Some(schema_version) = bind.bad_schema {
+        refusals.push(Refusal::new(
+            "host-facts",
+            format!(
+                "the host facts are schema_version {schema_version} and this gate speaks \
+                 {HOST_FACTS_SCHEMA_VERSION}: a producer and a consumer that disagree about the SHAPE of the \
+                 evidence must fail loudly, because every field below would then be interpreted under the \
+                 wrong contract"
+            ),
+        ));
     }
-    if let Some(wrong) = series.iter().find(|sample| sample.cell != cli.expect_cell) {
+    if let Some(cell) = &bind.bad_cell {
         refusals.push(Refusal::new(
             "cell-binding",
             format!(
                 "the host facts describe cell {:?} but this artifact was published as {:?}: these two files \
                  are not from the same cell at all",
-                wrong.cell, cli.expect_cell
+                cell, cli.expect_cell
             ),
         ));
     }
 
     // A series that mixes TWO PODS' samples is a run-mixer — and a bracketing pair drawn across two pods is
     // a FABRICATED delta. NEVER silently filter it: the honest bracketing pair may be present, so a gate
-    // that quietly picks it publishes a number assembled from a file nobody can trust.
-    let mut uids: Vec<&str> = series.iter().map(|sample| sample.pod_uid.as_str()).collect();
-    uids.sort_unstable();
-    uids.dedup();
-    if uids.len() > 1 {
+    // that quietly picks it publishes a number assembled from a file nobody can trust. The distinct set is
+    // bounded ([`DISTINCT_UID_CAP`]) — one distinct UID by construction of a per-cell file, two on a mixer.
+    if bind.distinct_uids.len() > 1 {
+        let uids: Vec<&str> = bind.distinct_uids.iter().map(String::as_str).collect();
         refusals.push(Refusal::new(
             "pod-uid",
             format!(
@@ -497,7 +537,7 @@ fn bind_series_to_the_run(series: &[HostFacts], cli: &Cli, refusals: &mut Vec<Re
             ),
         ));
     }
-    if let Some(wrong) = series.iter().find(|sample| sample.pod_uid != cli.expect_pod_uid) {
+    if let Some(pod_uid) = &bind.bad_uid {
         refusals.push(Refusal::new(
             "pod-uid",
             format!(
@@ -506,7 +546,7 @@ fn bind_series_to_the_run(series: &[HostFacts], cli: &Cli, refusals: &mut Vec<Re
                  re-run (and a cell is re-run precisely when it was REFUSED) the gate would authenticate THIS \
                  run's numbers against LAST run's environment: the fact is present, authentic, and about \
                  something else entirely",
-                wrong.pod_uid, cli.expect_pod_uid
+                pod_uid, cli.expect_pod_uid
             ),
         ));
     }
@@ -540,39 +580,37 @@ fn load_window(marks: &Path, cell: &str) -> Result<Window, String> {
     Ok(Window { begin_ns, end_ns })
 }
 
-/// ★ THE BRACKETING PAIR ★ — the LAST sample at or before the window opened, and the FIRST sample at or
-/// after it closed. **REFUSE if either does not exist.**
+/// ★ THE BRACKETING PAIR ★ — validate the two extrema the STREAMING fold ([`fold_bracket_candidate`])
+/// selected: the LAST sample at or before the window opened (max `sampled_at`), and the FIRST at or after it
+/// closed (min `sampled_at`). **REFUSE if either does not exist, or carries no pod-cgroup reading.**
 ///
-/// A gate that selects by INDEX (`sample[0]`, `sample[len-1]`) gets a plausible answer on a tidy series and
-/// the WRONG one on every real series: the first sample is the pod before it booted and the last is the pod
-/// tearing down, and both throttle. Only the sample TIMESTAMPS against the mark MTIMES can say which
-/// counters belong to the measurement.
-fn bracket<'a>(series: &'a [HostFacts], window: Window) -> Result<Brackets<'a>, String> {
-    let before = series
-        .iter()
-        .filter(|sample| sample.sampled_at_unix_ns <= window.begin_ns)
-        .max_by_key(|sample| sample.sampled_at_unix_ns)
-        .ok_or_else(|| {
-            format!(
-                "NO host-facts sample was taken at or before the window opened ({} ns): with no left \
-                 bracket, no windowed delta exists — and falling back to the earliest sample we happen to \
-                 have would silently restore the pod-LIFETIME absolute the whole mechanism exists to \
-                 remove (the collector polls at 10 Hz; a cell with no pre-window sample never had a \
-                 collector watching it)",
-                window.begin_ns
-            )
-        })?;
-    let after = series
-        .iter()
-        .filter(|sample| sample.sampled_at_unix_ns >= window.end_ns)
-        .min_by_key(|sample| sample.sampled_at_unix_ns)
-        .ok_or_else(|| {
-            format!(
-                "NO host-facts sample was taken at or after the window closed ({} ns): half a delta is not a \
-                 delta, and the LAST sample we happen to have was taken DURING the measurement, not after it",
-                window.end_ns
-            )
-        })?;
+/// This is the VALIDATION half of the old `bracket()` — split out so the exact refusal messages the gate
+/// and its tests depend on are preserved byte-for-byte, while the series itself is streamed and never held
+/// in memory (design L3C-4 BUCKET 4, claim 9). A gate that selected by INDEX (`sample[0]`, `sample[len-1]`)
+/// gets a plausible answer on a tidy series and the WRONG one on every real series: only the sample
+/// TIMESTAMPS against the mark MTIMES say which counters belong to the measurement.
+fn brackets_from<'a>(
+    before: Option<&'a HostFacts>,
+    after: Option<&'a HostFacts>,
+    window: Window,
+) -> Result<Brackets<'a>, String> {
+    let before = before.ok_or_else(|| {
+        format!(
+            "NO host-facts sample was taken at or before the window opened ({} ns): with no left \
+             bracket, no windowed delta exists — and falling back to the earliest sample we happen to \
+             have would silently restore the pod-LIFETIME absolute the whole mechanism exists to \
+             remove (the collector polls at 10 Hz; a cell with no pre-window sample never had a \
+             collector watching it)",
+            window.begin_ns
+        )
+    })?;
+    let after = after.ok_or_else(|| {
+        format!(
+            "NO host-facts sample was taken at or after the window closed ({} ns): half a delta is not a \
+             delta, and the LAST sample we happen to have was taken DURING the measurement, not after it",
+            window.end_ns
+        )
+    })?;
 
     let (Some(before_pod), Some(after_pod)) = (before.pod_cgroup.present(), after.pod_cgroup.present()) else {
         return Err(format!(
@@ -591,6 +629,30 @@ fn bracket<'a>(series: &'a [HostFacts], window: Window) -> Result<Brackets<'a>, 
         delta: after_pod.cpu_stat.delta(&before_pod.cpu_stat),
         window,
     })
+}
+
+/// Fold one sample into the running bracket extrema, ORDER-INDEPENDENTLY — the SELECTION half of the old
+/// `bracket()`, as a single-pass fold that retains at most the two current best samples (claim 9).
+///
+/// The tie-breaking matches the old `filter(..).max_by_key(..)` / `min_by_key(..)` EXACTLY, so an
+/// out-of-order series reaches the identical verdict (streaming test 2 guards this):
+///  * BEFORE = max `sampled_at ≤ begin`. [`Iterator::max_by_key`] returns the LAST of equal-key elements, so
+///    a later sample with an EQUAL timestamp REPLACES the current best ⇒ the guard is `≥`.
+///  * AFTER = min `sampled_at ≥ end`. [`Iterator::min_by_key`] returns the FIRST of equal-key elements, so a
+///    later sample with an equal timestamp does NOT replace ⇒ the guard is strict `<`.
+fn fold_bracket_candidate(
+    sample: &HostFacts,
+    window: Window,
+    before: &mut Option<HostFacts>,
+    after: &mut Option<HostFacts>,
+) {
+    let ts = sample.sampled_at_unix_ns;
+    if ts <= window.begin_ns && before.as_ref().is_none_or(|b| ts >= b.sampled_at_unix_ns) {
+        *before = Some(sample.clone());
+    }
+    if ts >= window.end_ns && after.as_ref().is_none_or(|a| ts < a.sampled_at_unix_ns) {
+        *after = Some(sample.clone());
+    }
 }
 
 /// The bracketing SLACK in whole CFS periods: how many accounting periods the bracket extends BEYOND the
@@ -621,8 +683,8 @@ fn slack_periods(brackets: &Brackets) -> Option<u64> {
 /// pacer given headroom does not throttle" is PHYSICS, so this gate forbids no legitimate experiment. It
 /// brackets the pacer's OWN series against the SUBJECT's window (the two ran concurrently) and reads the
 /// windowed delta — never the pacer's lifetime absolute, which folds in its own boot throttling.
-fn check_instrument_facts(instrument: &[HostFacts], window: Window, refusals: &mut Vec<Refusal>) {
-    match bracket(instrument, window) {
+fn check_instrument_facts(instrument: &StreamedSeries, window: Window, refusals: &mut Vec<Refusal>) {
+    match brackets_from(instrument.before.as_ref(), instrument.after.as_ref(), window) {
         Ok(brackets) if brackets.delta.nr_throttled > 0 => refusals.push(Refusal::new(
             "instrument-throttled",
             format!(
@@ -715,9 +777,18 @@ fn check_identity(
         (brackets.before, "the pre-window bracket"),
         (brackets.after, "the post-window bracket"),
     ] {
-        let evidence = match &sample.sandbox_evidence {
-            Fact::Present(evidence) if !evidence.is_empty() => evidence,
-            Fact::Present(_) => {
+        // The eligibility half of this check IS `pre_bracket_status(sample).sandbox` — the SINGLE SOURCE the
+        // rendezvous waiter (`is_bracket_eligible`) also consults, so the two cannot drift. The LABEL check
+        // below is deliberately NOT part of it (a waiter has no label); the messages are formatted from the
+        // sample here so they stay byte-identical to the load-all gate.
+        let exe_links = || {
+            sample
+                .sandbox_evidence
+                .present()
+                .map_or_else(String::new, |e| exe_list(e))
+        };
+        match pre_bracket_status(sample).sandbox {
+            SandboxBracket::EvidenceEmpty => {
                 refusals.push(Refusal::new(
                     "sandbox",
                     format!(
@@ -726,70 +797,71 @@ fn check_identity(
                          the probe's SILENCE, and it fails DIRECTIONALLY, toward `it's the default`"
                     ),
                 ));
-                continue;
             }
-            state => {
+            SandboxBracket::EvidenceUnreadable => {
                 refusals.push(Refusal::new(
                     "sandbox",
                     format!(
                         "{which} carries no sandbox evidence at all ({}): the collector could not read the \
                          host kernel's /proc/<pid>/exe links, so NOTHING establishes which sandbox ran this \
                          cell — and hypothesis (b) is decided entirely by that",
-                        state.state()
+                        sample.sandbox_evidence.state()
                     ),
                 ));
-                continue;
             }
-        };
-        let identity = derive_sandbox(evidence);
-        let Some(measured) = identity.label() else {
-            refusals.push(Refusal::new(
-                "sandbox",
-                format!(
-                    "{which}'s evidence names NO sandbox we recognise (the exe links are {}). An \
-                     unrecognisable identity is not a runc cell — it is a cell whose sandbox we do not know, \
-                     and a COLLECTOR FAILURE must never authenticate a cell in the one dimension hypothesis \
-                     (b) rests on",
-                    exe_list(evidence)
-                ),
-            ));
-            continue;
-        };
-        // The producer's CLAIM, held against its OWN evidence. `unknown`, `conflict` and anything
-        // unrecognised land here too: the claim simply is not the string the evidence derives.
-        if sample.sandbox != identity.as_str() {
-            refusals.push(Refusal::new(
-                "sandbox",
-                format!(
-                    "{which} CLAIMS sandbox={:?}, but its own evidence derives {:?} (the exe links are {}). \
-                     The producer's conclusion contradicts the producer's evidence: one of them is not a \
-                     measurement, and a gate that consumed the conclusion would have believed it",
-                    sample.sandbox,
-                    identity.as_str(),
-                    exe_list(evidence)
-                ),
-            ));
-            continue;
+            SandboxBracket::Unrecognized => {
+                refusals.push(Refusal::new(
+                    "sandbox",
+                    format!(
+                        "{which}'s evidence names NO sandbox we recognise (the exe links are {}). An \
+                         unrecognisable identity is not a runc cell — it is a cell whose sandbox we do not know, \
+                         and a COLLECTOR FAILURE must never authenticate a cell in the one dimension hypothesis \
+                         (b) rests on",
+                        exe_links()
+                    ),
+                ));
+            }
+            // The producer's CLAIM, held against its OWN evidence. `unknown`, `conflict` and anything
+            // unrecognised land here too: the claim simply is not the string the evidence derives.
+            SandboxBracket::ClaimContradictsEvidence(identity) => {
+                refusals.push(Refusal::new(
+                    "sandbox",
+                    format!(
+                        "{which} CLAIMS sandbox={:?}, but its own evidence derives {:?} (the exe links are {}). \
+                         The producer's conclusion contradicts the producer's evidence: one of them is not a \
+                         measurement, and a gate that consumed the conclusion would have believed it",
+                        sample.sandbox,
+                        identity.as_str(),
+                        exe_links()
+                    ),
+                ));
+            }
+            SandboxBracket::Ok(identity) => {
+                // `Ok` holds `Runc` or `Runsc` (never `Unknown`), so it always maps to a label.
+                let measured = identity
+                    .label()
+                    .expect("a recognised sandbox identity always has a label");
+                if measured != label.sandbox {
+                    refusals.push(Refusal::new(
+                        "sandbox",
+                        format!(
+                            "the label claims sandbox={} but {which}'s HOST evidence derives {measured} (producer \
+                             conclusion {:?}; exe links {}). The evidence is the host kernel's exe links — a \
+                             kernel-maintained dentry link the target cannot set — never a marker the sandbox emits \
+                             about itself (`comm` is a 15-char string the process controls, and gVisor's sentry sets \
+                             its own to literally `exe`). Hypothesis (b) is decided by comparing gVisor cells against \
+                             runc cells: if the two are swapped, the campaign reports the OPPOSITE of the truth with \
+                             total confidence",
+                            label.sandbox,
+                            sample.sandbox,
+                            exe_links()
+                        ),
+                    ));
+                    continue;
+                }
+                derived.push(identity);
+            }
         }
-        if measured != label.sandbox {
-            refusals.push(Refusal::new(
-                "sandbox",
-                format!(
-                    "the label claims sandbox={} but {which}'s HOST evidence derives {measured} (producer \
-                     conclusion {:?}; exe links {}). The evidence is the host kernel's exe links — a \
-                     kernel-maintained dentry link the target cannot set — never a marker the sandbox emits \
-                     about itself (`comm` is a 15-char string the process controls, and gVisor's sentry sets \
-                     its own to literally `exe`). Hypothesis (b) is decided by comparing gVisor cells against \
-                     runc cells: if the two are swapped, the campaign reports the OPPOSITE of the truth with \
-                     total confidence",
-                    label.sandbox,
-                    sample.sandbox,
-                    exe_list(evidence)
-                ),
-            ));
-            continue;
-        }
-        derived.push(identity);
     }
 
     match derived.as_slice() {
@@ -850,9 +922,11 @@ fn check_restart_count(brackets: &Brackets, refusals: &mut Vec<Refusal>) {
         (brackets.before, "the pre-window bracket"),
         (brackets.after, "the post-window bracket"),
     ] {
-        match &sample.restart_count {
-            Fact::Present(0) => {}
-            Fact::Present(restarts) => refusals.push(Refusal::new(
+        // The DECISION is `pre_bracket_status(sample).restart` — the SINGLE SOURCE `is_bracket_eligible` also
+        // consults; the message is formatted from the sample so it stays byte-identical.
+        match pre_bracket_status(sample).restart {
+            RestartBracket::ZeroPresent => {}
+            RestartBracket::NonZero(restarts) => refusals.push(Refusal::new(
                 "restart",
                 format!(
                     "the app container RESTARTED {restarts} time(s) by {which}. The pod slice is POD-scoped \
@@ -860,13 +934,13 @@ fn check_restart_count(brackets: &Brackets, refusals: &mut Vec<Refusal>) {
                      the counters this cell publishes — a positive, plausible, WRONG number"
                 ),
             )),
-            state => refusals.push(Refusal::new(
+            RestartBracket::NotPresent => refusals.push(Refusal::new(
                 "restart",
                 format!(
                     "{which} carries no restart_count ({}): the collector could not determine whether this \
                      cell restarted, so its counters may contain a dead attempt's CPU. `we could not tell` \
                      is not `it did not restart`",
-                    state.state()
+                    sample.restart_count.state()
                 ),
             )),
         }
@@ -1529,20 +1603,74 @@ fn load_env_facts(path: &Path) -> Result<EnvFacts, String> {
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Load the host-facts SAMPLE SERIES (JSON Lines, appended by `l3c-hostfacts` at ≥10 Hz).
+/// The most distinct pod UIDs the run-mixer refusal retains for its message (design L3C-4 BUCKET 4). A
+/// per-cell facts file carries ONE pod UID by construction, a run-mixer TWO, so this cap is never reached in
+/// practice; it only bounds the memory a pathological many-UID file could otherwise cost — the refusal still
+/// fires (`len() > 1`) whatever the true count, so nothing that matters is lost.
+const DISTINCT_UID_CAP: usize = 8;
+
+/// The SINGLE-PASS FOLD over a host-facts SAMPLE SERIES (claim 9) — everything a verdict reads off the
+/// series, retained in O(window) memory instead of a `Vec<HostFacts>` of the whole 63 MB file.
+///
+/// A verdict reads the series in exactly two ways: [`bind_series_to_the_run`] (per-sample: schema, cell,
+/// pod-UID), and the two bracket EXTREMA (`before`/`after`). Both are folded here, so the file is READ to
+/// EOF (the pod-UID-mixing and cell-binding refusals need every line — the win is not-RETAINING, not
+/// not-READING) while only ≤2 samples are ever held.
+#[derive(Default)]
+struct StreamedSeries {
+    /// Whether ANY non-empty line was seen (the old `series.is_empty()` — an EMPTY series is refused).
+    non_empty: bool,
+    /// The running best-BEFORE bracket (max `sampled_at ≤ begin`), when a window was supplied.
+    before: Option<HostFacts>,
+    /// The running best-AFTER bracket (min `sampled_at ≥ end`), when a window was supplied.
+    after: Option<HostFacts>,
+    /// The folded bind-check state — `Some` for the SUBJECT series, `None` for the instrument series (which
+    /// the gate never binds to a cell/UID; it only brackets it against the subject's window).
+    bind: Option<BindFold>,
+}
+
+/// The incrementally-folded inputs to [`bind_series_to_the_run`] — the FIRST offending sample of each kind
+/// (matching the old `.find()` / `break`), and the bounded distinct-pod-UID set (the mixer check).
+#[derive(Default)]
+struct BindFold {
+    /// The `schema_version` of the FIRST sample that disagreed with this gate's.
+    bad_schema: Option<u32>,
+    /// The `cell` of the FIRST sample naming a different cell than `--expect-cell`.
+    bad_cell: Option<String>,
+    /// The distinct pod UIDs seen, bounded at [`DISTINCT_UID_CAP`].
+    distinct_uids: BTreeSet<String>,
+    /// The `pod_uid` of the FIRST sample not matching `--expect-pod-uid`.
+    bad_uid: Option<String>,
+}
+
+/// The expectations the SUBJECT series is bound to (`--expect-cell` / `--expect-pod-uid`).
+struct BindExpect<'a> {
+    expect_cell: &'a str,
+    expect_pod_uid: &'a str,
+}
+
+/// Stream a host-facts SAMPLE SERIES (JSON Lines, appended by `l3c-hostfacts` at ≥10 Hz) in ONE pass,
+/// folding everything a verdict needs and retaining ≤2 samples (design L3C-4 BUCKET 4 — the 63 MB series
+/// blew the collector's Guaranteed 128 MiB and OOM-killed the cell; `read_to_string` + `Vec<HostFacts>` is
+/// O(series), this is O(window)).
 ///
 /// **EVERY line must parse.** A line the gate cannot understand is a HOLE in the evidence the operator
-/// cannot see — and the bracketing pair may be exactly the line that was skipped. There is no "skip the bad
-/// line" mode, because the whole schema exists so that a producer/consumer mismatch CANNOT degrade into
-/// silence.
-fn load_series(path: &Path) -> Result<Vec<HostFacts>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut series = Vec::new();
-    for (index, line) in text.lines().enumerate() {
+/// cannot see — and the bracketing pair may be exactly the line that failed. There is no "skip the bad line"
+/// mode: an unparseable fact fails CLOSED exactly like an absent one, with the SAME 1-based file-line
+/// message the load-all gate printed. `window` drives the bracket fold; `bind` (subject only) the bind fold.
+fn stream_series(path: &Path, window: Option<Window>, bind: Option<BindExpect>) -> Result<StreamedSeries, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let reader = std::io::BufReader::new(file);
+    let mut streamed = StreamedSeries {
+        bind: bind.as_ref().map(|_| BindFold::default()),
+        ..StreamedSeries::default()
+    };
+    for (index, line) in reader.lines().enumerate() {
+        let line = line.map_err(|e| format!("{}: {e}", path.display()))?;
         if line.trim().is_empty() {
             continue;
         }
-        let sample: HostFacts = serde_json::from_str(line).map_err(|e| {
+        let sample: HostFacts = serde_json::from_str(&line).map_err(|e| {
             format!(
                 "{}: line {} is not a HostFacts sample: {}. An unparseable fact must fail CLOSED exactly \
                  like an absent one — a `serde(default)`-ed field would have turned this schema mismatch \
@@ -1553,9 +1681,33 @@ fn load_series(path: &Path) -> Result<Vec<HostFacts>, String> {
                 parse_reason(&e)
             )
         })?;
-        series.push(sample);
+        streamed.non_empty = true;
+        if let (Some(expect), Some(fold)) = (bind.as_ref(), streamed.bind.as_mut()) {
+            fold_bind(&sample, expect, fold);
+        }
+        if let Some(window) = window {
+            fold_bracket_candidate(&sample, window, &mut streamed.before, &mut streamed.after);
+        }
     }
-    Ok(series)
+    Ok(streamed)
+}
+
+/// Fold one sample's bind-check facts into `fold`: capture the FIRST schema/cell/UID violation (matching the
+/// old `break`/`.find()`), and the distinct pod UID (bounded). Reads every sample, so a violation deep past
+/// the brackets is still caught (streaming test 4).
+fn fold_bind(sample: &HostFacts, expect: &BindExpect, fold: &mut BindFold) {
+    if fold.bad_schema.is_none() && sample.schema_version != HOST_FACTS_SCHEMA_VERSION {
+        fold.bad_schema = Some(sample.schema_version);
+    }
+    if fold.bad_cell.is_none() && sample.cell != expect.expect_cell {
+        fold.bad_cell = Some(sample.cell.clone());
+    }
+    if fold.distinct_uids.len() < DISTINCT_UID_CAP && !fold.distinct_uids.contains(&sample.pod_uid) {
+        fold.distinct_uids.insert(sample.pod_uid.clone());
+    }
+    if fold.bad_uid.is_none() && sample.pod_uid != expect.expect_pod_uid {
+        fold.bad_uid = Some(sample.pod_uid.clone());
+    }
 }
 
 /// A serde error's REASON, without its `" at line L column C"` suffix.
@@ -1764,6 +1916,17 @@ mod tests {
         }
     }
 
+    /// Fold in-memory samples into a [`StreamedSeries`] (bracket extrema only) — the instrument series the
+    /// gate now consumes as a streamed fold rather than a `Vec<HostFacts>`.
+    fn streamed_instrument(samples: &[HostFacts], window: Window) -> StreamedSeries {
+        let mut streamed = StreamedSeries::default();
+        for sample in samples {
+            streamed.non_empty = true;
+            fold_bracket_candidate(sample, window, &mut streamed.before, &mut streamed.after);
+        }
+        streamed
+    }
+
     /// PROVES (**FIND-2-3**): a pacer whose WINDOWED throttling is ZERO passes; one that throttled DURING the
     /// window is REFUSED, off the WINDOWED delta (never the pacer's lifetime absolute, which folds in boot).
     #[test]
@@ -1775,10 +1938,13 @@ mod tests {
 
         // Headroom: the throttle counter DID NOT MOVE across the window ⇒ windowed delta 0 ⇒ PASS. (The
         // absolute is non-zero — boot — so this also proves the check reads the delta, not the lifetime.)
-        let clean = vec![
-            pacer_sample(window.begin_ns - 100, 5),
-            pacer_sample(window.end_ns + 100, 5),
-        ];
+        let clean = streamed_instrument(
+            &[
+                pacer_sample(window.begin_ns - 100, 5),
+                pacer_sample(window.end_ns + 100, 5),
+            ],
+            window,
+        );
         let mut refusals = Vec::new();
         check_instrument_facts(&clean, window, &mut refusals);
         assert!(
@@ -1789,10 +1955,13 @@ mod tests {
         );
 
         // The pacer throttled 37 periods DURING the window ⇒ coordinated omission ⇒ REFUSE.
-        let throttled = vec![
-            pacer_sample(window.begin_ns - 100, 5),
-            pacer_sample(window.end_ns + 100, 42),
-        ];
+        let throttled = streamed_instrument(
+            &[
+                pacer_sample(window.begin_ns - 100, 5),
+                pacer_sample(window.end_ns + 100, 42),
+            ],
+            window,
+        );
         let mut refusals = Vec::new();
         check_instrument_facts(&throttled, window, &mut refusals);
         assert_eq!(refusals.len(), 1, "a throttled pacer must produce exactly one refusal");

@@ -607,71 +607,164 @@ pub fn derive_sandbox(evidence: &[ProcEvidence]) -> SandboxIdentity {
     SandboxIdentity::Unknown
 }
 
-// ─── The per-sample PRE-BRACKET eligibility predicate — shared by the gate and the rendezvous waiter ──
+// ─── The per-sample PRE-BRACKET status — the SINGLE SOURCE the gate and the rendezvous waiter share ────
 
-/// Whether ONE [`HostFacts`] sample is BRACKET-ELIGIBLE: the EXACT predicate `l3c-verify` applies to a
-/// bracketing sample before it will authenticate a cell, expressed once so the gate and the collector's
-/// rendezvous waiter (`floor --await-observed`) CANNOT DRIFT (design L3C-4 BUCKET 1, claim 7).
+/// The per-fact PRE-BRACKET decision `l3c-verify` makes about ONE bracket sample before it will authenticate
+/// a cell — extracted so the gate's per-sample acceptance and [`is_bracket_eligible`] are ONE source and
+/// CANNOT DRIFT (design L3C-4 BUCKET 4, folding in BUCKET 1's deferred single-source).
 ///
-/// The container's scope cgroup becomes host-observable a few milliseconds AFTER the pod slice, so a naive
-/// `floor` stamps `.sweep-begin` while the pre-window bracket is still a `container_cgroup: lookup-failed`
-/// sample and the gate FAIL-CLOSES (rule 5: `lookup-failed ≠ absent ≠ 0`). `floor` must not open the window
-/// until the collector's OWN output carries a sample that clears every per-sample pre-bracket check — this
-/// is that check, and `is_bracket_eligible(&s) == false` on a sample the gate would refuse, `== true` on one
-/// it would accept. Divergence in EITHER direction is the defect: too lenient and the race survives; too
-/// strict and every real cell times out on a good sample.
+/// The gate consults this for BOTH its accept/reject decision AND (via the variant) WHICH detailed `REFUSE`
+/// message to print; [`is_bracket_eligible`] is the conjunction *"every field is admissible"*. A new
+/// pre-bracket condition therefore cannot be added to the gate without also moving `is_bracket_eligible` —
+/// the structural guarantee behind claim 7's biconditional (which `bench/tests/l3c_await_observed.rs` still
+/// proves against the REAL gate binary, now STRUCTURALLY, not merely test-caught).
 ///
-/// TRUE iff ALL FIVE hold, each the inverse of one of the gate's four per-sample pre-bracket refusals:
-///  1. `pod_cgroup` is [`Fact::Present`] — the pod slice is the SOLE enforcement point under runsc (M9), so
-///     `bracket()` refuses (`REFUSE window`) a bracket sample that carries no pod-cgroup reading.
-///  2. `sandbox_evidence` is `Present`, NON-EMPTY, and [`derive_sandbox`] classifies it to a RECOGNISED
-///     identity (`Runc` | `Runsc`, never `Unknown`) — an empty evidence list, an unreadable `/proc`, or exe
-///     links that name no sandbox is the probe's silence, which `check_identity` refuses (`REFUSE sandbox`).
-///  3. `restart_count` is exactly `Present(0)` — a restart folds a dead attempt's CPU into the pod-scoped
-///     counters, and `we could not tell` is not `it did not restart`, so a non-zero OR non-`Present` count
-///     is refused (`REFUSE restart`).
-///  4. `container_cgroup` is `Present`, OR it is `AbsentByConstruction` AND the derived identity is `Runsc`
-///     — under runsc the app container has ZERO cgroups of its own (M9), but a runc pod MUST have one, so a
-///     `lookup-failed` (always) and an off-runsc absence are refused (`REFUSE container-cgroup`).
-///  5. the producer's `sandbox` CLAIM equals the evidence-derived identity's spelling — the gate refuses a
-///     conclusion that contradicts its own evidence (`REFUSE sandbox`). LOAD-BEARING: the honest collector
-///     derives claim and evidence from ONE function, so this never rejects a real sample, but without it the
-///     gate-agreement biconditional is not TOTAL against a tampered/synthetic sample.
-///
-/// The operator's LABEL (`runc` | `gvisor`) is deliberately NOT consulted: the gate's label-vs-evidence
-/// refusal is label business, not bracket-eligibility, and requiring it here would make a waiter that has no
-/// label refuse every cell. A sample this predicate accepts is refused by the gate for a label mismatch ONLY
-/// when the operator mislabelled the cell — an orthogonal error the rendezvous is not responsible for.
-pub fn is_bracket_eligible(sample: &HostFacts) -> bool {
-    // (1) The pod slice — the sole enforcement point — must have been read.
-    if sample.pod_cgroup.present().is_none() {
-        return false;
-    }
-    // (2) The sandbox identity must be established from non-empty evidence that derives to something we
-    // recognise. `derive_sandbox` is the SAME classification `check_identity` re-derives from, so this arm
-    // cannot disagree with the gate about what the exe links mean.
-    let identity = match &sample.sandbox_evidence {
-        Fact::Present(evidence) if !evidence.is_empty() => derive_sandbox(evidence),
-        _ => return false,
+/// LABEL-INDEPENDENT by construction: the operator's `runc`/`gvisor` label is NOT consulted (that is the
+/// gate's SEPARATE label-vs-evidence check). The identity used for the container decision is the sample's OWN
+/// evidence-derived identity ([`derive_sandbox`]), so a waiter with no label reaches the same verdict — the
+/// container's scope cgroup becomes host-observable a few ms AFTER the pod slice, so a naive `floor` that
+/// stamped `.sweep-begin` early would leave the pre-window bracket a `container_cgroup: lookup-failed` sample
+/// the gate FAIL-CLOSES (rule 5: `lookup-failed ≠ absent ≠ 0`) — which is the race this whole seam removes.
+pub struct PreBracketStatus {
+    /// The pod slice — the SOLE enforcement point (M9); a bracket without it has measured nothing.
+    pub pod_cgroup: PodCgroupBracket,
+    /// The sandbox identity, DERIVED from the host kernel's exe links, held against the producer's claim.
+    pub sandbox: SandboxBracket,
+    /// `restart_count` — the pod slice survives a restart, so a dead attempt's CPU is in the counters.
+    pub restart: RestartBracket,
+    /// The app container's own cgroup — absent ONLY under runsc (M9).
+    pub container: ContainerBracket,
+}
+
+/// The pod-slice bracket decision (the gate's `window` pre-bracket refusal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PodCgroupBracket {
+    /// The pod slice was read.
+    Present,
+    /// No pod-cgroup reading — a bracket without it has measured nothing.
+    Missing,
+}
+
+/// The sandbox bracket decision (the gate's `sandbox` pre-bracket refusals), derived from the exe links and
+/// held against the producer's own claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxBracket {
+    /// Non-empty evidence deriving a RECOGNISED identity whose spelling the producer's claim agrees with.
+    Ok(SandboxIdentity),
+    /// `sandbox_evidence` is `Present([])` — an identity concluded from NOTHING.
+    EvidenceEmpty,
+    /// `sandbox_evidence` is not `Present` (a `LookupFailed`) — `/proc` unreadable.
+    EvidenceUnreadable,
+    /// The exe links name no sandbox we recognise ([`derive_sandbox`] returns `Unknown`).
+    Unrecognized,
+    /// The producer's `sandbox` claim contradicts the identity its OWN evidence derives (carried here, so the
+    /// gate names it in the refusal without re-deriving).
+    ClaimContradictsEvidence(SandboxIdentity),
+}
+
+/// The restart-count bracket decision (the gate's `restart` pre-bracket refusal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartBracket {
+    /// `Present(0)` — the only admissible value.
+    ZeroPresent,
+    /// `Present(n)`, `n > 0` — a dead attempt's CPU is inside the counters.
+    NonZero(u32),
+    /// Not `Present` — `we could not tell` is not `it did not restart`.
+    NotPresent,
+}
+
+/// The container-cgroup bracket decision (the gate's `container-cgroup` pre-bracket refusal), computed
+/// against the sample's OWN derived identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerBracket {
+    /// The container's own cgroup was read (runc).
+    Present,
+    /// `AbsentByConstruction` AND the derived identity is `Runsc` — the M9 fact.
+    AbsentUnderRunsc,
+    /// `AbsentByConstruction` but NOT under runsc — physics does not permit that absence.
+    AbsentOffRunsc,
+    /// A `LookupFailed` — the collector's silence, never a fact.
+    LookupFailed,
+}
+
+/// Compute the per-sample PRE-BRACKET status — the ONE place the gate's acceptance logic and the rendezvous
+/// waiter's eligibility both live.
+pub fn pre_bracket_status(sample: &HostFacts) -> PreBracketStatus {
+    let pod_cgroup = if sample.pod_cgroup.present().is_some() {
+        PodCgroupBracket::Present
+    } else {
+        PodCgroupBracket::Missing
     };
-    if identity == SandboxIdentity::Unknown {
-        return false;
+
+    // `derive_sandbox` is the ONE classification rule the producer and the gate both use, so this cannot
+    // disagree with the gate about what the exe links mean.
+    let sandbox = match &sample.sandbox_evidence {
+        Fact::Present(evidence) if !evidence.is_empty() => {
+            let derived = derive_sandbox(evidence);
+            if derived == SandboxIdentity::Unknown {
+                SandboxBracket::Unrecognized
+            } else if sample.sandbox != derived.as_str() {
+                SandboxBracket::ClaimContradictsEvidence(derived)
+            } else {
+                SandboxBracket::Ok(derived)
+            }
+        }
+        Fact::Present(_) => SandboxBracket::EvidenceEmpty,
+        _ => SandboxBracket::EvidenceUnreadable,
+    };
+
+    let restart = match sample.restart_count {
+        Fact::Present(0) => RestartBracket::ZeroPresent,
+        Fact::Present(count) => RestartBracket::NonZero(count),
+        _ => RestartBracket::NotPresent,
+    };
+
+    // The container decision uses the sample's OWN evidence-derived identity (label-independent): an
+    // `AbsentByConstruction` container is the M9 fact ONLY under runsc, and a hole under anything else.
+    let identity = match sandbox {
+        SandboxBracket::Ok(identity) => Some(identity),
+        _ => None,
+    };
+    let container = match &sample.container_cgroup {
+        Fact::Present(_) => ContainerBracket::Present,
+        Fact::AbsentByConstruction { .. } if identity == Some(SandboxIdentity::Runsc) => {
+            ContainerBracket::AbsentUnderRunsc
+        }
+        Fact::AbsentByConstruction { .. } => ContainerBracket::AbsentOffRunsc,
+        Fact::LookupFailed { .. } => ContainerBracket::LookupFailed,
+    };
+
+    PreBracketStatus {
+        pod_cgroup,
+        sandbox,
+        restart,
+        container,
     }
-    // (5) The producer's own claim must agree with its evidence — the gate refuses a self-contradiction.
-    if sample.sandbox != identity.as_str() {
-        return false;
-    }
-    // (3) `restart_count` must be exactly zero, and PRESENT: a non-zero count carries a dead attempt's CPU,
-    // and a `lookup-failed`/`absent` cannot promise it did not restart.
-    if !matches!(sample.restart_count, Fact::Present(0)) {
-        return false;
-    }
-    // (4) The container cgroup must be present, or absent by construction ONLY under runsc (M9).
-    match &sample.container_cgroup {
-        Fact::Present(_) => true,
-        Fact::AbsentByConstruction { .. } => identity == SandboxIdentity::Runsc,
-        Fact::LookupFailed { .. } => false,
-    }
+}
+
+/// Whether ONE [`HostFacts`] sample is BRACKET-ELIGIBLE — the conjunction of [`pre_bracket_status`]'s four
+/// per-fact decisions, and the EXACT predicate `l3c-verify` applies to a SUBJECT bracket sample (claim 7).
+/// `floor --await-observed` blocks until the collector's own output carries such a sample, so the measured
+/// window never opens on the container-cgroup PRE-WINDOW race (design L3C-4 BUCKET 1).
+///
+/// It is DEFINED ON [`pre_bracket_status`] — the same function the gate consults — so the two cannot drift:
+/// `bench/tests/l3c_await_observed.rs` still proves the biconditional against the REAL `l3c-verify` binary,
+/// and that agreement is now STRUCTURAL rather than two copies a test happens to keep in step.
+pub fn is_bracket_eligible(sample: &HostFacts) -> bool {
+    let status = pre_bracket_status(sample);
+    // ★ WHITELIST OF ACCEPT VARIANTS ★ — this enumerates the ADMISSIBLE state of each fact, not the
+    // rejects. The gate auto-rejects a new REJECT variant through its exhaustive `match` in `check_identity`
+    // / `check_restart_count`, but a new ACCEPT variant added to `SandboxBracket` / `RestartBracket` /
+    // `PodCgroupBracket` / `ContainerBracket` (or a newly-admissible container state) MUST be added HERE too,
+    // or `is_bracket_eligible` becomes silently TOO STRICT — a false rendezvous timeout on a good cell. A2
+    // (`l3c_await_observed`) would catch it, but list it here so a maintainer sees the obligation at the site.
+    matches!(status.pod_cgroup, PodCgroupBracket::Present)
+        && matches!(status.sandbox, SandboxBracket::Ok(_))
+        && matches!(status.restart, RestartBracket::ZeroPresent)
+        && matches!(
+            status.container,
+            ContainerBracket::Present | ContainerBracket::AbsentUnderRunsc
+        )
 }
 
 /// Whether ONE [`HostFacts`] sample is eligible as an INSTRUMENT (pacer) bracket — the gate's requirement
