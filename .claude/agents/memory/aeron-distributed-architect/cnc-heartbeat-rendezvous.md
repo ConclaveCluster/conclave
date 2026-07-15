@@ -23,3 +23,19 @@ Related LoadTestRig fact for rate grids: the rig never auto-discovers rate mid-m
 fixes rates and an unachieved target is a loud WARNING (`LoadTestRig.java:302`). Maps to: keep the ratified
 fixed grid; the smoke is the CALIBRATION phase whose measured ceilings the operator ratifies into
 `matrix.json`, bound by a preflight oracle (the M4 pattern applied to rates).
+
+## CORRECTION (2026-07-15, re-smoke cc5b158) — existence-await was NOT sufficient
+
+The design above shipped with a cross-clock-domain bug: floor awaited an eligible sample's EXISTENCE, then
+stamped `.sweep-begin` — but the sample's `sampled_at` (collector CLOCK_REALTIME) can exceed the mark's
+mtime (kernel coarse clock, lags up to one jiffy) by µs, so the gate's last-≤-begin bracket was the
+PREVIOUS, ineligible sample. 4 of 6 re-smoke cells refused. My original claim-register derivation compared
+`sampled_at` with `now`, silently assuming `mtime ≈ now` — the unwritten ratio was the wrong clock pair.
+
+The ratified fix: **verify the consumer's own predicate on the consumer's own comparands, and let the mark
+chase the evidence** — stamp begin, re-read the mark's mtime via the gate's own helper
+(`window_mark_unix_ns`), evaluate the gate's own bracket selection (last-≤-mtime is eligible), and RE-STAMP
++ re-check until it holds. No clock-domain assumption survives; the END await was already correct by this
+exact construction (it reads the mark mtime back). General rule: a rendezvous that guards a downstream
+check must evaluate THAT CHECK's comparison on THAT CHECK's values — any proxy condition (existence,
+"a newer sample", a slack constant) re-encodes a cross-domain skew assumption.
