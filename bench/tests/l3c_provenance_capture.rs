@@ -55,9 +55,6 @@ use serde_json::Value;
 #[path = "common/mod.rs"]
 mod common;
 
-/// Samples per rate (`<= SAMPLE_FLOOR` ⇒ `samples_for_rate` collapses to exactly this).
-const N: u64 = 2000;
-
 /// The fixture quota: 50 ms of CPU per 100 ms period = 0.5 CPU — the L3.C matrix's tightest cell.
 const FIXTURE_CPU_MAX: &str = "50000 100000\n";
 
@@ -100,6 +97,28 @@ fn out_path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("conclave-l3c-prov-{}-{tag}.json", std::process::id()))
 }
 
+/// The sample ceiling and offered rate every sweep in this file pins, and why.
+///
+/// The sweep is SCAFFOLDING: this file's subject is the kernel-read ENVIRONMENT FACTS `floor` stamps into
+/// the artifact's provenance, and nothing here reads the recorded curve. But the tests assert `success`,
+/// and `floor`'s exit code is DERIVED from `artifact.valid` — so absent `--rates` they were also asserting
+/// that this laptop sustains the ring probe's committed 500k, on **83 us** of sustain slack (a 4 ms window
+/// at `--n 2000`). One scheduler preemption erases that: MEASURED, this file failed 1 of 8 runs under 12
+/// CPU spinners on 10 cores, and its sibling seam file 6 of 8.
+///
+/// WRITE THE RATIO: a rate sustains iff the sweep overran its nominal window `n/R` by <= 2.04%, so measured
+/// against the last intended send the absorbable overrun is `(0.0204*n + 1)/R` — a quantity dominated by
+/// `1/R`, ONE INTER-SAMPLE GAP, whenever `n` is small. So this 5-sample sweep at 25 ops/s carries **44 ms**
+/// of slack in a **200 ms** window (measured 0 failures in 12 runs of ring under 12 CPU spinners), where
+/// reaching a comparable slack the long way (`--n 2000 --rates 1000`) would cost a 2 s window. A 5-sample
+/// curve is meaningless as a MEASUREMENT and that is fine: nothing here reads it — these tests assert on
+/// `provenance.env_facts`, never on the curve. (Same scaffolding anchor as `l3c_producer_consumer_seam.rs`;
+/// these single-floor cells stamp no window, so they carry none of the seam's bracket-slack concern. The
+/// general slack-vs-offered-rate derivation is in `floor_ring_probe.rs::PIPELINE_RATES`.)
+const SCAFFOLD_N: u64 = 5;
+/// The offered rate every scaffolding sweep in this file pins. See [`SCAFFOLD_N`].
+const SCAFFOLD_RATE: &str = "25";
+
 /// Run a ring sweep with the given extra flags; returns `(success, stdout+stderr)`.
 fn run_floor(out: &Path, tag: &str, extra: &[&str]) -> (bool, String) {
     let _serial = common::floor_serial();
@@ -110,7 +129,9 @@ fn run_floor(out: &Path, tag: &str, extra: &[&str]) -> (bool, String) {
         "--out",
         &out.to_string_lossy(),
         "--n",
-        &N.to_string(),
+        &SCAFFOLD_N.to_string(),
+        "--rates",
+        SCAFFOLD_RATE,
         "--env-note",
         &format!("l3c-1-provenance {tag}"),
         "--run",

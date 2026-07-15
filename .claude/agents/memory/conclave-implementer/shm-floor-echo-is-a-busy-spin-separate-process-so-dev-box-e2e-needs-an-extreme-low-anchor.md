@@ -1,5 +1,12 @@
 # The shm-ipc floor's echo is a busy-spinning SEPARATE PROCESS ⇒ the dev-box e2e is pathologically oversubscription-sensitive
 
+> **⚠️ CORRECTED at DEBT-13 (2026-07-14): the `2000`-anchor advice below is REFUTED.** The claim that 2000
+> "reliably sustains 24/24" held only in ISOLATED soaks; under a full `just test` with a 6-CPU-spinner load
+> the 2k anchor (20.9 ms slack at `--n 2000`) recorded `achieved 1864 < 1960` and FLAKED. The shm e2e was
+> re-pointed onto the small-`n` `--rates 10,25,8000000` (`N=5`, 44-110 ms slack) like ring/log, and a
+> committed-grid lock now guards the `[2_000, 500_000, …]` grid. The busy-spin-child insight below is still
+> correct; the anchor is not. See [[flake-fix-small-n-anchor-is-the-robust-standard-and-the-full-parallel-suite-under-load-is-the-only-arbiter]].
+
 S0.4 (SPEC §10 AC5, `bench/src/probes/shm.rs` + `bench/src/bin/shm-echo.rs`) is unlike every
 prior floor's echo: the ring's echo is a same-process THREAD, the UDP echo BLOCKS in
 `recv_from` (no CPU while idle), and fdatasync is not CPU-bound. The shm echo is a real

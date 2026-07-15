@@ -45,9 +45,13 @@ struct Registry {
     guards: Vec<Guard>,
 }
 
-/// The guards `L3C-3-DESIGN-R2.md` ("Tests that MUST survive the schema move") names, verbatim. The registry
-/// is held against THIS list — the ratified contract — so a registry that drops a design-mandated guard
-/// fails, exactly like the matrix manifest is held against the design rather than against the runner.
+/// The ratified must-survive list, from TWO sources: the 6 guards `L3C-3-DESIGN-R2.md` ("Tests that MUST
+/// survive the schema move") names verbatim, PLUS the 3 load-independent grid-lock safeguards ratified by
+/// the flake-fix slice (see the DEBT-11 revision) as a deliberate widening of the registry to must-survive
+/// TEST COVERAGE (not just the L3.C measurement guards). The registry is held against THIS list — the
+/// ratified contract — so a registry that drops a mandated guard fails, exactly like the matrix manifest is
+/// held against the design rather than against the runner. The provenance of each block is stated below;
+/// the DEBT-11 rows are NOT in the old design doc and must not be back-fitted into it.
 const DESIGN_RATIFIED_MUST_SURVIVE: &[&str] = &[
     "l3c_verify_refuses_a_sandbox_label_that_contradicts_the_host_runtime_handler",
     "l3c_verify_refuses_host_facts_it_cannot_fully_parse",
@@ -55,6 +59,33 @@ const DESIGN_RATIFIED_MUST_SURVIVE: &[&str] = &[
     "l3c_verify_publishes_the_unthrottled_control_and_refuses_a_contaminated_one",
     "the_second_witness_is_host_derived_and_absent_is_not_zero",
     "l3c_verify_refuses_any_cell_with_no_host_facts",
+    // The three committed-grid LOAD-INDEPENDENT LOCKS. Registered when the DEBT-3 prong-3 revision
+    // (2026-07-14) re-pointed every timing-sensitive `floor` E2E test off the committed grid onto a pinned
+    // `--rates` anchor: those tests were the only thing that had ever swept the committed ring/log/framed
+    // grids, so each grid is now guarded ONLY by its lock. The revision's entire premise is that coverage
+    // came back STRONGER — a silently-deletable lock evaporates it and leaves a committed D10 baseline
+    // guarded by nothing while `just ci` still looks green. They belong on the DESIGN list, not merely in the
+    // registry, or arm (b) is a mirror: without this, a reviewer could delete a lock AND its registry row in
+    // one commit and nothing would go red (FIND-5). The widening of this list's scope to "must-survive
+    // safeguards" (beyond the L3.C measurement guards) is deliberate and orchestrator-ratified.
+    "floor_log_sweeps_the_committed_grid_unchanged_when_rates_is_absent",
+    "floor_sweeps_the_committed_grid_unchanged_when_rates_is_absent",
+    "floor_framed_sweeps_the_committed_grid_unchanged_when_rates_is_absent",
+    // The FOUR MORE committed-grid LOAD-INDEPENDENT LOCKS added when DEBT-13 completed the DEBT-11
+    // "adopt the framed pattern REPO-WIDE" claim. Every floor-spawning E2E that asserts success on a real
+    // sweep was measured flaking IN-BINARY under load (udp 8/10, tcp 10/10, session 9/10, shm's 2k anchor
+    // failing a full `just test` under 6 CPU spinners with a 73 ms end-of-window stall), so each was
+    // re-pointed onto the same small-`n` `--rates` anchor ring/log use (44-110 ms of sustain slack, the
+    // ratio `0.0204 + 1/n` maximised at small n). Each now depends on the lock below to guard its committed
+    // grid; delete a lock and that grid's D10 baseline is guarded by nothing. (`floor_framed` and
+    // `l3c_pod2pod_geometry`/`l3c_session_listen` were re-pointed in the same slice: framed's anchor was
+    // already off the committed grid so its existing lock still guards it; the two L3.C files pin a SINGLE
+    // anchor, never the committed grid, so no lock is lost. `fdatasync`'s committed grid already starts at
+    // 25 ops/s — a 92 ms slack — and was measured robust, so it keeps sweeping its grid directly.)
+    "floor_udp_sweeps_the_committed_grid_unchanged_when_rates_is_absent",
+    "floor_tcp_sweeps_the_committed_grid_unchanged_when_rates_is_absent",
+    "floor_session_sweeps_the_committed_grid_unchanged_when_rates_is_absent",
+    "floor_shm_sweeps_the_committed_grid_unchanged_when_rates_is_absent",
 ];
 
 fn tests_dir() -> PathBuf {

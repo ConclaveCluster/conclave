@@ -56,11 +56,42 @@ mod common;
 /// `udp-loopback-rt`, or `fdatasync-page-write`).
 const SHM_METRIC: &str = "shm-ipc-rt";
 
-/// Samples per rate. Small enough to keep the sweep fast on a shared dev box (each e2e
-/// `floor` process spawns a busy-spinning echo child), large enough that the tail
-/// percentiles are well defined. Percentile ORDERING holds for any n, so a small n does
-/// not weaken the structural assertions.
-const N: u64 = 2000;
+/// Samples per rate — deliberately SMALL (mirrors `floor_ring_probe.rs::N` / `floor_log_probe.rs::N`).
+/// Every assertion here is an ORDERING or IDENTITY property (`point.n == N`, strict ascent, per-point
+/// tail ordering, `max_throughput == curve.last()`, the AC7 `RUN INVALID` tooth) and all hold for ANY
+/// `n >= 1`, so a small `n` weakens nothing; the authoritative percentiles are the D10 recording's.
+/// `n` is kept small so the pinned sweep's window `n/R` — which IS the floor's runtime — stays short
+/// while carrying a robust sustain slack. See [`PIPELINE_RATES`].
+const N: u64 = 5;
+
+/// The offered-rate grid the E2E PIPELINE tests sweep (`--rates`), and why it is NOT the committed grid.
+///
+/// These tests exist to prove *the pipeline produces a valid artifact* — not to prove anything about the
+/// dev box's throughput. Sweeping the COMMITTED grid (lowest rate 2k) made them do both by accident, and
+/// the second job was a coin flip under enough load: the shm floor spawns a busy-spinning echo child, so
+/// several parallel e2e `floor` processes oversubscribe the box, and at `--n 2000` the 2k anchor is a 1 s
+/// window with only 20.9 ms of sustain slack — MEASURED failing in a full `just test` under a 6-CPU-spinner
+/// load (`RUN INVALID … offered=2000 achieved=1864`, a 73 ms end-of-window stall). The dev laptop is
+/// explicitly NOT the authoritative venue (D10). This is the same fix `floor_ring_probe.rs`/
+/// `floor_log_probe.rs` landed.
+///
+/// ★ THE FULL DERIVATION IS IN `floor_ring_probe.rs::PIPELINE_RATES` — read it before moving any rate. ★
+/// A rate sustains iff its sweep overran the window `n/R` by <= 2.04%, so the absorbable slack
+/// `(0.0204*n + 1)/R` has ratio `0.0204 + 1/n` to the window — MAXIMISED at small `n`. The three rates do
+/// three jobs, all needed:
+///  * **10** — first anchor: at `--n 5` a 500 ms window carrying **110 ms** of slack (well above the 73 ms
+///    stall that broke the 2k anchor). The shm echo child BUSY-SPINS (always hot), so a low rate is safer.
+///  * **25** — rides beside it (200 ms window, **44 ms** slack) so the curve reliably carries TWO ascending
+///    points; if it flaps INVALID under extreme load the curve keeps the 110 ms `10` point and every
+///    assertion still holds (a lost tooth, never a red).
+///  * **8_000_000** — far above any cross-process shm round-trip's ceiling, so it can NEVER sustain, on any
+///    box, under any load. It keeps the AC7 teeth: a real run must still print `RUN INVALID …
+///    reason=Unsustainable`, and an engine with a broken/absent sustain gate still fails these tests.
+const PIPELINE_RATES: &str = "10,25,8000000";
+
+/// The COMMITTED shm offered-rate grid (`probes::shm::SHM_OFFERED_RATES_OPS_PER_SEC`), as LITERALS — the
+/// lock must not read the constant it is pinning, or a moved default would move the expectation with it.
+const COMMITTED_SHM_GRID: &[u64] = &[2_000, 500_000, 1_000_000, 2_000_000, 4_000_000, 8_000_000];
 
 /// A unique temp path for a `floor --out` artifact, keyed by test name + pid so parallel
 /// test binaries never collide. Dependency-free (no `tempfile`).
@@ -68,26 +99,43 @@ fn out_path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("conclave-floor-shm-{}-{}-{tag}.json", std::process::id(), N))
 }
 
-/// Invokes `floor --probe shm` and returns `(success, stdout, stderr)`.
+/// Invokes `floor --probe shm` over the E2E [`PIPELINE_RATES`] and returns `(success, stdout, stderr)`.
+///
+/// ★ THIS PIN RESTS ON A LOCK IN THIS SAME FILE. ★ Once these tests pass `--rates`, nothing here sweeps
+/// the committed shm grid any more — so the contract *"absent `--rates`, `floor --probe shm` sweeps
+/// EXACTLY the committed six rates"* (the contract the D10 `shm-ipc-rt` baseline and every `just ci` diff
+/// against it depend on) is held by
+/// [`floor_shm_sweeps_the_committed_grid_unchanged_when_rates_is_absent`], registered as a must-survive
+/// grid lock in `deploy/l3c/guard-registry.json`.
 fn run_floor(out: &Path, env_note: &str, run_id: &str) -> (bool, String, String) {
-    // Serialize this floor spawn across the whole test suite (DEBT-3): the NAMED guard lives
-    // until the helper returns, holding the cross-binary lock across `.output()` so no other
-    // `floor` process (each shm floor spawns a busy-spinning echo child) runs concurrently
-    // and oversubscribes the box.
+    run_floor_over(out, env_note, run_id, Some(PIPELINE_RATES))
+}
+
+/// Invoke `floor --probe shm`, optionally overriding the offered-rate grid. `rates: None` sweeps the
+/// probe's COMMITTED grid — what the load-independent additivity lock needs, and what the timing-
+/// sensitive pipeline tests deliberately avoid. Holds the DEBT-3 cross-binary `floor_serial()` lock
+/// across `.output()` so no other `floor` process (each shm floor spawns a busy-spinning echo child)
+/// runs concurrently and oversubscribes the box.
+fn run_floor_over(out: &Path, env_note: &str, run_id: &str, rates: Option<&str>) -> (bool, String, String) {
     let _serial = common::floor_serial();
+    let mut args: Vec<String> = vec![
+        "--probe".into(),
+        "shm".into(),
+        "--out".into(),
+        out.to_str().unwrap().into(),
+        "--n".into(),
+        N.to_string(),
+        "--env-note".into(),
+        env_note.into(),
+        "--run".into(),
+        run_id.into(),
+    ];
+    if let Some(rates) = rates {
+        args.push("--rates".into());
+        args.push(rates.into());
+    }
     let output = Command::new(env!("CARGO_BIN_EXE_floor"))
-        .args([
-            "--probe",
-            "shm",
-            "--out",
-            out.to_str().unwrap(),
-            "--n",
-            &N.to_string(),
-            "--env-note",
-            env_note,
-            "--run",
-            run_id,
-        ])
+        .args(&args)
         .output()
         .expect("floor binary must be invocable");
     (
@@ -95,6 +143,22 @@ fn run_floor(out: &Path, env_note: &str, run_id: &str) -> (bool, String, String)
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     )
+}
+
+/// The offered rates named by the `RUN VALID` / `RUN INVALID` machine lines in `stdout`, in printed
+/// order. `run_probe` emits exactly ONE line per swept rate whether or not it sustained, so this is the
+/// rate GRID the binary actually swept — a deterministic observable that does NOT depend on how much
+/// headroom the box happened to have. That is what makes the additivity lock immune to load.
+fn swept_rates(stdout: &str) -> Vec<u64> {
+    stdout
+        .lines()
+        .filter(|line| line.starts_with("RUN VALID ") || line.starts_with("RUN INVALID "))
+        .filter_map(|line| {
+            line.split_whitespace()
+                .find_map(|token| token.strip_prefix("offered_ops_per_sec="))
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+        .collect()
 }
 
 /// Extracts the value of `key=` from a whitespace-delimited machine line.
@@ -129,7 +193,7 @@ fn assert_tail_ordered(p: &CurvePoint, ctx: &str) {
 ///
 /// ANTI-FAKE: every asserted value is produced by the real pipeline, not by the test. An
 /// empty-stub `floor` cannot write a non-empty ascending curve; a phantom that emits
-/// canned numbers cannot make `n == 2000` per point AND tie `max_throughput_ops_per_sec`
+/// canned numbers cannot make `n == 5` per point AND tie `max_throughput_ops_per_sec`
 /// to `curve.last().offered_ops_per_sec` AND pass tail ordering AND echo back the
 /// `--env-note`/`--run` I passed in `provenance`. The `metric == "shm-ipc-rt"` assertion
 /// catches a `--probe shm` arm copy-pasted to run a different probe. The AC7 assertion is
@@ -156,10 +220,11 @@ fn floor_shm_run_writes_a_valid_tail_ordered_ascending_curve() {
     let (success, stdout, stderr) = run_floor(&out, env_note, run_id);
     assert!(
         success,
-        "floor --probe shm must exit zero on a real shared-memory IPC run (the grid's lowest \
-         offered rate must sustain on the dev box); a non-zero exit means the pipeline is \
-         stubbed/incomplete OR the committed grid's lowest rate has no dev-box headroom under \
-         the parallel busy-spin echo children. stdout: {stdout}\nstderr: {stderr}"
+        "floor --probe shm must exit zero on a real shared-memory IPC run. The sweep is anchored at rates \
+         carrying 44-110 ms of sustain slack in a 0.7 s window (see PIPELINE_RATES), well above the 73 ms \
+         stall that broke the old 2k anchor under load, so this can no longer fail merely because the box \
+         was busy; a non-zero exit now means the pipeline is genuinely stubbed or incomplete. stdout: \
+         {stdout}\nstderr: {stderr}"
     );
 
     let artifact: RunArtifact = drift::load(&out).unwrap_or_else(|e| {
@@ -464,5 +529,43 @@ fn committed_shm_baseline_is_a_real_valid_usable_artifact() {
          pass); printed: {}{}",
         String::from_utf8_lossy(&gate.stdout),
         String::from_utf8_lossy(&gate.stderr)
+    );
+}
+
+/// PROVES (THE ADDITIVITY ORACLE for the shm grid): absent `--rates`, `floor --probe shm` sweeps EXACTLY
+/// the committed offered-rate grid — the same six rates, in the same order — so the committed `shm-ipc-rt`
+/// D10 baseline, and every `just ci` diff against it, keeps meaning what it meant.
+///
+/// ★ THIS LOCK IS THE OTHER HALF OF THE PIN ABOVE, AND IT DID NOT EXIST BEFORE IT. ★ The three pipeline
+/// tests no longer sweep the committed grid: they pass `--rates` (see [`PIPELINE_RATES`]) to get the load
+/// headroom the dev box cannot otherwise give them — the shm 2k anchor was MEASURED flaking under a full
+/// `just test` with a 6-CPU-spinner load. Until this change the shm grid was proven ONLY incidentally, by
+/// those tests happening to sweep it, so re-pointing them would have made `shm-ipc-rt` a committed grid
+/// nothing pins: a silent hole in the D10 ruler, opened by a flake fix. So the coverage moves here, and it
+/// comes back STRONGER: the old version proved the grid only when the box happened to sustain it.
+///
+/// LOAD-INDEPENDENT BY CONSTRUCTION, which is the whole point. It asserts on the RATE LIST the sweep
+/// printed — `run_probe` emits one machine line per grid rate whether it sustained or not — and NEVER on
+/// timing, sustainability, or the exit code. No background load can flip it.
+///
+/// ANTI-FAKE: the expected grid is a LITERAL, not a read of the constant being pinned, so an implementer
+/// who "helpfully" retunes the default grid (the tempting shortcut for the very flake this change fixes)
+/// fails here. The rates come from the machine lines the binary PRINTED, so a config echo cannot satisfy
+/// it.
+#[test]
+fn floor_shm_sweeps_the_committed_grid_unchanged_when_rates_is_absent() {
+    let out = out_path("committed-grid");
+    // The exit code is deliberately IGNORED: under load the committed grid's lowest rate (2k) may not
+    // sustain, making the run non-zero — the harness being honest, not a defect, and precisely the timing
+    // dependence this lock exists to avoid. The GRID is the observable.
+    let (_success, stdout, _stderr) = run_floor_over(&out, "s0.4-committed-grid", "s0.4-shm-committed-grid", None);
+    let _ = std::fs::remove_file(&out);
+
+    assert_eq!(
+        swept_rates(&stdout),
+        COMMITTED_SHM_GRID.to_vec(),
+        "absent --rates, floor --probe shm MUST sweep the committed grid unchanged — a moved default \
+         silently invalidates the committed shm-ipc-rt D10 baseline and every `just ci` diff against it; \
+         stdout:\n{stdout}"
     );
 }

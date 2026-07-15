@@ -53,6 +53,32 @@ const OVERRIDE_RATES: &[u64] = &[100_000, 200_000];
 /// at every rate (the artifact is byte-identical to flat-n) and the sweep stays fast.
 const N: u64 = 2000;
 
+/// The sample ceiling and offered rate a POSITIVE CONTROL sweeps when its exit-ZERO is the thing being
+/// proven.
+///
+/// A control that asserts `success` is asserting the run RECORDED a floor, and a run records a floor only
+/// if some rate SUSTAINED. On the committed grid that means holding 500 kHz on a shared dev box — a 4 ms
+/// window at `--n 2000` with **83 us** of sustain slack, which one scheduler preemption erases. The control
+/// then fails for a reason that has nothing to do with the flag it exists to authenticate. **This is not
+/// hypothetical: the `--rates 100000` control below was measured FAILING inside this very test binary
+/// (achieved 80_772 against the 98_000 bar) under 12 CPU spinners on 10 cores.**
+///
+/// WRITE THE RATIO (full derivation in `floor_ring_probe.rs::PIPELINE_RATES`): a rate sustains iff its sweep
+/// overran the nominal window `n/R` by <= 2.04%, so measured against the last intended send the absorbable
+/// overrun is `(0.0204*n + 1)/R` — dominated by `1/R`, ONE INTER-SAMPLE GAP, whenever `n` is small. A
+/// 5-sample sweep at 25 ops/s therefore carries **44 ms** of slack in a **200 ms** window (measured 0
+/// failures in 12 runs of ring under 12 CPU spinners), where reaching a comparable slack the long way
+/// (`--n 2000 --rates 1000`) would cost a 2 s window. It is far below the **30 s** at which
+/// `common::floor_serial()` reclaims its lock as STALE — a sweep approaching that would let a WAITING test
+/// steal the lock and run a second `floor` concurrently.
+///
+/// This does NOT weaken the control: it still proves the well-formed invocation is ACCEPTED and records a
+/// real floor, which is exactly what makes the refusals that follow about the VALUE. The 5-sample curve is
+/// meaningless as a MEASUREMENT, and nothing reads it (the same scaffolding anchor every L3.C fixture uses).
+const CONTROL_N: u64 = 5;
+/// The offered rate a POSITIVE CONTROL sweeps. See [`CONTROL_N`].
+const CONTROL_RATE: &str = "25";
+
 /// A unique `--out` path keyed by test tag + pid so parallel test binaries never collide.
 fn out_path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("conclave-l3c-flags-{}-{tag}.json", std::process::id()))
@@ -90,6 +116,10 @@ fn swept_rates(stdout: &str) -> Vec<u64> {
 }
 
 /// Base args for a ring sweep writing to `out`, with the L3.C-1 flag under test appended by the caller.
+///
+/// Sweeps the COMMITTED grid (no `--rates`), which is what the two grid-subject tests need — and it is why
+/// none of them may assert the exit code: on a busy box the committed grid's 500k lowest rate carries only
+/// 83 us of sustain slack. They assert the printed RATE LIST instead, which no load can flip.
 fn ring_args(out: &Path, tag: &str) -> Vec<String> {
     vec![
         "--probe".to_string(),
@@ -98,6 +128,25 @@ fn ring_args(out: &Path, tag: &str) -> Vec<String> {
         out.to_string_lossy().into_owned(),
         "--n".to_string(),
         N.to_string(),
+        "--env-note".to_string(),
+        format!("l3c-1-flags {tag}"),
+        "--run".to_string(),
+        format!("l3c-1-{tag}"),
+    ]
+}
+
+/// Base args for a POSITIVE CONTROL — a sweep whose exit-ZERO is the acceptance proof, so it is pinned to a
+/// grid this box can actually hold (see [`CONTROL_N`]) rather than to the committed 500k.
+fn control_args(out: &Path, tag: &str) -> Vec<String> {
+    vec![
+        "--probe".to_string(),
+        "ring".to_string(),
+        "--out".to_string(),
+        out.to_string_lossy().into_owned(),
+        "--n".to_string(),
+        CONTROL_N.to_string(),
+        "--rates".to_string(),
+        CONTROL_RATE.to_string(),
         "--env-note".to_string(),
         format!("l3c-1-flags {tag}"),
         "--run".to_string(),
@@ -115,18 +164,24 @@ fn ring_args(out: &Path, tag: &str) -> Vec<String> {
 /// The rate list comes from the machine lines the binary printed, so it is the grid the sweep ACTUALLY
 /// ran, not a config echo. This test is GREEN at HEAD by construction: it is the regression lock the
 /// rest of the slice must not break.
+///
+/// ★ THE EXIT CODE IS DELIBERATELY NOT ASSERTED, AND `--rates` MUST NEVER BE PINNED HERE. ★ This test's
+/// whole subject is what `floor` sweeps when `--rates` is ABSENT — pinning the flag would make it assert
+/// nothing at all, the one place in this repo where that "fix" would be a sham. The exit code, meanwhile,
+/// is redundant AND load-coupled: the committed grid's lowest rate is 500k, whose sustain slack at
+/// `--n 2000` is **83 us**, so a single scheduler preemption flips the run to `valid:false` and the exit
+/// to non-zero — a failure that says nothing about the flag under test. Dropping it costs no coverage,
+/// because a CLI that REFUSED the invocation prints no machine lines at all, so `swept_rates` returns
+/// `[]` and the grid assertion below still goes red. What remains is a purely LOAD-INDEPENDENT
+/// observable: the rate LIST `run_probe` prints, one line per grid rate, sustained or not.
 #[test]
 fn floor_sweeps_the_committed_grid_unchanged_when_rates_is_absent() {
     let out = out_path("default-grid");
     let args = ring_args(&out, "default-grid");
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (success, stdout, stderr) = run_floor(&borrowed);
+    let (_success, stdout, _stderr) = run_floor(&borrowed);
     let _ = std::fs::remove_file(&out);
 
-    assert!(
-        success,
-        "floor --probe ring with no new flags must still exit zero; stdout:\n{stdout}\nstderr:\n{stderr}"
-    );
     assert_eq!(
         swept_rates(&stdout),
         COMMITTED_RING_GRID.to_vec(),
@@ -144,6 +199,16 @@ fn floor_sweeps_the_committed_grid_unchanged_when_rates_is_absent() {
 /// rates and fails. The rates are read back out of the machine lines the sweep printed, so a config
 /// echo cannot satisfy it — the engine must have been driven over the overridden grid. The artifact's
 /// existence is not asserted here; the printed grid is the observable.
+///
+/// ★ THE EXIT CODE IS DELIBERATELY NOT ASSERTED. ★ It used to be, on the claim that "the in-process ring
+/// sustains both low anchors trivially" — which is FALSE on a busy box, and measured false: 100k budgets
+/// only **0.4 ms** of sustain slack at `--n 2000`, and inside this binary under 12 CPU spinners it achieved
+/// 80_772 against a 98_000 bar. The rates STAY at 100k/200k because their disjointness from the committed
+/// grid is the anti-fake property; what goes is the redundant exit assertion, which tested the box rather
+/// than the flag. No coverage is lost: a `floor` that REFUSED the invocation prints no machine lines at all,
+/// so `swept_rates` returns `[]` and the assertion below still goes red — acceptance is still proven, and
+/// now load-independently. The exit-ZERO half of acceptance is asserted, on a pinned sweep, by the POSITIVE
+/// CONTROL in [`floor_rates_flag_fails_closed_on_a_grid_the_engine_cannot_honestly_sweep`].
 #[test]
 fn floor_rates_flag_replaces_the_committed_grid_exactly() {
     let out = out_path("rates-override");
@@ -157,14 +222,9 @@ fn floor_rates_flag_replaces_the_committed_grid_exactly() {
             .join(","),
     );
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (success, stdout, stderr) = run_floor(&borrowed);
+    let (_success, stdout, _stderr) = run_floor(&borrowed);
     let _ = std::fs::remove_file(&out);
 
-    assert!(
-        success,
-        "floor --probe ring --rates 100000,200000 must exit zero (the in-process ring sustains both \
-         low anchors trivially); stdout:\n{stdout}\nstderr:\n{stderr}"
-    );
     assert_eq!(
         swept_rates(&stdout),
         OVERRIDE_RATES.to_vec(),
@@ -200,16 +260,18 @@ fn floor_rates_flag_replaces_the_committed_grid_exactly() {
 /// so the refusals below can only be about the VALUE, never about the flag being unimplemented.
 #[test]
 fn floor_rates_flag_fails_closed_on_a_grid_the_engine_cannot_honestly_sweep() {
+    // `control_args` already carries a well-formed `--rates` (see CONTROL_N): a grid the box can actually
+    // hold. It used to be `--rates 100000`, whose 0.4 ms of sustain slack was measured FAILING inside this
+    // binary under load (achieved 80_772 of the 98_000 bar) — a control that fails on the box's mood
+    // authenticates nothing.
     let control_out = out_path("rates-control");
-    let mut control = ring_args(&control_out, "rates-control");
-    control.push("--rates".to_string());
-    control.push("100000".to_string());
+    let control = control_args(&control_out, "rates-control");
     let borrowed: Vec<&str> = control.iter().map(String::as_str).collect();
     let (control_ok, control_stdout, control_stderr) = run_floor(&borrowed);
     let _ = std::fs::remove_file(&control_out);
     assert!(
         control_ok,
-        "POSITIVE CONTROL: a well-formed `--rates 100000` must be ACCEPTED — otherwise the refusals \
+        "POSITIVE CONTROL: a well-formed `--rates` grid must be ACCEPTED — otherwise the refusals \
          below prove nothing about the VALUE (they would just be the flag not existing); \
          stdout:\n{control_stdout}\nstderr:\n{control_stderr}"
     );
@@ -258,6 +320,15 @@ fn floor_rates_flag_fails_closed_on_a_grid_the_engine_cannot_honestly_sweep() {
 ///
 /// ANTI-FAKE: pairing acceptance with the grid assertion means an implementer cannot "support" the
 /// flag by making the ring arm take a different code path — the committed grid must still come out.
+///
+/// ★ THE EXIT CODE IS DELIBERATELY NOT ASSERTED, AND `--rates` MUST NEVER BE PINNED HERE. ★ Like its
+/// sibling above, this test's subject is the COMMITTED grid (that `--read-timeout` does not disturb it),
+/// so a `--rates` pin would delete the property under test. And the exit code is redundant: a `floor`
+/// that REFUSED `--read-timeout 5` prints no machine lines, so `swept_rates` returns `[]` and the grid
+/// assertion goes red anyway — ACCEPTANCE is still proven, and proven load-independently. What the exit
+/// assertion added was a demand that this box sustain 500k on 83 us of slack, which is not a property of
+/// the flag. The exit-ZERO half of acceptance is still asserted, on a PINNED sweep, by
+/// [`floor_read_timeout_flag_fails_closed_on_a_malformed_value`]'s positive control.
 #[test]
 fn floor_read_timeout_flag_is_additive_and_inert_for_a_socketless_probe() {
     let out = out_path("read-timeout-inert");
@@ -265,14 +336,9 @@ fn floor_read_timeout_flag_is_additive_and_inert_for_a_socketless_probe() {
     args.push("--read-timeout".to_string());
     args.push("5".to_string());
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (success, stdout, stderr) = run_floor(&borrowed);
+    let (_success, stdout, _stderr) = run_floor(&borrowed);
     let _ = std::fs::remove_file(&out);
 
-    assert!(
-        success,
-        "floor --probe ring --read-timeout 5 must exit zero (the flag is additive; a socketless probe \
-         ignores it); stdout:\n{stdout}\nstderr:\n{stderr}"
-    );
     assert_eq!(
         swept_rates(&stdout),
         COMMITTED_RING_GRID.to_vec(),
@@ -295,8 +361,12 @@ fn floor_read_timeout_flag_is_additive_and_inert_for_a_socketless_probe() {
 /// pass at HEAD merely because the flag does not exist yet, proving nothing about the VALUE.
 #[test]
 fn floor_read_timeout_flag_fails_closed_on_a_malformed_value() {
+    // The control's exit-ZERO is the acceptance proof, so its sweep is PINNED to a grid this box can hold
+    // (`control_args`, see CONTROL_N) — otherwise it demands the laptop sustain 500k and fails on the box's
+    // mood. The pinned grid is orthogonal to the flag under test here, unlike the two grid-subject tests
+    // above, where pinning `--rates` would delete the property being asserted.
     let control_out = out_path("read-timeout-control");
-    let mut control = ring_args(&control_out, "read-timeout-control");
+    let mut control = control_args(&control_out, "read-timeout-control");
     control.push("--read-timeout".to_string());
     control.push("5".to_string());
     let borrowed: Vec<&str> = control.iter().map(String::as_str).collect();

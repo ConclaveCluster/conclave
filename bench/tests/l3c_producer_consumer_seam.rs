@@ -51,13 +51,83 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Once;
 
 use serde_json::{Map, Value};
 
 #[path = "common/mod.rs"]
 mod common;
 
+/// Pay `floor`'s COLD process-startup cost ONCE per test process, OUTSIDE any measured window.
+///
+/// ★ WHY: `slack_before = window.begin_ns − (last pre-window poll)` (`l3c-verify.rs:609`). The `floor`
+/// child is spawned AFTER that poll, so its entire `exec`→`main`→`.sweep-begin` latency lands in
+/// `slack_before` — and on a slow box the FIRST exec of a freshly-linked debug binary pays dyld symbol
+/// resolution + macOS code-signature validation, MEASURED by the drift seat at **9.76 s (97 CFS periods)**
+/// on an idle box with an empty lock queue. That is not the queue (the hoist removed that) and it is not
+/// reducible by moving the mark (the cost is before `main`, so an earlier OR later mark cannot exclude it) —
+/// the only lever is to pay it BEFORE the fixture's first bracketed spawn. One throwaway invocation warms
+/// dyld and the signature cache; every subsequent `exec` in the process is warm (~ms).
+fn warm_floor_binary_once() {
+    static WARM: Once = Once::new();
+    WARM.call_once(|| {
+        let out = std::env::temp_dir().join(format!("conclave-seam-warm-{}.json", std::process::id()));
+        // A trivial 1-sample sweep: it pays the full exec + startup path this warms, and exits in ms.
+        let _ = Command::new(env!("CARGO_BIN_EXE_floor"))
+            .args([
+                "--probe",
+                "ring",
+                "--n",
+                "1",
+                "--rates",
+                "1000000",
+                "--out",
+                &out.to_string_lossy(),
+                "--env-note",
+                "seam-exec-warmup",
+                "--run",
+                "seam-exec-warmup",
+            ])
+            .output();
+        let _ = fs::remove_file(&out);
+    });
+}
+
 // ─── The host facts M9 ratified, as a fixture tree ───────────────────────────────────────────────────
+
+/// The sample ceiling and offered rate every `floor` cell in this fixture sweeps.
+///
+/// The sweep is SCAFFOLDING — this file's subject is the collector/gate seam, and nothing in it reads the
+/// recorded curve. But the cell must still be a run the gate can reach a verdict ON, which means a
+/// `valid:true` artifact with a non-empty curve, because `l3c-verify` REFUSES a `valid:false` cell by that
+/// very field. So the run must be valid BY CONSTRUCTION, and "just drop the exit assertion" is NOT
+/// available: the failure would simply move to the "must PUBLISH" assertion.
+///
+/// **SUSTAIN.** A rate sustains iff the sweep overran its nominal window `n/R` by <= 2.04%; measured against
+/// the last intended send at `(n-1)/R`, the absorbable overrun is `(0.0204*n + 1)/R`. At small `n` this is
+/// dominated by `1/R` — ONE INTER-SAMPLE GAP — so `--n 5 --rates 25` carries **44 ms** of sustain slack in a
+/// **200 ms** window (MEASURED: 0 failures in 12 runs of ring under 12 CPU spinners on 10 cores; the 44 ms
+/// comfortably exceeds this box's worst end-of-window stall under that load).
+///
+/// **WHY THE WINDOW IS KEPT SHORT — and why that is now a MARGIN knob, not a hard gate constraint.** A cell
+/// is authenticated against a HOST-OBSERVED window; `l3c-verify` REFUSES a bracket whose slack exceeds
+/// `SLACK_CAP_PERIODS` = 100 CFS periods (10 s). An EARLIER version of this fix pinned a 2 s sweep and
+/// blew that cap — because the guard was taken PER `floor` spawn, AFTER the pre-window poll, so the lock
+/// QUEUE (25 s under a parallel `just test`) was charged to `slack_before`, and even in isolation each
+/// pinned floor's runtime bled into the neighbouring cell's bracket (this file floors two cells between one
+/// poll pair, so the SECOND floor's whole runtime lands in the FIRST cell's `slack_after`). **That is fixed
+/// at the ROOT: the fixture now holds ONE `floor_serial()` guard from `new()` (see [`Fixture::_serial`]), so
+/// the queue wait is OUTSIDE every bracket.** What remains in the slack is only the floors' own RUNTIME, and
+/// a 200 ms window keeps that to a few CFS periods with an order of magnitude of headroom under the cap —
+/// margin, not a knife-edge.
+///
+/// A 5-sample curve is meaningless as a MEASUREMENT and that is fine: nothing here reads it, and the gate
+/// checks only that the curve is non-empty (never a per-point `n` — a `min_n` gate tooth is a separate,
+/// deferred gate-hardening question; see the report). Keep `n` small so the window stays short: it is what
+/// bounds each cell's contribution to its neighbour's bracket slack.
+const SCAFFOLD_N: &str = "5";
+/// The offered rate every scaffolding cell pins. See [`SCAFFOLD_N`] for the derivation.
+const SCAFFOLD_RATE: &str = "25";
 
 /// The namespace the cells run in (the collector reads it from the sandbox's OCI annotations).
 const NAMESPACE: &str = "default";
@@ -264,10 +334,32 @@ struct Fixture {
     marks: PathBuf,
     out: PathBuf,
     cells: Vec<CellSpec>,
+    /// The cross-binary floor-spawn guard (DEBT-3), held for the FIXTURE'S WHOLE LIFETIME —
+    /// acquired here in `new()`, BEFORE any pre-window `collect()`, and released on Drop.
+    ///
+    /// ★ THIS IS THE ROOT-CAUSE FIX FOR THE BRACKET-SLACK FLAKE. ★ The guard used to be taken
+    /// per `floor` spawn, INSIDE `floor()` — i.e. AFTER the pre-window host poll — so every second
+    /// spent waiting on the machine-global lock (the cross-binary/parallel-thread QUEUE) was
+    /// charged to `slack_before`, and `l3c-verify` REFUSES a bracket whose slack exceeds
+    /// `SLACK_CAP_PERIODS` (100 CFS periods). Under a parallel `just test` that queue reached 25 s
+    /// (276 periods) and refused an honest cell; even in isolation the pinned sweeps' runtime
+    /// bled into the bracket. Holding ONE guard from `new()` moves the ENTIRE wait BEFORE the
+    /// fixture's first poll, so `slack_before` brackets the WINDOW (O(ms)) rather than the queue —
+    /// independent of cell count, sweep length, sibling spawn cost, and stale-lock steals. The
+    /// guard is REENTRANT per-thread (see `common::floor_serial`), so a test that builds a second
+    /// fixture while this one is alive does not deadlock on this process's own lock.
+    _serial: common::FloorGuard,
 }
 
 impl Fixture {
     fn new(tag: &str) -> Self {
+        // Pay `floor`'s cold exec/startup ONCE per process, before any bracketed spawn, so no cell's
+        // `slack_before` contains it (see [`warm_floor_binary_once`]). Done before taking the lock: it is a
+        // throwaway spawn that must not itself be serialized against a real measurement.
+        warm_floor_binary_once();
+        // Acquire the floor-spawn lock FIRST — before any directory work or host poll — so the
+        // queue wait falls outside every window this fixture will bracket (see the `_serial` field).
+        let _serial = common::floor_serial();
         let root = std::env::temp_dir().join(format!("conclave-l3c-seam-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let fixture = Self {
@@ -277,6 +369,7 @@ impl Fixture {
             out: root.join("out"),
             cells: Vec::new(),
             root,
+            _serial,
         };
         for dir in [&fixture.host, &fixture.facts, &fixture.marks, &fixture.out] {
             fs::create_dir_all(dir).expect("fixture dir");
@@ -472,8 +565,19 @@ impl Fixture {
 
     /// Run the REAL `floor` for a cell, with `--mark-window`: the subject stamps the HOST-OBSERVED start
     /// and end of its measurement window on the shared hostPath (D3).
+    ///
+    /// ★ WHY THE SWEEP IS PINNED HERE. ★ See [`SCAFFOLD_N`]: the cell must be `valid:true` (the gate refuses
+    /// a `valid:false` cell by that field, so dropping the exit assertion would only move the failure to the
+    /// PUBLISH arm), and its window is kept short so each cell's floor runtime contributes only a few CFS
+    /// periods to the neighbouring cell's bracket slack. The lock-QUEUE contribution to that slack is gone —
+    /// the fixture holds one guard for its whole life ([`Fixture::_serial`]), so the queue wait is outside
+    /// every bracket.
     fn run_floor(&self, cell: &str) {
-        self.floor(cell, &["--probe", "ring", "--n", "2000"], true);
+        self.floor(
+            cell,
+            &["--probe", "ring", "--n", SCAFFOLD_N, "--rates", SCAFFOLD_RATE],
+            true,
+        );
     }
 
     /// The DEBT-7 cadence cell: an ITERATION RATE, not a tail curve. It is the one number the whole
@@ -487,15 +591,25 @@ impl Fixture {
     }
 
     /// Run `floor` WITHOUT `--mark-window` — the subject stamps NO window (the negative control for D3).
+    ///
+    /// Same [`SCAFFOLD_N`] pin, for the same reason as [`Fixture::run_floor`]: this negative control must
+    /// still produce a REAL, valid run (its point is that the WINDOW is missing, not that the measurement
+    /// failed), so a box-dependent `valid:false` would test the wrong thing.
     fn run_floor_unmarked(&self, cell: &str) {
-        self.floor(cell, &["--probe", "ring", "--n", "2000"], false);
+        self.floor(
+            cell,
+            &["--probe", "ring", "--n", SCAFFOLD_N, "--rates", SCAFFOLD_RATE],
+            false,
+        );
     }
 
     fn floor(&self, cell: &str, probe_args: &[&str], mark_window: bool) {
         let artifact = self.artifact(cell);
         let pod_root = self.pod_root(cell);
+        // NO per-spawn lock here: the fixture already holds `self._serial` for its whole lifetime
+        // (acquired in `new()`, before the first pre-window poll). Re-acquiring here would put the
+        // wait back inside the bracket — the exact defect this design removed.
         let output = {
-            let _serial = common::floor_serial();
             let mut command = Command::new(env!("CARGO_BIN_EXE_floor"));
             command.args(probe_args);
             command.args([
@@ -1130,40 +1244,47 @@ fn the_windowed_delta_brackets_the_measurement_and_boot_throttling_decides_nothi
         .add_cell(CellSpec::new(RUNC_CELL, Shape::Runc, QUOTA_HALF, RUNC_UID))
         .add_cell(CellSpec::new(CONTROL_CELL, Shape::Runc, "200000 100000", CONTROL_UID));
 
-    // ── FOUR polls. Only ONE pair of them is the bracketing pair, and every other pair a plausible
-    //    implementation might reach for gives a DIFFERENT, WRONG answer. That is what makes this a test of
-    //    BRACKET SELECTION and not merely of "not the lifetime absolute":
+    // ── SIX polls, INDIVIDUALLY BRACKETING each cell's floor. Only ONE pair per cell is the bracketing
+    //    pair, and EARLY (before) / LATE (after) test that the gate SELECTS it and not a wider pair — that
+    //    is what makes this a test of BRACKET SELECTION, not merely of "not the lifetime absolute":
     //
-    //      poll 0  EARLY   the cgroup exists; nothing has run.        throttled=0
-    //      poll 1  BOOT    ≤ .sweep-begin. The sandbox has booted.    throttled=95   ← the LEFT bracket
-    //      ---- the measured window: `floor` stamps .sweep-begin / .sweep-end ----
-    //      poll 2  CLEAN   ≥ .sweep-end. The window throttled NOTHING. throttled=95  ← the RIGHT bracket
-    //      poll 3  LATE    teardown; it throttled again, AFTER us.     throttled=195
+    //      poll 0  EARLY   both cells; nothing has run.               throttled=0
+    //      poll 1  BOOT    RUNC only; ≤ RUNC's .sweep-begin.          RUNC throttled=95   ← RUNC LEFT bracket
+    //      ---- RUNC's measured window: floor stamps RUNC's .sweep-begin / .sweep-end ----
+    //      poll 2  CLEAN   RUNC only; ≥ RUNC's .sweep-end.            RUNC throttled=95   ← RUNC RIGHT bracket
+    //      poll 3  BOOT    CONTROL only; ≤ CONTROL's .sweep-begin.    CONTROL throttled=95 ← CONTROL LEFT bracket
+    //      ---- CONTROL's measured window ----
+    //      poll 4  CLEAN   CONTROL only; ≥ CONTROL's .sweep-end.      CONTROL throttled=95 ← CONTROL RIGHT bracket
+    //      poll 5  LATE    both cells; teardown, throttled AFTER us.  throttled=195
     //
-    //    bracket (1,2)  ⇒ Δthrottled = 0    ← THE TRUTH
-    //    naive  (0,3)   ⇒ Δthrottled = 195  ✗   naive (0,2) ⇒ 95  ✗   naive (1,3) ⇒ 100  ✗
+    //    RUNC bracket (poll1,poll2) ⇒ Δthrottled = 0  ← THE TRUTH. A naive WIDER pair inverts it:
+    //    (EARLY,LATE) ⇒ 195 ✗   (EARLY,CLEAN) ⇒ 95 ✗   (BOOT,LATE) ⇒ 100 ✗. CONTROL is bracketed the same way.
     //
-    //    Every wrong pair says the quota bit during the measurement. All three assertions below invert.
+    //    ★ WHY INDIVIDUAL BRACKETS AND NOT ONE SHARED PAIR: with both floors run between a single BOOT/CLEAN
+    //    pair, RUNC's `slack_after` = (RUNC.end → the shared CLEAN poll) contains CONTROL's ENTIRE floor run
+    //    — the cloud seat measured 38 s / 463 periods that way. Polling IMMEDIATELY after each cell's own
+    //    floor makes each cell's slack its own floor's start/stop latency, independent of the other cell.
     for cell in [RUNC_CELL, CONTROL_CELL] {
         fixture.set_counters(cell, EARLY);
     }
-    fixture.collect();
-    for cell in [RUNC_CELL, CONTROL_CELL] {
-        fixture.set_counters(cell, BOOT);
-    }
-    fixture.collect();
+    fixture.collect(); // poll 0
 
+    fixture.set_counters(RUNC_CELL, BOOT);
+    fixture.collect(); // poll 1 — RUNC's left bracket (CONTROL still EARLY)
     fixture.run_floor(RUNC_CELL);
-    fixture.run_floor(CONTROL_CELL);
+    fixture.set_counters(RUNC_CELL, WINDOW_CLEAN);
+    fixture.collect(); // poll 2 — RUNC's right bracket, taken immediately after RUNC's floor
 
-    for cell in [RUNC_CELL, CONTROL_CELL] {
-        fixture.set_counters(cell, WINDOW_CLEAN);
-    }
-    fixture.collect();
+    fixture.set_counters(CONTROL_CELL, BOOT);
+    fixture.collect(); // poll 3 — CONTROL's left bracket (RUNC now CLEAN)
+    fixture.run_floor(CONTROL_CELL);
+    fixture.set_counters(CONTROL_CELL, WINDOW_CLEAN);
+    fixture.collect(); // poll 4 — CONTROL's right bracket, taken immediately after CONTROL's floor
+
     for cell in [RUNC_CELL, CONTROL_CELL] {
         fixture.set_counters(cell, LATE);
     }
-    fixture.collect();
+    fixture.collect(); // poll 5
 
     // (1) THE BACKOFF CELL — D13's question. The window did not throttle ⇒ NO refutation may be claimed.
     let (published, printed) = fixture.verify(
@@ -1228,10 +1349,11 @@ fn the_windowed_delta_brackets_the_measurement_and_boot_throttling_decides_nothi
     // (4) THE POSITIVE CONTROL ON THE DISCLOSURE ITSELF: move the throttling INSIDE the window, and the
     //     refutation must be announced. "Never say `refutation`" is therefore not a way to pass (1).
     //
-    //     The two post-window samples are DROPPED before re-polling, so the series keeps its REAL
-    //     pre-window pair and gains a REAL post-window sample in which the quota DID bite. Otherwise the
-    //     gate would (correctly) take the FIRST sample at or after `.sweep-end` — the clean one — and this
-    //     arm would be testing nothing.
+    //     All post-window samples are DROPPED before re-polling (RUNC's series is trimmed to its REAL
+    //     pre-window pair — [EARLY, BOOT], the first two, unchanged by the individual-bracketing restructure)
+    //     and it gains a REAL post-window sample in which the quota DID bite. Otherwise the gate would
+    //     (correctly) take the FIRST sample at or after `.sweep-end` — the clean one — and this arm would be
+    //     testing nothing.
     let pre_window = fixture.series(RUNC_CELL)[..2].to_vec();
     fixture.rewrite_series(RUNC_CELL, &pre_window);
     fixture.set_counters(RUNC_CELL, WINDOW_THROTTLED);

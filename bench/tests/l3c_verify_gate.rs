@@ -121,6 +121,20 @@ mod hostfacts;
 
 use hostfacts::{Host, HostFixture, gvisor, unique_tag};
 
+/// The scaffolding sweep every `floor` cell in this file pins (`--n SCAFFOLD_N --rates SCAFFOLD_RATE`).
+///
+/// The sweep is SCAFFOLDING: this file's subject is that the facts `floor` WRITES are the facts
+/// `l3c-verify` READS, and the gate REFUSES a `valid:false` cell — so the cell must SUSTAIN, but nothing
+/// reads its curve. At small `n` the sustain slack `(0.0204*n + 1)/R` is dominated by `1/R` (one
+/// inter-sample gap): 5 samples at 25 ops/s carries 44 ms of slack in a 200 ms window (measured 0 failures
+/// in 12 runs of ring under 12 CPU spinners). The general derivation is in
+/// `floor_ring_probe.rs::PIPELINE_RATES`; the same anchor is used across every scaffolding fixture
+/// (`l3c_producer_consumer_seam.rs`, `l3c_provenance_capture.rs`). Named consts so a grep for the scaffold
+/// anchor finds THIS site too (it was previously inline — FLAKE-006).
+const SCAFFOLD_N: &str = "5";
+/// The offered rate the scaffolding cell pins. See [`SCAFFOLD_N`].
+const SCAFFOLD_RATE: &str = "25";
+
 /// A committed cell fixture.
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
@@ -1091,8 +1105,18 @@ fn floor_writes_the_facts_l3c_verify_reaches_its_verdict_from() {
                 "ring",
                 "--out",
                 &cell.to_string_lossy(),
+                // ★ THE SWEEP IS PINNED, AND AT THIS SITE IT HAS TO BE. ★ The sweep is scaffolding — this
+                // test's subject is that the facts `floor` WRITES are the facts `l3c-verify` READS — but the
+                // gate REFUSES a `valid:false` cell by that very field, so the three verdicts below can only
+                // be reached from a run that SUSTAINED something. Absent `--rates`, `floor` sweeps the ring
+                // probe's committed grid, whose lowest rate is 500k: a 4 ms window carrying 83 us of sustain
+                // slack, which one scheduler preemption erases (MEASURED: this file failed 1 of 8 runs under
+                // 12 CPU spinners on 10 cores). Dropping the exit assertion would NOT help — the failure
+                // would simply move to the PUBLISH arm. Routed through the named SCAFFOLD_* consts (FLAKE-006).
                 "--n",
-                "2000",
+                SCAFFOLD_N,
+                "--rates",
+                SCAFFOLD_RATE,
                 "--env-root",
                 &root.to_string_lossy(),
                 "--mark-window",

@@ -786,6 +786,19 @@ fn cadence_discloses_a_non_closing_wall_cpu_identity_loudly_and_still_publishes(
 /// principle fudge an ITERATION COUNT (it is a number the probe computes), but it cannot make the kernel
 /// report CPU seconds the process did not spend. The two arms are observed under identical box load, so
 /// the verdict is a differential.
+///
+/// ★ IRREDUCIBLY LOAD-COUPLED BY DESIGN — DO NOT LOOSEN THE `SPIN_MIN_CPU_RATIO` (0.5) BOUND (DEBT-3
+/// prong-3). ★ The spin assertion below asserts a spin duty actually SPUN (consumed >= half a core). Under
+/// genuine EXTERNAL CPU starvation — a box driven to a pathological load by UNRELATED processes (measured:
+/// ~12 spinners, load avg ~142, the spin arm got 0.41) — this FAILS, and that failure is the guard
+/// WORKING, not a flake to engineer away: a starved spin loop's `cycle_cost = wall / iterations`
+/// denominator is precisely the CONTAMINATED quantity this witness exists to refuse (rule 6 — gate on
+/// PHYSICS). Loosening the bound to survive pathological load would blind the exact defect it guards. This
+/// is the same irreducible category as a floor-probe sustain assertion failing on a box that genuinely
+/// cannot sustain (DEBT-3 prong-3): the coupling is deliberate, not a defect. It is in its operating
+/// envelope at realistic `just ci` load — measured GREEN across a full-suite `just test` 3× under 6 CPU
+/// spinners (load ~24-47), where the DEBT-13 committed-grid sustain flake was fixed; it is expected to
+/// fail ONLY under artificial starvation no real gate imposes, so do NOT stress it at 12+ spinners.
 #[test]
 fn cadence_backoff_burns_far_less_cpu_than_wall_while_spin_consumes_it_all() {
     /// Wall window each arm is observed over.

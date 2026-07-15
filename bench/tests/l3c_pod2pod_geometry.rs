@@ -51,11 +51,26 @@ use serde_json::Value;
 #[path = "common/mod.rs"]
 mod common;
 
-/// The single low-anchor rate these sweeps use — one rate keeps every run short.
-const LOW_ANCHOR_RATE: &str = "10000";
+/// The single low-anchor rate the two SWEEPING tests here pin — one rate keeps every run short.
+///
+/// It is **25**, not the committed grid's 10k, for the DEBT-13 reason the sibling floor probes carry: at
+/// `--n 2000` the 10k anchor is a 0.2 s window with only 4.2 ms of sustain slack — the DANGER ZONE — and
+/// this file's two real-sweep tests were MEASURED flaking there under 12 CPU spinners (session-default
+/// 5/8, tcp-peer 4/8 FAILED, load avg to 51). A rate sustains iff its sweep overran the window `n/R` by
+/// <= 2.04%, so the slack `(0.0204*n + 1)/R` has ratio `0.0204 + 1/n` to the window — maximised at small
+/// `n`. At `--n 5, --rates 25` that is a 200 ms window carrying **44 ms** of slack (the busy-spinning
+/// peers never go cold), measured 0 failures under 12 spinners. Full derivation:
+/// `floor_ring_probe.rs::PIPELINE_RATES`. The fail-closed test never reaches a sweep (its invocations are
+/// refused at the CLI), so this value is neutral for it. These sweeps pin a SINGLE anchor, not the
+/// committed grid, so no committed-grid coverage is lost (that grid is locked by
+/// `floor_session_probe`/`floor_tcp_probe`'s `…_sweeps_the_committed_grid_unchanged_when_rates_is_absent`).
+const LOW_ANCHOR_RATE: &str = "25";
 
-/// Samples per rate (`<= SAMPLE_FLOOR`, so `samples_for_rate` collapses to exactly this).
-const N: &str = "2000";
+/// Samples per rate — deliberately SMALL so the pinned sweep's window `n/R` stays short at the low anchor
+/// (at `--n 5, --rates 25` it is 200 ms; at the old `--n 2000` it would be 80 s). `<= SAMPLE_FLOOR`, so
+/// `samples_for_rate` collapses to exactly this. Every assertion here is validity/identity, holding for
+/// any `n >= 1`. See [`LOW_ANCHOR_RATE`].
+const N: &str = "5";
 
 /// How long a test waits for a spawned peer to announce its bound address.
 const LISTEN_LINE_TIMEOUT: Duration = Duration::from_secs(30);

@@ -387,6 +387,19 @@ fn main() -> ExitCode {
         println!("{line}");
     }
 
+    // ★ THE ARTIFACT IS WRITTEN EVEN WHEN THE RUN IS INVALID — and that ORDERING is load-bearing. ★ The
+    // write happens BEFORE the validity branch below, exactly as in `run_cadence`, and for the same two
+    // reasons: an invalid run's artifact is written so it can be ARCHIVED as a record that the cell ran
+    // (`valid:false` + an empty curve — WHICH offered rates could not be held, and the rate actually
+    // achieved, are on floor's STDOUT `RUN INVALID …` lines, which the campaign runner archives as the pod
+    // log, NOT in the artifact itself), and `l3c-verify` refuses such a cell by its `valid` FIELD rather than
+    // by the file's ABSENCE — a refusal it could not make if there were nothing to read. It also means the
+    // `--mark-window` marks (stamped in `swept_run`, unconditionally) and this artifact are always both
+    // present, so a cell that failed to sustain still produces a bracketed, auditable record.
+    //
+    // The consequence for CALLERS: a test that needs a `valid:true` cell CANNOT get one merely by ignoring
+    // the exit code — it must offer a rate the box can actually sustain. That is why every gate-fed `floor`
+    // spawn in `bench/tests/` pins `--rates` (see `floor_ring_probe.rs::PIPELINE_RATES`).
     if let Err(message) = write_json(&cli.out, &artifact) {
         eprintln!("floor: failed to write artifact to {}: {message}", cli.out.display());
         return ExitCode::FAILURE;

@@ -45,11 +45,42 @@ mod common;
 /// a `--probe udp` arm wired to the wrong probe (it would emit `inproc-ring-rt`).
 const UDP_METRIC: &str = "udp-loopback-rt";
 
-/// Samples per rate. Small enough to keep the sweep fast on a shared dev box (each
-/// sample is a real syscall round-trip), large enough that the tail percentiles are
-/// well defined. Percentile ORDERING holds for any n, so a small n does not weaken the
-/// structural assertions.
-const N: u64 = 2000;
+/// Samples per rate — deliberately SMALL (mirrors `floor_ring_probe.rs::N`). Every assertion here is
+/// an ORDERING or IDENTITY property (`point.n == N`, strict ascent, per-point tail ordering,
+/// `max_throughput == curve.last()`, provenance round-trip) and all hold for ANY `n >= 1`, so a small
+/// `n` weakens nothing; the authoritative percentiles are the D10 recording's, never this dev-box
+/// pipeline test's. `n` is kept small so the pinned sweep's window `n/R` — which IS the floor's runtime
+/// — stays short while carrying a robust sustain slack. See [`PIPELINE_RATES`].
+const N: u64 = 5;
+
+/// The offered-rate grid the E2E PIPELINE tests sweep (`--rates`), and why it is NOT the committed grid.
+///
+/// These tests exist to prove *the pipeline produces a valid artifact* — not to prove anything about the
+/// dev box's throughput. Sweeping the COMMITTED grid (lowest rate 10k) made them do both by accident, and
+/// the second job was a coin flip: MEASURED under 12 CPU spinners on 10 cores, `floor_udp_run_writes…`
+/// failed **8 of 10** runs at the committed grid — the harness being HONEST (a loaded box genuinely does
+/// not hold a 4.2 ms slack window), not a defect. The dev laptop is explicitly NOT the authoritative
+/// venue (D10). This is the same fix `floor_ring_probe.rs` landed, applied to the peer floor that needed
+/// it just as badly.
+///
+/// ★ THE FULL DERIVATION IS IN `floor_ring_probe.rs::PIPELINE_RATES` — read it before moving any rate. ★
+/// The short form: a rate sustains iff its sweep overran the nominal window `n/R` by <= 2.04%, so the
+/// absorbable overrun is `(0.0204*n + 1)/R`, whose ratio to the window is `0.0204 + 1/n` — MAXIMISED at
+/// small `n` (the `1/n` term is one whole inter-sample gap). So a 5-sample sweep buys a robust slack in
+/// the SHORTEST possible window: `--rates 10` is a 500 ms window carrying **110 ms** of slack, `--rates
+/// 25` a 200 ms window carrying **44 ms** — MEASURED 0 failures in 12 runs each under 12 CPU spinners.
+/// Two ascending points keep the strictly-ascending and `max_throughput == curve.last()` assertions from
+/// going vacuous on a one-point curve; if `25` ever flaps INVALID the curve carries one point and every
+/// assertion still holds (a lost tooth, never a red). The UDP echo peer is an in-process thread (like the
+/// ring), so it never goes cold — there is no unsustainable high band to assert here (unlike tcp/session/
+/// shm), and none is pinned. Total sweep = `5/10 + 5/25` = **0.7 s**, an order of magnitude below the
+/// **30 s** `common::floor_serial()` stale-reclaim window. **Do not move these without re-deriving BOTH
+/// the slack AND the window.**
+const PIPELINE_RATES: &str = "10,25";
+
+/// The COMMITTED udp offered-rate grid (`probes::udp::UDP_OFFERED_RATES_OPS_PER_SEC`), as LITERALS — the
+/// lock must not read the constant it is pinning, or a moved default would move the expectation with it.
+const COMMITTED_UDP_GRID: &[u64] = &[10_000, 50_000, 400_000, 800_000];
 
 /// A unique temp path for a `floor --out` artifact, keyed by test name + pid so
 /// parallel test binaries never collide. Dependency-free (no `tempfile`).
@@ -57,25 +88,42 @@ fn out_path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("conclave-floor-udp-{}-{}-{tag}.json", std::process::id(), N))
 }
 
-/// Invokes `floor --probe udp` and returns `(success, stdout, stderr)`.
+/// Invokes `floor --probe udp` over the E2E [`PIPELINE_RATES`] and returns `(success, stdout, stderr)`.
+///
+/// ★ THIS PIN RESTS ON A LOCK IN THIS SAME FILE. ★ Once these tests pass `--rates`, nothing here sweeps
+/// the committed udp grid any more — so the contract *"absent `--rates`, `floor --probe udp` sweeps
+/// EXACTLY the committed four rates"* (the contract the D10 `udp-loopback-rt` baseline and every `just
+/// ci` diff against it depend on) is held by
+/// [`floor_udp_sweeps_the_committed_grid_unchanged_when_rates_is_absent`], registered as a must-survive
+/// grid lock in `deploy/l3c/guard-registry.json`.
 fn run_floor(out: &Path, env_note: &str, run_id: &str) -> (bool, String, String) {
-    // Serialize this floor spawn across the whole test suite (DEBT-3): the NAMED guard lives
-    // until the helper returns, holding the cross-binary lock across `.output()` so no other
-    // `floor` process runs concurrently and oversubscribes the box.
+    run_floor_over(out, env_note, run_id, Some(PIPELINE_RATES))
+}
+
+/// Invoke `floor --probe udp`, optionally overriding the offered-rate grid. `rates: None` sweeps the
+/// probe's COMMITTED grid — what the load-independent additivity lock needs, and what the timing-
+/// sensitive pipeline tests deliberately avoid. Holds the DEBT-3 cross-binary `floor_serial()` lock
+/// across `.output()` so no other `floor` process runs concurrently and oversubscribes the box.
+fn run_floor_over(out: &Path, env_note: &str, run_id: &str, rates: Option<&str>) -> (bool, String, String) {
     let _serial = common::floor_serial();
+    let mut args: Vec<String> = vec![
+        "--probe".into(),
+        "udp".into(),
+        "--out".into(),
+        out.to_str().unwrap().into(),
+        "--n".into(),
+        N.to_string(),
+        "--env-note".into(),
+        env_note.into(),
+        "--run".into(),
+        run_id.into(),
+    ];
+    if let Some(rates) = rates {
+        args.push("--rates".into());
+        args.push(rates.into());
+    }
     let output = Command::new(env!("CARGO_BIN_EXE_floor"))
-        .args([
-            "--probe",
-            "udp",
-            "--out",
-            out.to_str().unwrap(),
-            "--n",
-            &N.to_string(),
-            "--env-note",
-            env_note,
-            "--run",
-            run_id,
-        ])
+        .args(&args)
         .output()
         .expect("floor binary must be invocable");
     (
@@ -83,6 +131,22 @@ fn run_floor(out: &Path, env_note: &str, run_id: &str) -> (bool, String, String)
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     )
+}
+
+/// The offered rates named by the `RUN VALID` / `RUN INVALID` machine lines in `stdout`, in printed
+/// order. `run_probe` emits exactly ONE line per swept rate whether or not it sustained, so this is the
+/// rate GRID the binary actually swept — a deterministic observable that does NOT depend on how much
+/// headroom the box happened to have. That is what makes the additivity lock immune to load.
+fn swept_rates(stdout: &str) -> Vec<u64> {
+    stdout
+        .lines()
+        .filter(|line| line.starts_with("RUN VALID ") || line.starts_with("RUN INVALID "))
+        .filter_map(|line| {
+            line.split_whitespace()
+                .find_map(|token| token.strip_prefix("offered_ops_per_sec="))
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+        .collect()
 }
 
 /// Extracts the value of `key=` from a whitespace-delimited machine line.
@@ -116,18 +180,17 @@ fn assert_tail_ordered(p: &CurvePoint, ctx: &str) {
 ///
 /// ANTI-FAKE: every asserted value is produced by the real pipeline, not by the test.
 /// An empty-stub `floor` cannot write a non-empty ascending curve; a phantom that
-/// emits canned numbers cannot make `n == 2000` per point AND tie
+/// emits canned numbers cannot make `n == 5` per point AND tie
 /// `max_throughput_ops_per_sec` to `curve.last().offered_ops_per_sec` AND pass tail
 /// ordering AND echo back the `--env-note`/`--run` I passed in `provenance`. The
 /// `metric == "udp-loopback-rt"` assertion catches a `--probe udp` arm that was
 /// copy-pasted to run the ring probe. Reusing the SAME `drift::load` the gate uses
 /// means a schema the gate could not parse fails here too.
 ///
-/// The `success` assertion requires the grid's lowest offered rate to be SUSTAINABLE
-/// on the dev box (the design commits that the local UDP-loopback run is valid); a
-/// failure here means either the pipeline is incomplete/stubbed OR the committed grid's
-/// lowest rate has no dev-box headroom — its diagnostic names both so a red is
-/// self-explaining.
+/// The `success` assertion requires the pipeline to sustain the low anchors of
+/// [`PIPELINE_RATES`] (10 and 25 ops/s, 44-110 ms of slack, measured 0 failures under
+/// 12 CPU spinners). A failure here now means the pipeline is genuinely incomplete or
+/// stubbed, not that the box was busy — the DEBT-13 pin removed the load coupling.
 #[test]
 fn floor_udp_run_writes_a_valid_tail_ordered_ascending_curve() {
     let out = out_path("deliverable");
@@ -137,10 +200,10 @@ fn floor_udp_run_writes_a_valid_tail_ordered_ascending_curve() {
     let (success, stdout, stderr) = run_floor(&out, env_note, run_id);
     assert!(
         success,
-        "floor --probe udp must exit zero on a real UDP-loopback run (the grid's \
-         lowest offered rate must sustain on the dev box); a non-zero exit means the \
-         pipeline is stubbed/incomplete OR the committed grid's lowest rate has no \
-         dev-box headroom. stdout: {stdout}\nstderr: {stderr}"
+        "floor --probe udp must exit zero on a real UDP-loopback run. The sweep is anchored at rates \
+         carrying 44-110 ms of sustain slack in a 0.7 s window (see PIPELINE_RATES), measured 0 failures \
+         in 12 runs under 12 CPU spinners, so this can no longer fail merely because the box was busy; a \
+         non-zero exit now means the pipeline is genuinely stubbed or incomplete. stdout: {stdout}\nstderr: {stderr}"
     );
 
     let artifact: RunArtifact = drift::load(&out).unwrap_or_else(|e| {
@@ -422,5 +485,43 @@ fn committed_udp_baseline_is_a_real_valid_usable_artifact() {
          NoBaseline pass); printed: {}{}",
         String::from_utf8_lossy(&gate.stdout),
         String::from_utf8_lossy(&gate.stderr)
+    );
+}
+
+/// PROVES (THE ADDITIVITY ORACLE for the udp grid): absent `--rates`, `floor --probe udp` sweeps EXACTLY
+/// the committed offered-rate grid — the same four rates, in the same order — so the committed
+/// `udp-loopback-rt` D10 baseline, and every `just ci` diff against it, keeps meaning what it meant.
+///
+/// ★ THIS LOCK IS THE OTHER HALF OF THE PIN ABOVE, AND IT DID NOT EXIST BEFORE IT. ★ The three pipeline
+/// tests no longer sweep the committed grid: they pass `--rates` (see [`PIPELINE_RATES`]) to get the load
+/// headroom the dev box cannot otherwise give them. Until this change the udp grid was proven ONLY
+/// incidentally, by those tests happening to sweep it — so re-pointing them would have made
+/// `udp-loopback-rt` a committed grid nothing pins: a silent hole in the D10 ruler, opened by a flake
+/// fix. So the coverage moves here, and it comes back STRONGER: the old version proved the grid only when
+/// the box happened to sustain it.
+///
+/// LOAD-INDEPENDENT BY CONSTRUCTION, which is the whole point. It asserts on the RATE LIST the sweep
+/// printed — `run_probe` emits one machine line per grid rate whether it sustained or not — and NEVER on
+/// timing, sustainability, or the exit code. No background load can flip it.
+///
+/// ANTI-FAKE: the expected grid is a LITERAL, not a read of the constant being pinned, so an implementer
+/// who "helpfully" retunes the default grid (the tempting shortcut for the very flake this change fixes)
+/// fails here. The rates come from the machine lines the binary PRINTED, so a config echo cannot satisfy
+/// it.
+#[test]
+fn floor_udp_sweeps_the_committed_grid_unchanged_when_rates_is_absent() {
+    let out = out_path("committed-grid");
+    // The exit code is deliberately IGNORED: under load the committed grid's lowest rate (10k) may not
+    // sustain, making the run non-zero — the harness being honest, not a defect, and precisely the timing
+    // dependence this lock exists to avoid. The GRID is the observable.
+    let (_success, stdout, _stderr) = run_floor_over(&out, "s0.2-committed-grid", "s0.2-udp-committed-grid", None);
+    let _ = std::fs::remove_file(&out);
+
+    assert_eq!(
+        swept_rates(&stdout),
+        COMMITTED_UDP_GRID.to_vec(),
+        "absent --rates, floor --probe udp MUST sweep the committed grid unchanged — a moved default \
+         silently invalidates the committed udp-loopback-rt D10 baseline and every `just ci` diff against \
+         it; stdout:\n{stdout}"
     );
 }

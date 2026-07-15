@@ -64,12 +64,26 @@ mod common;
 /// (it would emit `tcp-loopback-rt`) is caught.
 const SESSION_METRIC: &str = "session-tcp-rt";
 
-/// The single L3.C low-anchor rate these tests sweep (design §1). One rate keeps every run short and
+/// The single low-anchor rate the SWEEPING tests here pin (design §1). One rate keeps every run short and
 /// makes the silent-node wall-clock observation exactly ONE read deadline, not a sum over the grid.
-const LOW_ANCHOR_RATE: u64 = 10_000;
+///
+/// It is **25**, not the committed grid's 10k, for the DEBT-3 prong-3 (DEBT-13) reason the sibling floor
+/// probes carry: at `--n 2000` the 10k anchor is a 0.2 s window with only 4.2 ms of sustain slack — the
+/// DANGER ZONE — and MEASURED under 12 CPU spinners it failed **8 of 10** (`without_listen`) and **10 of
+/// 10** (`listen_awaits`) runs. A rate sustains iff its sweep overran the window `n/R` by <= 2.04%, so the
+/// absorbable slack `(0.0204*n + 1)/R` has ratio `0.0204 + 1/n` to the window — maximised at small `n`.
+/// At `--n 5` a 25 ops/s sweep is a 200 ms window carrying **44 ms** of slack (the `conclave-node` peer
+/// busy-spins, so it never goes cold), measured 0 failures under 12 spinners. The full derivation lives in
+/// `floor_ring_probe.rs::PIPELINE_RATES`. The silent-node tests do not sustain at all (the node never
+/// answers, so the first warmup round-trip blocks on the read deadline regardless of the rate), so this
+/// value is neutral for them and load-bearing only for the two tests that measure a real round-trip.
+const LOW_ANCHOR_RATE: u64 = 25;
 
-/// Samples per rate (`<= SAMPLE_FLOOR`, so `samples_for_rate` collapses to exactly this).
-const N: u64 = 2000;
+/// Samples per rate — deliberately SMALL so the pinned sweep's window `n/R` stays short at the low anchor
+/// (at `--n 5, --rates 25` it is 200 ms; at the old `--n 2000` it would be 80 s). `<= SAMPLE_FLOOR`, so
+/// `samples_for_rate` collapses to exactly this. Every assertion here is validity/identity, holding for
+/// any `n >= 1`; the authoritative percentiles are the D10 recording's. See [`LOW_ANCHOR_RATE`].
+const N: u64 = 5;
 
 /// Unrecorded warmup round-trips per rate. Small: the warmup crosses the same real TCP + append/apply
 /// path, and against a SILENT node the very FIRST warmup round-trip is the one that hits the read
@@ -269,15 +283,20 @@ fn connect_as_silent_node(addr: SocketAddr) -> TcpStream {
     stream
 }
 
-/// PROVES (THE ADDITIVITY ORACLE for the session topology): absent `--listen`, `floor --probe session`
+/// PROVES (THE ADDITIVITY ORACLE for the session TOPOLOGY): absent `--listen`, `floor --probe session`
 /// behaves EXACTLY as it does today — it spawns its OWN `conclave-node` child on an ephemeral loopback
 /// port, completes a real sweep, exits zero, and prints NO `LISTEN` line.
+///
+/// SUBJECT vs GRID: the subject is the spawn-a-child TOPOLOGY (own child, no `LISTEN` line, a valid
+/// curve), so the sweep is pinned to the low anchor for load headroom (DEBT-13); the committed offered-
+/// rate GRID that topology sweeps is locked, load-independently, by
+/// `floor_session_probe::floor_session_sweeps_the_committed_grid_unchanged_when_rates_is_absent`.
 ///
 /// ANTI-FAKE: `just ci`'s `session-tcp-rt` diff is recorded through the spawn-a-child topology. An
 /// implementer who makes the external mode the default (or who always binds a listener and waits)
 /// either hangs here or prints a `LISTEN` line, and this fails. The `metric` assertion catches a
-/// `--probe session` arm re-wired while the flag was added. GREEN at HEAD by construction — the
-/// regression lock the rest of the slice must not break.
+/// `--probe session` arm re-wired while the flag was added. The regression lock the rest of the slice
+/// must not break.
 #[test]
 fn floor_session_without_listen_still_spawns_its_own_node_and_prints_no_listen_line() {
     let _serial = common::floor_serial();
@@ -286,6 +305,13 @@ fn floor_session_without_listen_still_spawns_its_own_node_and_prints_no_listen_l
         &[
             "--probe".to_string(),
             "session".to_string(),
+            // Pin the low anchor (DEBT-13): the SUBJECT is the spawn-a-child TOPOLOGY (no --listen, no
+            // LISTEN line, a valid curve), NOT the committed grid — which is locked load-independently by
+            // `floor_session_probe::floor_session_sweeps_the_committed_grid_unchanged_when_rates_is_absent`.
+            // Sweeping the committed grid here made this assert `success` on a rate the loaded box cannot
+            // hold (measured 8/10 FAILED under 12 spinners); the anchor carries 44 ms of slack.
+            "--rates".to_string(),
+            LOW_ANCHOR_RATE.to_string(),
             "--out".to_string(),
             out.to_string_lossy().into_owned(),
             "--n".to_string(),

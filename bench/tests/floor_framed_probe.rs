@@ -55,40 +55,41 @@ const FRAMED_METRIC: &str = "framed-ring-rt";
 /// The prior-layer (ring floor) metric the L1 candidate is diffed against.
 const RING_METRIC: &str = "inproc-ring-rt";
 
-/// Samples per rate. Small enough to keep the sweep fast on a shared dev box, large enough
-/// that the tail percentiles are well defined. Percentile ORDERING holds for any n, so a
-/// small n does not weaken the structural assertions.
-const N: u64 = 2000;
+/// Samples per rate — deliberately SMALL (mirrors `floor_ring_probe.rs::N` / `floor_log_probe.rs::N`).
+/// Every assertion here is an ORDERING or IDENTITY property (`point.n == N`, strict ascent, per-point
+/// tail ordering, `max_throughput == curve.last()`, the AC7 `RUN INVALID` tooth) and all hold for ANY
+/// `n >= 1`, so a small `n` weakens nothing; the authoritative percentiles are the D10 recording's.
+/// `n` is kept small so the pinned sweep's window `n/R` — which IS the floor's runtime — stays short
+/// while carrying a robust sustain slack. See [`PIPELINE_RATES`].
+const N: u64 = 5;
 
 /// The offered-rate grid the E2E PIPELINE tests sweep (`--rates`), and why it is NOT the committed grid.
 ///
 /// These tests exist to prove *the pipeline produces a valid artifact* — not to prove anything about the
-/// dev box's throughput. Sweeping the COMMITTED grid made them do both by accident, and the second job was
-/// a coin flip: the committed grid's lowest rate is 500k against a framed ceiling of ~1.5–2M on this
-/// laptop, i.e. **~1.03× of headroom after the 2% sustain tolerance.** Any background load collapses it —
-/// and on macOS the reliable culprit is `XprotectService`/`syspolicyd` malware-scanning the binaries
-/// `cargo` has *just built*, which eats ~1.5 cores exactly when the tests start. The sweep then reports
-/// `RUN INVALID … Unsustainable`, the run is `valid:false`, `floor` exits non-zero — and the harness is
-/// RIGHT: the rate genuinely was not sustained. The test was asking the wrong box for a guarantee.
-///
-/// **This is not a weakening.** The dev laptop is explicitly NOT the authoritative venue (D10: baselines
-/// and drift runs happen on a pinned Graviton, because the laptop's tail is not reproducible within D4's
-/// 2×). And the committed grid is now pinned by its own LOAD-INDEPENDENT lock — see
+/// dev box's throughput. Sweeping the COMMITTED grid (lowest rate 500k) made them do both by accident, and
+/// the second job was a coin flip; the dev laptop is explicitly NOT the authoritative venue (D10). The
+/// committed grid is pinned by its own LOAD-INDEPENDENT lock —
 /// [`floor_framed_sweeps_the_committed_grid_unchanged_when_rates_is_absent`], which reads the printed rate
 /// list rather than any timing.
 ///
-/// The two rates do two different jobs, and BOTH are needed:
-///  * **10k** — the LOADED-BOX low anchor, the same value the `udp` / `tcp` / `session` committed grids
-///    use for exactly this reason ("10k is the loaded-box low anchor: it sustains under a parallel
-///    `just test`"). It gives each round-trip a **100 µs budget** against a framed round-trip of ~1–2 µs,
-///    so it survives even a badly oversubscribed box. A 100k anchor is NOT enough: it budgets only 10 µs,
-///    and the framed probe's SPIN-based echo thread can lose its core for longer than that when the box is
-///    oversubscribed — measured, it still failed ~1 run in 6 under load. Headroom over the *loaded*
-///    ceiling is the thing that matters, not headroom over the idle one.
-///  * **8M** — 4× ABOVE the framed ceiling, so it can never sustain, on any box, under any load. It is
-///    what keeps the AC7 teeth: a real run must still print `RUN INVALID … reason=Unsustainable`, and an
-///    engine with a broken (or absent) sustain gate still fails these tests.
-const PIPELINE_RATES: &str = "10000,8000000";
+/// ★ THIS ANCHOR WAS `10000,8000000` UNTIL DEBT-13, AND THAT WAS A DANGER-ZONE PIN. ★ The old rationale
+/// ("10k is the loaded-box low anchor; it sustains under a parallel `just test`") was REFUTED under load:
+/// at `--n 2000` the 10k anchor is a 0.2 s window with only 4.2 ms of sustain slack, and a full `just
+/// test` under a 6-CPU-spinner load recorded `RUN INVALID … offered=10000 achieved=9192` — below the
+/// 9800 bar. So it is re-pointed onto the small-`n` anchor its siblings already use, per the ratio
+/// `0.0204 + 1/n` (maximised at small `n`; full derivation in `floor_ring_probe.rs::PIPELINE_RATES`).
+///
+/// The three rates do three jobs, all needed:
+///  * **10** — first anchor: at `--n 5` a 500 ms window carrying **110 ms** of slack. The framed probe's
+///    commit-latch echo thread busy-spins (always hot), so a low rate is unambiguously safer.
+///  * **25** — rides beside it (200 ms window, **44 ms** slack) so the curve reliably carries TWO
+///    ascending points, keeping the strictly-ascending and `max_throughput == curve.last()` assertions
+///    from going vacuous on a one-point curve. If it flaps INVALID the curve carries one point and every
+///    assertion still holds (a lost tooth, never a red).
+///  * **8_000_000** — 4× ABOVE the framed ceiling, so it can NEVER sustain, on any box, under any load. It
+///    keeps the AC7 teeth: a real run must still print `RUN INVALID … reason=Unsustainable`, and an engine
+///    with a broken/absent sustain gate still fails these tests.
+const PIPELINE_RATES: &str = "10,25,8000000";
 
 /// The COMMITTED framed offered-rate grid (`probes::framed::FRAMED_OFFERED_RATES_OPS_PER_SEC`), as
 /// LITERALS — the lock must not read the constant it is pinning, or a moved default would move the
@@ -190,21 +191,20 @@ fn assert_tail_ordered(p: &CurvePoint, ctx: &str) {
 ///
 /// ANTI-FAKE: every asserted value is produced by the real pipeline, not by the test. An
 /// empty-stub `floor` cannot write a non-empty ascending curve; a phantom that emits canned
-/// numbers cannot make `n == 2000` per point AND tie `max_throughput_ops_per_sec` to
+/// numbers cannot make `n == 5` per point AND tie `max_throughput_ops_per_sec` to
 /// `curve.last().offered_ops_per_sec` AND pass tail ordering AND echo back the
 /// `--env-note`/`--run` I passed in `provenance`. The `metric == "framed-ring-rt"` assertion
 /// catches a `--probe framed` arm copy-pasted to run a different probe (the whole point of L1
 /// is a NEW metric, not a re-run of the ring floor). The AC7 assertion is the validity-gate
-/// teeth: a framed round-trip is heavier than the bare ring, so the multi-MHz high band
-/// cannot be sustained and a real run MUST emit a `RUN INVALID` — a `floor` that marked every
-/// rate valid (a broken/absent sustain gate) fails here. Reusing the SAME `drift::load` the
-/// gate uses means a schema the gate could not parse fails here too.
+/// teeth: the `8_000_000` rate in [`PIPELINE_RATES`] is 4× above the framed ceiling, so it can
+/// never be sustained and a real run MUST emit a `RUN INVALID … reason=Unsustainable` — a
+/// `floor` that marked every rate valid (a broken/absent sustain gate) fails here. Reusing the
+/// SAME `drift::load` the gate uses means a schema the gate could not parse fails here too.
 ///
-/// The `success` assertion requires the grid's lowest offered rate (500k) to be SUSTAINABLE
-/// on the dev box. A failure here means either the pipeline is stubbed/incomplete OR the
-/// committed grid's lowest rate has no dev-box headroom — its diagnostic names both so a red
-/// is self-explaining. (`floor_serial()` already removes floor-vs-floor oversubscription; the
-/// design's fix for a genuinely loaded-box red is a lower grid entry, NOT weakening this.)
+/// The `success` assertion requires the pipeline to sustain the low anchors of [`PIPELINE_RATES`]
+/// (10 and 25 ops/s, 44-110 ms of slack). A failure here now means the pipeline is genuinely
+/// stubbed or incomplete, not that the box was busy — the DEBT-13 pin removed the load coupling
+/// that made the old 10k/`--n 2000` anchor flake under a parallel `just test`.
 #[test]
 fn floor_framed_run_writes_a_valid_tail_ordered_ascending_curve() {
     let out = out_path("deliverable");
@@ -214,10 +214,10 @@ fn floor_framed_run_writes_a_valid_tail_ordered_ascending_curve() {
     let (success, stdout, stderr) = run_floor(&out, env_note, run_id);
     assert!(
         success,
-        "floor --probe framed must exit zero on a real framed run. The sweep is deliberately anchored at \
-         the 10k LOADED-BOX low anchor (a 100 us budget per round-trip against ~1-2 us of real work), so \
-         this can no longer fail merely because the dev box was busy; a non-zero exit now means the \
-         pipeline is genuinely stubbed or incomplete. stdout: {stdout}\nstderr: {stderr}"
+        "floor --probe framed must exit zero on a real framed run. The sweep is anchored at rates carrying \
+         44-110 ms of sustain slack in a 0.7 s window (see PIPELINE_RATES), so this can no longer fail \
+         merely because the dev box was busy; a non-zero exit now means the pipeline is genuinely stubbed \
+         or incomplete. stdout: {stdout}\nstderr: {stderr}"
     );
 
     let artifact: RunArtifact = drift::load(&out).unwrap_or_else(|e| {
