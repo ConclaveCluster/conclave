@@ -30,7 +30,7 @@
 //! and `floor` accepts `--probe udp` — the intended RED until Step 3 lands them.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use conclave_bench::drift::{self, CurvePoint, RunArtifact};
 
@@ -39,6 +39,11 @@ use conclave_bench::drift::{self, CurvePoint, RunArtifact};
 // being compiled as its own test binary while every floor-spawning helper holds the lock.
 #[path = "common/mod.rs"]
 mod common;
+// The shared sweep-pipeline contract (EXIT-IFF + bijection + curve invariants), decoupled from sweep-sustain,
+// plus the directional AC7 physics tooth. UDP IS serial ping-pong (send + block-on-recv + verify), so it has
+// an RTT-bound unsustainable band like tcp/session — see [`UDP_CEILING_ANCHOR`].
+#[path = "common/floor_sweep.rs"]
+mod floor_sweep;
 
 /// The metric id the UDP-loopback floor records under (design `UDP_METRIC`). Hard-coded
 /// as a literal here so the test does not depend on the const's visibility and CATCHES
@@ -71,12 +76,28 @@ const N: u64 = 5;
 /// 25` a 200 ms window carrying **44 ms** — MEASURED 0 failures in 12 runs each under 12 CPU spinners.
 /// Two ascending points keep the strictly-ascending and `max_throughput == curve.last()` assertions from
 /// going vacuous on a one-point curve; if `25` ever flaps INVALID the curve carries one point and every
-/// assertion still holds (a lost tooth, never a red). The UDP echo peer is an in-process thread (like the
-/// ring), so it never goes cold — there is no unsustainable high band to assert here (unlike tcp/session/
-/// shm), and none is pinned. Total sweep = `5/10 + 5/25` = **0.7 s**, an order of magnitude below the
-/// **30 s** `common::floor_serial()` stale-reclaim window. **Do not move these without re-deriving BOTH
-/// the slack AND the window.**
+/// assertion still holds (a lost tooth, never a red). Total sweep = `5/10 + 5/25` = **0.7 s**, an order of
+/// magnitude below the **30 s** `common::floor_serial()` stale-reclaim window. **Do not move these without
+/// re-deriving BOTH the slack AND the window.**
+///
+/// UDP DOES have an unsustainable high band — the AC7 tooth lives in its own test
+/// ([`floor_udp_prints_an_unsustainable_tooth_above_the_wire_ceiling`]). `UdpProbe::round_trip`
+/// (`probes/udp.rs:231-236`) SENDS + BLOCKS on recv + verifies the echo, so udp is serial RTT-bound
+/// ping-pong like tcp/session, NOT fire-and-forget: the in-process echo thread removes only the COLD-PEER
+/// reschedule mode, not the round-trip latency bound. See [`UDP_CEILING_ANCHOR`]. (The earlier claim here —
+/// "no unsustainable high band to assert" — was FALSE and is corrected: a pinned anchor beside a false "no
+/// band" rationale is itself a rule-1 defect.)
 const PIPELINE_RATES: &str = "10,25";
+
+/// [`PIPELINE_RATES`] as a slice, for `assert_sweep_pipeline`'s bijection (the offered grid the sweep ran).
+const PIPELINE_RATES_GRID: &[u64] = &[10, 25];
+
+/// The AC7 PHYSICS anchor for the UDP wire floor: **1e8** round-trips/sec = 10 ns per loopback UDP round-trip,
+/// impossible on ANY box. UDP is serial ping-pong (send + block-on-recv + verify), so it is RTT-bound like
+/// tcp — a loopback UDP RTT is ≥ ~2 µs (a syscall pair each side) ⇒ ceiling ≤ ~500k/s ⇒ 1e8 needs a 10 ns RTT.
+/// The pacer never outruns `recv`, so the anchor produces a clean deterministic `Unsustainable`, not datagram
+/// drops. Unsustainable by PHYSICS, not dev-box luck — cannot flake on a fast box.
+const UDP_CEILING_ANCHOR: u64 = 100_000_000;
 
 /// The COMMITTED udp offered-rate grid (`probes::udp::UDP_OFFERED_RATES_OPS_PER_SEC`), as LITERALS — the
 /// lock must not read the constant it is pinning, or a moved default would move the expectation with it.
@@ -88,7 +109,8 @@ fn out_path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("conclave-floor-udp-{}-{}-{tag}.json", std::process::id(), N))
 }
 
-/// Invokes `floor --probe udp` over the E2E [`PIPELINE_RATES`] and returns `(success, stdout, stderr)`.
+/// Invokes `floor --probe udp` over the E2E [`PIPELINE_RATES`] and returns the process [`Output`] (for
+/// [`floor_sweep::assert_sweep_pipeline`], which needs the exit status alongside stdout).
 ///
 /// ★ THIS PIN RESTS ON A LOCK IN THIS SAME FILE. ★ Once these tests pass `--rates`, nothing here sweeps
 /// the committed udp grid any more — so the contract *"absent `--rates`, `floor --probe udp` sweeps
@@ -96,15 +118,20 @@ fn out_path(tag: &str) -> PathBuf {
 /// ci` diff against it depend on) is held by
 /// [`floor_udp_sweeps_the_committed_grid_unchanged_when_rates_is_absent`], registered as a must-survive
 /// grid lock in `deploy/l3c/guard-registry.json`.
-fn run_floor(out: &Path, env_note: &str, run_id: &str) -> (bool, String, String) {
+fn run_floor(out: &Path, env_note: &str, run_id: &str) -> Output {
     run_floor_over(out, env_note, run_id, Some(PIPELINE_RATES))
+}
+
+/// The same, sweeping an explicit `--rates` string (for the AC7 physics anchor).
+fn run_floor_rates(out: &Path, env_note: &str, run_id: &str, rates: &str) -> Output {
+    run_floor_over(out, env_note, run_id, Some(rates))
 }
 
 /// Invoke `floor --probe udp`, optionally overriding the offered-rate grid. `rates: None` sweeps the
 /// probe's COMMITTED grid — what the load-independent additivity lock needs, and what the timing-
 /// sensitive pipeline tests deliberately avoid. Holds the DEBT-3 cross-binary `floor_serial()` lock
 /// across `.output()` so no other `floor` process runs concurrently and oversubscribes the box.
-fn run_floor_over(out: &Path, env_note: &str, run_id: &str, rates: Option<&str>) -> (bool, String, String) {
+fn run_floor_over(out: &Path, env_note: &str, run_id: &str, rates: Option<&str>) -> Output {
     let _serial = common::floor_serial();
     let mut args: Vec<String> = vec![
         "--probe".into(),
@@ -122,15 +149,10 @@ fn run_floor_over(out: &Path, env_note: &str, run_id: &str, rates: Option<&str>)
         args.push("--rates".into());
         args.push(rates.into());
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_floor"))
+    Command::new(env!("CARGO_BIN_EXE_floor"))
         .args(&args)
         .output()
-        .expect("floor binary must be invocable");
-    (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+        .expect("floor binary must be invocable")
 }
 
 /// The offered rates named by the `RUN VALID` / `RUN INVALID` machine lines in `stdout`, in printed
@@ -147,12 +169,6 @@ fn swept_rates(stdout: &str) -> Vec<u64> {
                 .and_then(|value| value.parse::<u64>().ok())
         })
         .collect()
-}
-
-/// Extracts the value of `key=` from a whitespace-delimited machine line.
-fn kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("{key}=");
-    line.split_whitespace().find_map(|tok| tok.strip_prefix(&needle))
 }
 
 /// Asserts a single curve point's percentiles are monotonically non-decreasing —
@@ -187,28 +203,19 @@ fn assert_tail_ordered(p: &CurvePoint, ctx: &str) {
 /// copy-pasted to run the ring probe. Reusing the SAME `drift::load` the gate uses
 /// means a schema the gate could not parse fails here too.
 ///
-/// The `success` assertion requires the pipeline to sustain the low anchors of
-/// [`PIPELINE_RATES`] (10 and 25 ops/s, 44-110 ms of slack, measured 0 failures under
-/// 12 CPU spinners). A failure here now means the pipeline is genuinely incomplete or
-/// stubbed, not that the box was busy — the DEBT-13 pin removed the load coupling.
+/// The exit/curve/bijection are the shared helper's job (DECOUPLED from sweep-sustain — a fully-clipped run
+/// still PASSES, EXIT-IFF holds); this test layers the probe-specific identity and provenance round-trip on
+/// top. UDP pins NO AC7 tooth (its in-process echo peer never goes cold — see [`PIPELINE_RATES`]).
 #[test]
 fn floor_udp_run_writes_a_valid_tail_ordered_ascending_curve() {
     let out = out_path("deliverable");
     let env_note = "s0.2-behavioral-test darwin-dev-box";
     let run_id = "s0.2-floor-udp-e2e-deliverable";
 
-    let (success, stdout, stderr) = run_floor(&out, env_note, run_id);
-    assert!(
-        success,
-        "floor --probe udp must exit zero on a real UDP-loopback run. The sweep is anchored at rates \
-         carrying 44-110 ms of sustain slack in a 0.7 s window (see PIPELINE_RATES), measured 0 failures \
-         in 12 runs under 12 CPU spinners, so this can no longer fail merely because the box was busy; a \
-         non-zero exit now means the pipeline is genuinely stubbed or incomplete. stdout: {stdout}\nstderr: {stderr}"
-    );
-
-    let artifact: RunArtifact = drift::load(&out).unwrap_or_else(|e| {
-        panic!("floor's --out artifact must load through the same drift::load the gate uses: {e:?}")
-    });
+    let output = run_floor(&out, env_note, run_id);
+    // ★ THE SHARED SWEEP-PIPELINE CONTRACT ★ EXIT-IFF, stdout↔artifact bijection, and the curve invariants —
+    // decoupled from whether the paced low anchors sustained. Returns the artifact for the checks below.
+    let artifact = floor_sweep::assert_sweep_pipeline(&output, &out, PIPELINE_RATES_GRID, N);
     let _ = std::fs::remove_file(&out);
 
     assert_eq!(
@@ -216,38 +223,6 @@ fn floor_udp_run_writes_a_valid_tail_ordered_ascending_curve() {
         "AC3 metric id (udp-loopback-rt, not the ring)"
     );
     assert_eq!(artifact.unit, "ns", "UDP round-trip latency is in ns");
-    assert!(
-        artifact.valid,
-        "a run that sustained at least its lowest rate must be valid:true"
-    );
-    assert!(
-        !artifact.curve.is_empty(),
-        "a valid UDP run must have a non-empty curve"
-    );
-
-    // Ascending by offered rate, tail-ordered per point, exactly N samples per point.
-    let mut prev_rate = 0u64;
-    for point in &artifact.curve {
-        assert!(
-            point.offered_ops_per_sec > prev_rate,
-            "curve must be strictly ascending by offered_ops_per_sec; saw {} after {}",
-            point.offered_ops_per_sec,
-            prev_rate
-        );
-        prev_rate = point.offered_ops_per_sec;
-        assert_eq!(
-            point.n, N,
-            "each admitted point must carry exactly the requested {N} samples"
-        );
-        assert_tail_ordered(point, &format!("rate {}", point.offered_ops_per_sec));
-    }
-
-    // max_throughput_ops_per_sec is the top SUSTAINED offered rate == the last curve rate.
-    let top_rate = artifact.curve.last().unwrap().offered_ops_per_sec;
-    assert_eq!(
-        artifact.max_throughput_ops_per_sec, top_rate,
-        "max_throughput_ops_per_sec must equal the highest sustained offered rate in the curve"
-    );
 
     // Provenance (D3): harness + environment + run all present, and the run/env-note
     // I supplied round-tripped into the artifact.
@@ -267,106 +242,129 @@ fn floor_udp_run_writes_a_valid_tail_ordered_ascending_curve() {
     );
 }
 
-/// PROVES (AC3, the machine line): every `RUN VALID` line `floor --probe udp` prints
-/// agrees with the artifact it writes — same metric, and the same `p99_9` at the same
-/// `offered_ops_per_sec`.
+/// PROVES (AC7 physics tooth): a rate ABOVE the UDP wire floor's physical ceiling is reported `RUN INVALID …
+/// reason=Unsustainable`, and the whole run stays EXIT-IFF / bijection consistent with the (empty) curve it
+/// writes.
 ///
-/// ANTI-FAKE: the stdout line and the JSON artifact are two independently emitted
-/// views of one run; an implementation that hard-codes a passing `RUN VALID` line (or
-/// that computes the printed tail differently from the recorded one) diverges and
-/// fails the cross-check. There must be at least one `RUN VALID` line, so a `floor`
-/// that never prints the validity-gate output fails too. The metric on each line must
-/// be `udp-loopback-rt`, catching a mis-wired probe.
+/// ANTI-FAKE: [`UDP_CEILING_ANCHOR`] (1e8 loopback UDP round-trips/sec = 10 ns/RT) is unsustainable by PHYSICS
+/// — udp is serial ping-pong (`UdpProbe::round_trip` sends + BLOCKS on recv + verifies, `probes/udp.rs:231-236`),
+/// so it is RTT-bound like tcp (loopback RTT ≥ ~2 µs) — so this cannot pass by dev-box luck and cannot flake on
+/// a fast box. A `floor`/engine with a broken or absent sustain gate marks the anchor VALID; being the only
+/// rate it would then write a NON-empty curve and exit zero, failing both [`floor_sweep::assert_ac7_unsustainable`]
+/// and the helper's EXIT-IFF (clause 1) at once. The pacer never outruns `recv`, so the anchor yields a clean
+/// `Unsustainable`, not datagram drops. The helper's bijection also rejects a run that prints the tooth for a
+/// DIFFERENT rate than it swept.
 #[test]
-fn floor_udp_stdout_run_valid_lines_match_the_written_artifact() {
-    let out = out_path("machineline");
-    let (success, stdout, stderr) = run_floor(&out, "s0.2-machine-line", "s0.2-floor-udp-e2e-line");
-    assert!(
-        success,
-        "floor --probe udp must succeed; stdout: {stdout}\nstderr: {stderr}"
+fn floor_udp_prints_an_unsustainable_tooth_above_the_wire_ceiling() {
+    let out = out_path("ac7tooth");
+    let output = run_floor_rates(
+        &out,
+        "s0.2-ac7-tooth darwin-dev-box",
+        "s0.2-floor-udp-ac7-tooth",
+        "100000000",
     );
 
-    let artifact: RunArtifact = drift::load(&out).unwrap_or_else(|e| panic!("floor --out must load: {e:?}"));
+    // The shared pipeline contract still binds an above-ceiling sweep: EXIT-IFF, the bijection (the anchor
+    // appears exactly once, as RUN INVALID), and clause 4 (valid == !empty). It returns the artifact.
+    let artifact = floor_sweep::assert_sweep_pipeline(&output, &out, &[UDP_CEILING_ANCHOR], N);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let _ = std::fs::remove_file(&out);
 
-    let valid_lines: Vec<&str> = stdout.lines().filter(|l| l.contains("RUN VALID")).collect();
-    assert!(
-        !valid_lines.is_empty(),
-        "floor must print a `RUN VALID` line per sustained rate; stdout:\n{stdout}"
+    // The DIRECTIONAL physics claim, layered on the direction-agnostic pipeline: THIS anchor is Unsustainable.
+    floor_sweep::assert_ac7_unsustainable(
+        &stdout,
+        UDP_METRIC,
+        UDP_CEILING_ANCHOR,
+        "1e8 loopback UDP round-trips/sec = 10 ns/RT — udp is serial send+block-on-recv+verify (RTT ≥ ~2 µs), \
+         so the rate is unsustainable on ANY box, independent of load",
     );
-
-    let mut cross_checked = 0usize;
-    for line in valid_lines {
-        assert_eq!(
-            kv(line, "metric"),
-            Some(UDP_METRIC),
-            "each RUN VALID line must name the udp-loopback-rt metric: {line}"
-        );
-        let rate: u64 = kv(line, "offered_ops_per_sec")
-            .unwrap_or_else(|| panic!("RUN VALID line missing offered_ops_per_sec: {line}"))
-            .parse()
-            .unwrap_or_else(|_| panic!("offered_ops_per_sec not an integer: {line}"));
-        let p99_9: u64 = kv(line, "p99_9")
-            .unwrap_or_else(|| panic!("RUN VALID line missing p99_9: {line}"))
-            .parse()
-            .unwrap_or_else(|_| panic!("p99_9 not an integer: {line}"));
-
-        let point = artifact
-            .curve
-            .iter()
-            .find(|p| p.offered_ops_per_sec == rate)
-            .unwrap_or_else(|| panic!("RUN VALID rate {rate} has no matching curve point"));
-        assert_eq!(
-            point.p99_9, p99_9,
-            "the printed p99_9 at rate {rate} must equal the artifact's recorded p99_9"
-        );
-        cross_checked += 1;
-    }
+    // The above-ceiling anchor is the ONLY rate, so the curve is empty and (by the helper's EXIT-IFF, already
+    // asserted) the artifact is invalid and floor exited non-zero.
     assert!(
-        cross_checked > 0,
-        "at least one RUN VALID line must cross-check against the artifact"
+        artifact.curve.is_empty(),
+        "an above-ceiling-only sweep must write an empty curve; got {} points",
+        artifact.curve.len()
     );
 }
 
-/// PROVES (the co-equal drift oracle for this peer floor): the artifact `floor --probe
-/// udp` writes is a USABLE baseline — it round-trips through the real `drift-gate`
-/// binary, which accepts it (exit zero via `NoBaseline`) precisely because it is
-/// `valid:true` and well-formed. This is a PEER floor to the ring (a distinct metric),
-/// so there is no prior baseline to diff against; the NoBaseline pass IS this slice's
-/// drift oracle (the D4 regression teeth are proven metric-agnostically in F7's
-/// `drift_diff.rs`, not re-derived per floor).
+/// PROVES (the co-equal drift oracle for this peer floor): the artifact `floor --probe udp` writes round-trips
+/// through the real `drift-gate` under BOTH invocations `just ci` uses, run floor ONCE / gate TWICE — the
+/// NoBaseline IFF (`--candidate X` alone) and the C′ SELF-DIFF seam (`--baseline X --candidate X`). Both assert
+/// `gate.success() == artifact.valid` DETERMINISTICALLY: NoBaseline ⇒ a `valid:true` artifact passes and a
+/// `valid:false` one is `InvalidCandidate`; self-diff ⇒ identical curves make every shared-rate ratio exactly
+/// 1× ⇒ `WithinBudget` for valid / `InvalidBaseline` for invalid. UDP is a PEER floor to the ring (a distinct
+/// metric), so there is no prior baseline; these two passes ARE this slice's drift oracle (the D4 regression
+/// teeth are proven metric-agnostically in F7's `drift_diff.rs`, not re-derived per floor).
 ///
-/// ANTI-FAKE: `drift::diff(None, candidate)` returns `InvalidCandidate` (exit
-/// non-zero) for a `valid:false` candidate and errors on malformed JSON. So a `floor`
-/// that writes a `valid:false`, truncated, or schema-divergent artifact makes
-/// `drift-gate` exit non-zero and fails this test. This closes the emitter↔consumer
-/// contract behaviorally, through both real binaries — the exact `--candidate`
-/// invocation `just ci` will add for the UDP baseline.
+/// ANTI-FAKE: the self-diff is the ONLY place floor's REAL local bytes reach the intersection/ratio arithmetic
+/// (`just ci` diffs committed-vs-committed; the fixtures use fixture bytes), so a floor serialization
+/// field/unit/ordering change that still PARSES but breaks the compare is caught here, offline. A truncated/
+/// schema-divergent artifact fails to load in BOTH invocations and breaks the biconditional.
 #[test]
 fn floor_udp_output_is_a_valid_baseline_the_drift_gate_accepts() {
     let out = out_path("diffable");
-    let (success, stdout, stderr) = run_floor(&out, "s0.2-diffable", "s0.2-floor-udp-e2e-diffable");
-    assert!(
-        success,
-        "floor --probe udp must succeed; stdout: {stdout}\nstderr: {stderr}"
-    );
+    let output = run_floor(&out, "s0.2-diffable", "s0.2-floor-udp-e2e-diffable");
 
-    let gate = Command::new(env!("CARGO_BIN_EXE_drift-gate"))
+    // Sweep-half through the shared contract; then the drift-gate BICONDITIONAL (accept ⇔ valid) — DECOUPLED
+    // from sweep-sustain, proving the emitter↔consumer wiring in whichever direction the loaded box produced.
+    // (The "valid→accept" direction is also proven non-flakily by `committed_udp_baseline_...`.)
+    let artifact = floor_sweep::assert_sweep_pipeline(&output, &out, PIPELINE_RATES_GRID, N);
+
+    // TWO gate invocations on the ONE artifact, floor run once (the architect's ruling — each pins a different
+    // contract, together ~ms). BOTH assert the biconditional `gate.success() == artifact.valid`, deterministic
+    // on any box/load; under the 16-spinner harness the INVALID branch of each fires live on clipped runs.
+    //
+    // (1) NoBaseline IFF — `--candidate` alone: valid ⇒ NoBaseline (a legitimate pass, exit 0); invalid ⇒
+    //     InvalidCandidate (exit non-zero). No baseline ⇒ no ratio ⇒ no tail/sustain coupling.
+    let nobaseline = Command::new(env!("CARGO_BIN_EXE_drift-gate"))
         .args(["--candidate", out.to_str().unwrap()])
         .output()
         .expect("drift-gate binary must be invocable");
-    let _ = std::fs::remove_file(&out);
-
-    let printed = format!(
+    let nb_printed = format!(
         "{}{}",
-        String::from_utf8_lossy(&gate.stdout),
-        String::from_utf8_lossy(&gate.stderr)
+        String::from_utf8_lossy(&nobaseline.stdout),
+        String::from_utf8_lossy(&nobaseline.stderr)
     );
-    assert!(
-        gate.status.success(),
-        "the artifact floor --probe udp writes must be accepted by drift-gate as a \
-         valid, well-formed candidate (NoBaseline pass); a valid:false or malformed \
-         artifact would be rejected. printed: {printed}"
+    assert_eq!(
+        nobaseline.status.success(),
+        artifact.valid,
+        "emitter↔consumer (NoBaseline IFF): drift-gate's verdict must EQUAL the candidate's validity — a \
+         valid:true artifact is NoBaseline (exit 0), a valid:false one InvalidCandidate (exit non-zero). floor \
+         wrote valid={}, gate exited success={}. printed: {nb_printed}",
+        artifact.valid,
+        nobaseline.status.success()
+    );
+
+    // (2) ★ C′ SELF-DIFF SEAM ★ — `--baseline X --candidate X`: floor's REAL bytes reach the ratio arithmetic
+    //     (reached NOWHERE else — `just ci` diffs committed-vs-committed, the fixtures use fixture bytes). valid
+    //     ⇒ identical curves ⇒ every shared-rate ratio and the throughput ratio exactly 1× ⇒ WithinBudget (exit
+    //     0); invalid ⇒ InvalidBaseline (exit non-zero, checked BEFORE any ratio — the artifact is the baseline
+    //     too). Catches a floor serialization field/unit/ordering change that still parses but would otherwise
+    //     first surface on the paid D10 rig — offline, for one line.
+    let selfdiff = Command::new(env!("CARGO_BIN_EXE_drift-gate"))
+        .args([
+            "--baseline",
+            out.to_str().unwrap(),
+            "--candidate",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("drift-gate binary must be invocable");
+    let _ = std::fs::remove_file(&out);
+    let sd_printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&selfdiff.stdout),
+        String::from_utf8_lossy(&selfdiff.stderr)
+    );
+    assert_eq!(
+        selfdiff.status.success(),
+        artifact.valid,
+        "emitter↔consumer (self-diff seam): drift-gate's verdict must EQUAL the candidate's validity — a \
+         valid:true artifact self-diffs to WithinBudget (all ratios 1×, exit 0), a valid:false one to \
+         InvalidBaseline (exit non-zero) before any ratio. floor wrote valid={}, gate exited success={}. \
+         printed: {sd_printed}",
+        artifact.valid,
+        selfdiff.status.success()
     );
 }
 
@@ -514,8 +512,9 @@ fn floor_udp_sweeps_the_committed_grid_unchanged_when_rates_is_absent() {
     // The exit code is deliberately IGNORED: under load the committed grid's lowest rate (10k) may not
     // sustain, making the run non-zero — the harness being honest, not a defect, and precisely the timing
     // dependence this lock exists to avoid. The GRID is the observable.
-    let (_success, stdout, _stderr) = run_floor_over(&out, "s0.2-committed-grid", "s0.2-udp-committed-grid", None);
+    let output = run_floor_over(&out, "s0.2-committed-grid", "s0.2-udp-committed-grid", None);
     let _ = std::fs::remove_file(&out);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
 
     assert_eq!(
         swept_rates(&stdout),

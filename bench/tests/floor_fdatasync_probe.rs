@@ -37,7 +37,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use conclave_bench::drift::{self, CurvePoint, RunArtifact};
 
@@ -46,6 +46,10 @@ use conclave_bench::drift::{self, CurvePoint, RunArtifact};
 // being compiled as its own test binary while every floor-spawning helper holds the lock.
 #[path = "common/mod.rs"]
 mod common;
+// The ONE sweep-pipeline contract (EXIT-IFF + stdout↔artifact bijection + curve invariants), shared across the
+// whole floor-probe family so the contract cannot drift file-to-file. `#[path]`-included (not its own binary).
+#[path = "common/floor_sweep.rs"]
+mod floor_sweep;
 
 /// The metric id the durable page-cache write floor records under (design
 /// `FDATASYNC_METRIC`). Hard-coded as a literal here so the test does not depend on the
@@ -61,6 +65,21 @@ const FDATASYNC_METRIC: &str = "fdatasync-page-write";
 /// same N).
 const N: u64 = 64;
 
+/// The COMMITTED fdatasync offered-rate grid (`probes::fdatasync::FDATASYNC_OFFERED_RATES_OPS_PER_SEC`), as
+/// LITERALS — `floor --probe fdatasync` sweeps this grid directly (no `--rates` override, unlike the wire/ring
+/// probes: its grid already starts at a robust 25 ops/s), so it is the `expected_rates` for
+/// [`floor_sweep::assert_sweep_pipeline`]'s bijection. On the dev box the top rate (5000) clips INVALID (each
+/// `F_FULLFSYNC` is ~5 ms, so 5000/s = 200 µs/op is unsustainable) — the contract is direction-agnostic and
+/// passes either way.
+const EXPECTED_GRID: &[u64] = &[25, 100, 5000];
+
+/// The AC7 PHYSICS anchor for the durability floor: **5e7** durable page-writes/sec. Not the real-disk ceiling
+/// (~100–500 barriers/s) — the S0.3 tmpfs trap: `cargo test`'s tempdir may be `tmpfs` (Linux CI), where
+/// `fdatasync()` is a NO-OP and the ceiling jumps to the bare-syscall ~1M/s, so a 5000/50k anchor would SUSTAIN
+/// and silently disarm the tooth. 5e7 clears the tmpfs worst case by ~50×, so the tooth is unsustainable by
+/// PHYSICS on ANY filesystem, not just real disk.
+const CEILING_ANCHOR: u64 = 50_000_000;
+
 /// A unique temp path for a `floor --out` artifact, keyed by test name + pid so parallel
 /// test binaries never collide. Dependency-free (no `tempfile`).
 fn out_path(tag: &str) -> PathBuf {
@@ -71,54 +90,60 @@ fn out_path(tag: &str) -> PathBuf {
     ))
 }
 
-/// Invokes `floor --probe fdatasync` and returns `(success, stdout, stderr)`.
-fn run_floor(out: &Path, env_note: &str, run_id: &str) -> (bool, String, String) {
+/// Invokes `floor --probe fdatasync` over the committed grid and returns the process [`Output`] (for
+/// [`floor_sweep::assert_sweep_pipeline`], which needs the exit status alongside stdout).
+fn run_floor(out: &Path, env_note: &str, run_id: &str) -> Output {
+    run_floor_rates(out, env_note, run_id, None)
+}
+
+/// Invokes `floor --probe fdatasync`, optionally overriding the offered-rate grid (`rates: Some(...)` for the
+/// AC7 physics anchor; `None` sweeps the committed grid). Returns the process [`Output`].
+fn run_floor_rates(out: &Path, env_note: &str, run_id: &str, rates: Option<&str>) -> Output {
     // Serialize this floor spawn across the whole test suite (DEBT-3): the NAMED guard lives
     // until the helper returns, holding the cross-binary lock across `.output()` so no other
     // `floor` process runs concurrently and oversubscribes the box.
     let _serial = common::floor_serial();
-    let output = Command::new(env!("CARGO_BIN_EXE_floor"))
-        .args([
-            "--probe",
-            "fdatasync",
-            "--out",
-            out.to_str().unwrap(),
-            "--n",
-            &N.to_string(),
-            "--env-note",
-            env_note,
-            "--run",
-            run_id,
-            // --warmup 16 (not floor's default 512): keeps the 4-process F_FULLFSYNC sweep
-            // to a few seconds — each warmup op is a ~5ms media flush on the dev box. The
-            // D10 recording uses floor's default 512 warmup (unchanged). `floor` accepts
-            // `--warmup <N>` (default 512) after the implementer's re-run.
-            "--warmup",
-            "16",
-        ])
+    let mut args: Vec<String> = vec![
+        "--probe".into(),
+        "fdatasync".into(),
+        "--out".into(),
+        out.to_str().unwrap().into(),
+        "--n".into(),
+        N.to_string(),
+        "--env-note".into(),
+        env_note.into(),
+        "--run".into(),
+        run_id.into(),
+        // --warmup 16 (not floor's default 512): keeps the 4-process F_FULLFSYNC sweep to a few
+        // seconds — each warmup op is a ~5ms media flush on the dev box. The D10 recording uses
+        // floor's default 512 warmup (unchanged).
+        "--warmup".into(),
+        "16".into(),
+    ];
+    if let Some(rates) = rates {
+        args.push("--rates".into());
+        args.push(rates.into());
+    }
+    Command::new(env!("CARGO_BIN_EXE_floor"))
+        .args(&args)
         .output()
-        .expect("floor binary must be invocable");
-    (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+        .expect("floor binary must be invocable")
 }
 
 /// Invokes `floor --probe fdatasync --scratch-dir <dir>` (the OPTIONAL storage-root
-/// override) and returns `(success, stdout, stderr)`. Mirrors [`run_floor`] but exercises
+/// override) and returns the process [`Output`]. Mirrors [`run_floor`] but exercises
 /// the fdatasync arm's `Some(dir) => FdatasyncProbe::new_in(dir)` routing branch, which no
 /// other `just test` invocation reaches (the default-path e2e tests take the `None` branch;
 /// the D10 `measure-cloud` recording takes THIS SAME `Some(dir) => new_in` branch with
 /// `dir=/var/tmp`, but is invoked by `just record-baseline`, never by `just test` — so this
 /// test is the only `just test` coverage of the exact routing the authoritative recording uses).
-fn run_floor_with_scratch_dir(out: &Path, scratch_dir: &Path, env_note: &str, run_id: &str) -> (bool, String, String) {
+fn run_floor_with_scratch_dir(out: &Path, scratch_dir: &Path, env_note: &str, run_id: &str) -> Output {
     // Serialize this floor spawn across the whole test suite (DEBT-3): the NAMED guard lives
     // until the helper returns, holding the cross-binary lock across `.output()`. Both this
     // scratch-dir helper and `run_floor` above hold the SAME lock, so a scratch-dir spawn
     // never runs concurrently with a default-path spawn from another test or binary.
     let _serial = common::floor_serial();
-    let output = Command::new(env!("CARGO_BIN_EXE_floor"))
+    Command::new(env!("CARGO_BIN_EXE_floor"))
         .args([
             "--probe",
             "fdatasync",
@@ -136,18 +161,7 @@ fn run_floor_with_scratch_dir(out: &Path, scratch_dir: &Path, env_note: &str, ru
             run_id,
         ])
         .output()
-        .expect("floor binary must be invocable");
-    (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
-}
-
-/// Extracts the value of `key=` from a whitespace-delimited machine line.
-fn kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("{key}=");
-    line.split_whitespace().find_map(|tok| tok.strip_prefix(&needle))
+        .expect("floor binary must be invocable")
 }
 
 /// Asserts a single curve point's percentiles are monotonically non-decreasing — the
@@ -182,70 +196,28 @@ fn assert_tail_ordered(p: &CurvePoint, ctx: &str) {
 /// UDP probe. Reusing the SAME `drift::load` the gate uses means a schema the gate could
 /// not parse fails here too.
 ///
-/// The `success` assertion requires the grid's lowest offered rate to be SUSTAINABLE on
-/// the dev box (the design commits that the local durable-write run is valid); a failure
-/// here means either the pipeline is incomplete/stubbed OR the committed grid's lowest
-/// rate has no dev-box headroom — its diagnostic names both so a red is self-explaining.
+/// DECOUPLED from dev-box throughput (the shared contract): the pipeline holds whether or not the committed
+/// grid's rates sustained — on the dev box the 5000 top rate clips INVALID and the contract passes with a
+/// two-point curve. The AC7 physics tooth is a SEPARATE test
+/// ([`floor_fdatasync_prints_an_unsustainable_tooth_above_the_tmpfs_ceiling`]).
 #[test]
 fn floor_fdatasync_run_writes_a_valid_tail_ordered_ascending_curve() {
     let out = out_path("deliverable");
     let env_note = "s0.3-behavioral-test darwin-dev-box";
     let run_id = "s0.3-floor-fdatasync-e2e-deliverable";
 
-    let (success, stdout, stderr) = run_floor(&out, env_note, run_id);
-    assert!(
-        success,
-        "floor --probe fdatasync must exit zero on a real durable-write run (the grid's \
-         lowest offered rate must sustain on the dev box); a non-zero exit means the \
-         pipeline is stubbed/incomplete OR the committed grid's lowest rate has no dev-box \
-         headroom. stdout: {stdout}\nstderr: {stderr}"
-    );
-
-    let artifact: RunArtifact = drift::load(&out).unwrap_or_else(|e| {
-        panic!("floor's --out artifact must load through the same drift::load the gate uses: {e:?}")
-    });
+    let output = run_floor(&out, env_note, run_id);
+    // ★ THE SHARED SWEEP-PIPELINE CONTRACT ★ — EXIT-IFF / bijection / curve invariants over the committed grid,
+    // decoupled from whether each rate sustained. Returns the artifact for the probe-specific checks below.
+    let artifact = floor_sweep::assert_sweep_pipeline(&output, &out, EXPECTED_GRID, N);
     let _ = std::fs::remove_file(&out);
 
+    // Probe-specific: the metric/unit identity and the D3 provenance round-trip (present even when invalid).
     assert_eq!(
         artifact.metric, FDATASYNC_METRIC,
         "AC4 metric id (fdatasync-page-write, not the ring or udp floor)"
     );
     assert_eq!(artifact.unit, "ns", "durable page-write latency is in ns");
-    assert!(
-        artifact.valid,
-        "a run that sustained at least its lowest rate must be valid:true"
-    );
-    assert!(
-        !artifact.curve.is_empty(),
-        "a valid durable-write run must have a non-empty curve"
-    );
-
-    // Ascending by offered rate, tail-ordered per point, exactly N samples per point.
-    let mut prev_rate = 0u64;
-    for point in &artifact.curve {
-        assert!(
-            point.offered_ops_per_sec > prev_rate,
-            "curve must be strictly ascending by offered_ops_per_sec; saw {} after {}",
-            point.offered_ops_per_sec,
-            prev_rate
-        );
-        prev_rate = point.offered_ops_per_sec;
-        assert_eq!(
-            point.n, N,
-            "each admitted point must carry exactly the requested {N} samples"
-        );
-        assert_tail_ordered(point, &format!("rate {}", point.offered_ops_per_sec));
-    }
-
-    // max_throughput_ops_per_sec is the top SUSTAINED offered rate == the last curve rate.
-    let top_rate = artifact.curve.last().unwrap().offered_ops_per_sec;
-    assert_eq!(
-        artifact.max_throughput_ops_per_sec, top_rate,
-        "max_throughput_ops_per_sec must equal the highest sustained offered rate in the curve"
-    );
-
-    // Provenance (D3): harness + environment + run all present, and the run/env-note I
-    // supplied round-tripped into the artifact.
     assert!(
         !artifact.provenance.harness.is_empty(),
         "provenance.harness must name the harness"
@@ -262,106 +234,133 @@ fn floor_fdatasync_run_writes_a_valid_tail_ordered_ascending_curve() {
     );
 }
 
-/// PROVES (AC4, the machine line): every `RUN VALID` line `floor --probe fdatasync`
-/// prints agrees with the artifact it writes — same metric, and the same `p99_9` at the
-/// same `offered_ops_per_sec`.
+/// PROVES (AC7 physics tooth, tmpfs-hardened): a rate ABOVE the durability floor's physical ceiling — even the
+/// tmpfs-noop ceiling — is reported `RUN INVALID … reason=Unsustainable`, and the whole run stays EXIT-IFF /
+/// bijection consistent with the (empty) curve it writes.
 ///
-/// ANTI-FAKE: the stdout line and the JSON artifact are two independently emitted views
-/// of one run; an implementation that hard-codes a passing `RUN VALID` line (or that
-/// computes the printed tail differently from the recorded one) diverges and fails the
-/// cross-check. There must be at least one `RUN VALID` line, so a `floor` that never
-/// prints the validity-gate output fails too. The metric on each line must be
-/// `fdatasync-page-write`, catching a mis-wired probe.
+/// ANTI-FAKE: [`CEILING_ANCHOR`] (5e7 durable page-writes/sec) is unsustainable by PHYSICS on ANY filesystem.
+/// The anchor is NOT derived from the real-disk ceiling (~500 barriers/s) but from the S0.3 TMPFS WORST CASE:
+/// `cargo test`'s tempdir may be tmpfs (Linux CI) where `fdatasync()` is a NO-OP and the ceiling jumps to the
+/// bare-syscall ~1M/s — a 5000/50k anchor would SUSTAIN there and silently disarm the tooth. 5e7 clears ~1M by
+/// ~50×. A `floor` with a broken/absent sustain gate marks the anchor VALID; being the only rate it would then
+/// write a NON-empty curve and exit zero, failing both [`floor_sweep::assert_ac7_unsustainable`] and the
+/// helper's EXIT-IFF (clause 1).
+///
+/// (This slot previously carried a hand-written `RUN VALID`↔artifact cross-check; that is now clause 2
+/// (bijection) of [`floor_sweep::assert_sweep_pipeline`], exercised by the deliverable test above. The tooth is
+/// NEW coverage: the committed grid's 5000 top rate is unsustainable on real disk but NOT on tmpfs, so it was
+/// never a filesystem-independent tooth — this anchor is.)
 #[test]
-fn floor_fdatasync_stdout_run_valid_lines_match_the_written_artifact() {
-    let out = out_path("machineline");
-    let (success, stdout, stderr) = run_floor(&out, "s0.3-machine-line", "s0.3-floor-fdatasync-e2e-line");
-    assert!(
-        success,
-        "floor --probe fdatasync must succeed; stdout: {stdout}\nstderr: {stderr}"
+fn floor_fdatasync_prints_an_unsustainable_tooth_above_the_tmpfs_ceiling() {
+    let out = out_path("ac7tooth");
+    let output = run_floor_rates(
+        &out,
+        "s0.3-ac7-tooth darwin-dev-box",
+        "s0.3-floor-fdatasync-ac7-tooth",
+        Some("50000000"),
     );
 
-    let artifact: RunArtifact = drift::load(&out).unwrap_or_else(|e| panic!("floor --out must load: {e:?}"));
+    // The shared pipeline contract still binds an above-ceiling sweep: EXIT-IFF, the bijection (the anchor
+    // appears exactly once, as RUN INVALID), and clause 4 (valid == !empty). It returns the artifact.
+    let artifact = floor_sweep::assert_sweep_pipeline(&output, &out, &[CEILING_ANCHOR], N);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let _ = std::fs::remove_file(&out);
 
-    let valid_lines: Vec<&str> = stdout.lines().filter(|l| l.contains("RUN VALID")).collect();
-    assert!(
-        !valid_lines.is_empty(),
-        "floor must print a `RUN VALID` line per sustained rate; stdout:\n{stdout}"
+    // The DIRECTIONAL physics claim, layered on the direction-agnostic pipeline: THIS anchor is Unsustainable.
+    floor_sweep::assert_ac7_unsustainable(
+        &stdout,
+        FDATASYNC_METRIC,
+        CEILING_ANCHOR,
+        "5e7 durable page-writes/sec — above even the TMPFS noop ceiling (~1M/s bare syscall), so unsustainable \
+         on ANY filesystem, not just real disk (the S0.3 tmpfs trap: a 5000/50k anchor sustains on tmpfs)",
     );
-
-    let mut cross_checked = 0usize;
-    for line in valid_lines {
-        assert_eq!(
-            kv(line, "metric"),
-            Some(FDATASYNC_METRIC),
-            "each RUN VALID line must name the fdatasync-page-write metric: {line}"
-        );
-        let rate: u64 = kv(line, "offered_ops_per_sec")
-            .unwrap_or_else(|| panic!("RUN VALID line missing offered_ops_per_sec: {line}"))
-            .parse()
-            .unwrap_or_else(|_| panic!("offered_ops_per_sec not an integer: {line}"));
-        let p99_9: u64 = kv(line, "p99_9")
-            .unwrap_or_else(|| panic!("RUN VALID line missing p99_9: {line}"))
-            .parse()
-            .unwrap_or_else(|_| panic!("p99_9 not an integer: {line}"));
-
-        let point = artifact
-            .curve
-            .iter()
-            .find(|p| p.offered_ops_per_sec == rate)
-            .unwrap_or_else(|| panic!("RUN VALID rate {rate} has no matching curve point"));
-        assert_eq!(
-            point.p99_9, p99_9,
-            "the printed p99_9 at rate {rate} must equal the artifact's recorded p99_9"
-        );
-        cross_checked += 1;
-    }
+    // The above-ceiling anchor is the ONLY rate, so the curve is empty and (by the helper's EXIT-IFF, already
+    // asserted) the artifact is invalid and floor exited non-zero.
     assert!(
-        cross_checked > 0,
-        "at least one RUN VALID line must cross-check against the artifact"
+        artifact.curve.is_empty(),
+        "an above-ceiling-only sweep must write an empty curve; got {} points",
+        artifact.curve.len()
     );
 }
 
-/// PROVES (the co-equal drift oracle for this peer floor): the artifact `floor --probe
-/// fdatasync` writes is a USABLE baseline — it round-trips through the real `drift-gate`
-/// binary, which accepts it (exit zero via `NoBaseline`) precisely because it is
-/// `valid:true` and well-formed. This is a PEER floor to the ring and UDP (a distinct
-/// metric), so there is no prior baseline to diff against; the NoBaseline pass IS this
-/// slice's drift oracle (the D4 regression teeth are proven metric-agnostically in F7's
-/// `drift_diff.rs`, not re-derived per floor).
+/// PROVES (the co-equal drift oracle for this peer floor): the artifact `floor --probe fdatasync` writes
+/// round-trips through the real `drift-gate` under BOTH invocations `just ci` uses, run floor ONCE / gate TWICE
+/// — the NoBaseline IFF (`--candidate X` alone) and the C′ SELF-DIFF seam (`--baseline X --candidate X`). Both
+/// assert `gate.success() == artifact.valid` DETERMINISTICALLY: NoBaseline ⇒ a `valid:true` artifact passes and
+/// a `valid:false` one is `InvalidCandidate`; self-diff ⇒ identical curves make every shared-rate ratio exactly
+/// 1× ⇒ `WithinBudget` for valid / `InvalidBaseline` for invalid. fdatasync is a PEER floor to the ring and UDP
+/// (a distinct metric), so there is no prior baseline; these two passes ARE this slice's drift oracle (the D4
+/// regression teeth are proven metric-agnostically in F7's `drift_diff.rs`, not re-derived per floor).
 ///
-/// ANTI-FAKE: `drift::diff(None, candidate)` returns `InvalidCandidate` (exit non-zero)
-/// for a `valid:false` candidate and errors on malformed JSON. So a `floor` that writes a
-/// `valid:false`, truncated, or schema-divergent artifact makes `drift-gate` exit
-/// non-zero and fails this test. This closes the emitter↔consumer contract behaviorally,
-/// through both real binaries — the exact `--candidate` invocation `just ci` will add for
-/// the fdatasync baseline.
+/// ANTI-FAKE: the self-diff is the ONLY place floor's REAL local bytes reach the intersection/ratio arithmetic
+/// (`just ci` diffs committed-vs-committed; the fixtures use fixture bytes), so a floor serialization
+/// field/unit/ordering change that still PARSES but breaks the compare is caught here, offline. A truncated/
+/// schema-divergent artifact fails to load in BOTH invocations and breaks the biconditional.
 #[test]
 fn floor_fdatasync_output_is_a_valid_baseline_the_drift_gate_accepts() {
     let out = out_path("diffable");
-    let (success, stdout, stderr) = run_floor(&out, "s0.3-diffable", "s0.3-floor-fdatasync-e2e-diffable");
-    assert!(
-        success,
-        "floor --probe fdatasync must succeed; stdout: {stdout}\nstderr: {stderr}"
-    );
+    let output = run_floor(&out, "s0.3-diffable", "s0.3-floor-fdatasync-e2e-diffable");
 
-    let gate = Command::new(env!("CARGO_BIN_EXE_drift-gate"))
+    // Sweep-half through the shared contract; then the drift-gate BICONDITIONAL (accept ⇔ valid) — DECOUPLED
+    // from sweep-sustain, proving the emitter↔consumer wiring in whichever direction the loaded box produced.
+    // (The "valid→accept" direction is also proven non-flakily by `committed_fdatasync_baseline_...`.)
+    let artifact = floor_sweep::assert_sweep_pipeline(&output, &out, EXPECTED_GRID, N);
+
+    // TWO gate invocations on the ONE artifact, floor run once (the architect's ruling — each pins a different
+    // contract, together ~ms). BOTH assert the biconditional `gate.success() == artifact.valid`, deterministic
+    // on any box/load; under the 16-spinner harness the INVALID branch of each fires live on clipped runs.
+    //
+    // (1) NoBaseline IFF — `--candidate` alone: valid ⇒ NoBaseline (a legitimate pass, exit 0); invalid ⇒
+    //     InvalidCandidate (exit non-zero). No baseline ⇒ no ratio ⇒ no tail/sustain coupling.
+    let nobaseline = Command::new(env!("CARGO_BIN_EXE_drift-gate"))
         .args(["--candidate", out.to_str().unwrap()])
         .output()
         .expect("drift-gate binary must be invocable");
-    let _ = std::fs::remove_file(&out);
-
-    let printed = format!(
+    let nb_printed = format!(
         "{}{}",
-        String::from_utf8_lossy(&gate.stdout),
-        String::from_utf8_lossy(&gate.stderr)
+        String::from_utf8_lossy(&nobaseline.stdout),
+        String::from_utf8_lossy(&nobaseline.stderr)
     );
-    assert!(
-        gate.status.success(),
-        "the artifact floor --probe fdatasync writes must be accepted by drift-gate as a \
-         valid, well-formed candidate (NoBaseline pass); a valid:false or malformed \
-         artifact would be rejected. printed: {printed}"
+    assert_eq!(
+        nobaseline.status.success(),
+        artifact.valid,
+        "emitter↔consumer (NoBaseline IFF): drift-gate's verdict must EQUAL the candidate's validity — a \
+         valid:true artifact is NoBaseline (exit 0), a valid:false one InvalidCandidate (exit non-zero). floor \
+         wrote valid={}, gate exited success={}. printed: {nb_printed}",
+        artifact.valid,
+        nobaseline.status.success()
+    );
+
+    // (2) ★ C′ SELF-DIFF SEAM ★ — `--baseline X --candidate X`: floor's REAL bytes reach the ratio arithmetic
+    //     (reached NOWHERE else — `just ci` diffs committed-vs-committed, the fixtures use fixture bytes). valid
+    //     ⇒ identical curves ⇒ every shared-rate ratio and the throughput ratio exactly 1× ⇒ WithinBudget (exit
+    //     0); invalid ⇒ InvalidBaseline (exit non-zero, checked BEFORE any ratio — the artifact is the baseline
+    //     too). Catches a floor serialization field/unit/ordering change that still parses but would otherwise
+    //     first surface on the paid D10 rig — offline, for one line.
+    let selfdiff = Command::new(env!("CARGO_BIN_EXE_drift-gate"))
+        .args([
+            "--baseline",
+            out.to_str().unwrap(),
+            "--candidate",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("drift-gate binary must be invocable");
+    let _ = std::fs::remove_file(&out);
+    let sd_printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&selfdiff.stdout),
+        String::from_utf8_lossy(&selfdiff.stderr)
+    );
+    assert_eq!(
+        selfdiff.status.success(),
+        artifact.valid,
+        "emitter↔consumer (self-diff seam): drift-gate's verdict must EQUAL the candidate's validity — a \
+         valid:true artifact self-diffs to WithinBudget (all ratios 1×, exit 0), a valid:false one to \
+         InvalidBaseline (exit non-zero) before any ratio. floor wrote valid={}, gate exited success={}. \
+         printed: {sd_printed}",
+        artifact.valid,
+        selfdiff.status.success()
     );
 }
 
@@ -542,39 +541,24 @@ fn floor_fdatasync_honors_the_scratch_dir_override() {
     std::fs::create_dir_all(&scratch_dir).expect("must be able to create a durable scratch dir on the dev box");
     let out = out_path("scratchdir");
 
-    let (success, stdout, stderr) = run_floor_with_scratch_dir(
+    let output = run_floor_with_scratch_dir(
         &out,
         &scratch_dir,
         "s0.3-scratch-dir",
         "s0.3-floor-fdatasync-e2e-scratchdir",
     );
-    assert!(
-        success,
-        "floor --probe fdatasync --scratch-dir <dir> must exit zero: the override must route to \
-         a working durable-write probe rooted at the supplied dir, AND the 25/sec grid lowest \
-         must sustain this 4th concurrent floor on the dev box. A non-zero exit means the \
-         Some(dir)=>new_in branch is stubbed/erroring OR the 4-way F_FULLFSYNC load has no \
-         dev-box headroom. stdout: {stdout}\nstderr: {stderr}"
-    );
-
-    let artifact: RunArtifact = drift::load(&out).unwrap_or_else(|e| {
-        panic!(
-            "floor's --out artifact (with --scratch-dir) must load through the same drift::load the gate uses: {e:?}"
-        )
-    });
+    // The --scratch-dir run must satisfy the shared sweep-pipeline contract (EXIT-IFF / bijection / curve) and
+    // record the `fdatasync-page-write` metric: the override routes through `Some(dir) => new_in(dir)` (FIND-2-2),
+    // so a `floor` that CONSTRUCTED the probe on the supplied durable dir wrote a well-formed fdatasync artifact
+    // — whether or not the F_FULLFSYNC sweep SUSTAINED. DECOUPLED from sweep-sustain (the fix for a 16-spinner
+    // flake here: even the committed low rate 25 clips under load — `achieved=24` — so `valid:true` is a dev-box
+    // throughput fact, not the routing proof). The routing DISTINGUISHER — that the flag is READ, not silently
+    // defaulted — is part (b) below, which is load-robust by construction (a bad dir fails BEFORE the sweep).
+    let artifact = floor_sweep::assert_sweep_pipeline(&output, &out, EXPECTED_GRID, N);
     let _ = std::fs::remove_file(&out);
-
     assert_eq!(
         artifact.metric, FDATASYNC_METRIC,
         "the --scratch-dir run must still record the fdatasync-page-write metric, not a mis-wired probe"
-    );
-    assert!(
-        artifact.valid,
-        "the --scratch-dir run must be valid:true — the supplied durable dir must sustain the lowest rate"
-    );
-    assert!(
-        !artifact.curve.is_empty(),
-        "the --scratch-dir run must produce a non-empty curve"
     );
 
     // (b) The distinguisher: an UNUSABLE scratch dir must FAIL the run. The path is UNDER an
@@ -599,7 +583,9 @@ fn floor_fdatasync_honors_the_scratch_dir_override() {
     let bad_dir = blocker_file.join("scratch-under-a-file");
     let out_bad = out_path("scratchdir-bad");
 
-    let (bad_success, ..) = run_floor_with_scratch_dir(
+    // The ENOTDIR branch fails at PROBE CONSTRUCTION, before any sweep, so NO artifact is written — this is
+    // NOT a sweep-pipeline case (there is nothing to load); the observable is the raw exit status.
+    let bad_output = run_floor_with_scratch_dir(
         &out_bad,
         &bad_dir,
         "s0.3-scratch-dir-bad",
@@ -611,11 +597,24 @@ fn floor_fdatasync_honors_the_scratch_dir_override() {
     let _ = std::fs::remove_dir_all(&scratch_dir);
     let _ = std::fs::remove_file(&blocker_file);
 
+    let bad_stdout = String::from_utf8_lossy(&bad_output.stdout);
     assert!(
-        !bad_success,
+        !bad_output.status.success(),
         "floor --probe fdatasync --scratch-dir <unusable dir> must exit NON-zero — proving the \
          override is READ and routed to new_in(dir) (which errors on a dir that cannot hold the \
          scratch file), not silently ignored in favour of the default /var/tmp (which would exit \
-         zero here)"
+         zero here). stdout:\n{bad_stdout}"
+    );
+    // LOAD-ROBUST DISTINGUISHER: the ENOTDIR failure happens at PROBE CONSTRUCTION, before any sweep, so the
+    // bad-dir run prints NO `RUN` machine lines. A `floor` that IGNORED the flag would fall back to the default
+    // dir and SWEEP — printing `RUN VALID`/`RUN INVALID` lines — and under load that default sweep can itself
+    // clip and exit non-zero, which the exit-status check alone would not distinguish from the honored-flag
+    // ENOTDIR failure. Asserting NO RUN lines makes the distinguisher independent of whether any sweep
+    // sustained: only a construction failure (the flag being honored on the bad dir) prints none.
+    assert!(
+        !bad_stdout.contains("RUN VALID") && !bad_stdout.contains("RUN INVALID"),
+        "the bad-dir run must fail at probe CONSTRUCTION (new_in ENOTDIR) — before any sweep — so it prints no \
+         RUN lines; a `floor` that ignored --scratch-dir would fall back to the default dir and sweep (printing \
+         RUN lines) even under load. stdout:\n{bad_stdout}"
     );
 }

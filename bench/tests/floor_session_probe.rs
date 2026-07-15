@@ -30,12 +30,16 @@
 //! cross-binary `floor_serial()` lock (this is a NEW `CARGO_BIN_EXE_floor` spawn site).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use conclave_bench::drift::{self, CurvePoint, RunArtifact};
 
 #[path = "common/mod.rs"]
 mod common;
+// The ONE sweep-pipeline contract (EXIT-IFF + stdout↔artifact bijection + curve invariants), shared across the
+// whole floor-probe family so the contract cannot drift file-to-file. `#[path]`-included (not its own binary).
+#[path = "common/floor_sweep.rs"]
+mod floor_sweep;
 
 /// The metric id the session layer records under (design §8). A literal so the test does not depend on
 /// the const's visibility and CATCHES a `--probe session` arm wired to the wrong probe (it would emit
@@ -78,15 +82,27 @@ const N: u64 = 5;
 ///    ascending points, keeping the strictly-ascending and `max_throughput == curve.last()` assertions
 ///    from going vacuous on a one-point curve. If it flaps INVALID the curve carries one point and every
 ///    assertion still holds (a lost tooth, never a red).
-///  * **800_000** — far above any framed-session TCP round-trip's ceiling, so it can NEVER sustain, on
-///    any box, under any load. It keeps the AC7 teeth: a real run must still print `RUN INVALID …
-///    reason=Unsustainable`, and an engine with a broken/absent sustain gate still fails these tests.
 ///
-/// MEASURED: `--rates 10,25,800000 --n 5` exited zero with the invalid band present in **12 of 12** runs
-/// under 12 CPU spinners on 10 cores (load avg to 19). Total sweep = `5/10 + 5/25` = **0.7 s** (the 800k
-/// point goes INVALID immediately), an order of magnitude below the **30 s** `common::floor_serial()`
-/// stale-reclaim window. **Do not move these without re-deriving BOTH the slack AND the window.**
-const PIPELINE_RATES: &str = "10,25,800000";
+/// The AC7 unsustainable tooth is NO LONGER in this main-sweep grid: it moved to its own test
+/// ([`floor_session_prints_an_unsustainable_tooth_above_the_wire_ceiling`]) with a PHYSICS anchor
+/// ([`CEILING_ANCHOR`]) that cannot sustain on ANY box — the old `800_000` grid-top was unsustainable on
+/// Graviton but a fast dev box / CI could approach it and silently disarm the tooth. Keeping the main sweep at
+/// just the robust low pair means the EXIT-IFF / bijection / curve contract never depends on the box.
+///
+/// MEASURED (pre-split): `--rates 10,25,800000 --n 5` exited zero with the invalid band present in **12 of
+/// 12** runs under 12 CPU spinners on 10 cores (load avg to 19). Total sweep = `5/10 + 5/25` = **0.7 s**, an
+/// order of magnitude below the **30 s** `common::floor_serial()` stale-reclaim window. **Do not move these
+/// without re-deriving BOTH the slack AND the window.**
+const PIPELINE_RATES: &str = "10,25";
+
+/// The offered-rate grid [`PIPELINE_RATES`] as a slice, for `assert_sweep_pipeline`'s bijection.
+const PIPELINE_RATES_GRID: &[u64] = &[10, 25];
+
+/// The AC7 PHYSICS anchor for the session wire floor: **1e8** round-trips/sec = 10 ns per framed-session TCP
+/// round-trip, impossible on ANY box (the measured Graviton ceiling is ~50k; the session probe drives a
+/// busy-spinning `conclave-node` child over loopback TCP, nowhere near 1e8). Unsustainable by PHYSICS, not
+/// dev-box luck — it cannot flake on a fast box the way the old `800_000` grid-top could.
+const CEILING_ANCHOR: u64 = 100_000_000;
 
 /// The COMMITTED session offered-rate grid (`probes::session_tcp::SESSION_TCP_OFFERED_RATES_OPS_PER_SEC`),
 /// as LITERALS — the lock must not read the constant it is pinning, or a moved default would move the
@@ -102,7 +118,8 @@ fn out_path(tag: &str) -> PathBuf {
     ))
 }
 
-/// Invoke `floor --probe session` over the E2E [`PIPELINE_RATES`] and return `(success, stdout, stderr)`.
+/// Invoke `floor --probe session` over the E2E [`PIPELINE_RATES`] and return the process [`Output`] (for
+/// [`floor_sweep::assert_sweep_pipeline`], which needs the exit status alongside stdout).
 ///
 /// ★ THIS PIN RESTS ON A LOCK IN THIS SAME FILE. ★ Once these tests pass `--rates`, nothing here sweeps
 /// the committed session grid any more — so the contract *"absent `--rates`, `floor --probe session`
@@ -110,8 +127,13 @@ fn out_path(tag: &str) -> PathBuf {
 /// `just ci` diff against it depend on) is held by
 /// [`floor_session_sweeps_the_committed_grid_unchanged_when_rates_is_absent`], registered as a
 /// must-survive grid lock in `deploy/l3c/guard-registry.json`.
-fn run_floor(out: &Path, env_note: &str, run_id: &str) -> (bool, String, String) {
+fn run_floor(out: &Path, env_note: &str, run_id: &str) -> Output {
     run_floor_over(out, env_note, run_id, Some(PIPELINE_RATES))
+}
+
+/// The same, sweeping an explicit `--rates` string (for the AC7 physics anchor).
+fn run_floor_rates(out: &Path, env_note: &str, run_id: &str, rates: &str) -> Output {
+    run_floor_over(out, env_note, run_id, Some(rates))
 }
 
 /// Invoke `floor --probe session`, optionally overriding the offered-rate grid. `rates: None` sweeps the
@@ -119,7 +141,7 @@ fn run_floor(out: &Path, env_note: &str, run_id: &str) -> (bool, String, String)
 /// sensitive pipeline tests deliberately avoid. Holds the DEBT-3 cross-binary `floor_serial()` lock
 /// across `.output()` so no other `floor` process (each session floor spawns a `conclave-node` child)
 /// runs concurrently and oversubscribes the box.
-fn run_floor_over(out: &Path, env_note: &str, run_id: &str, rates: Option<&str>) -> (bool, String, String) {
+fn run_floor_over(out: &Path, env_note: &str, run_id: &str, rates: Option<&str>) -> Output {
     let _serial = common::floor_serial();
     let mut args: Vec<String> = vec![
         "--probe".into(),
@@ -137,15 +159,10 @@ fn run_floor_over(out: &Path, env_note: &str, run_id: &str, rates: Option<&str>)
         args.push("--rates".into());
         args.push(rates.into());
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_floor"))
+    Command::new(env!("CARGO_BIN_EXE_floor"))
         .args(&args)
         .output()
-        .expect("floor binary must be invocable");
-    (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+        .expect("floor binary must be invocable")
 }
 
 /// The offered rates named by the `RUN VALID` / `RUN INVALID` machine lines in `stdout`, in printed
@@ -164,12 +181,6 @@ fn swept_rates(stdout: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Extract the value of `key=` from a whitespace-delimited machine line.
-fn kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("{key}=");
-    line.split_whitespace().find_map(|tok| tok.strip_prefix(&needle))
-}
-
 /// Assert a curve point's percentiles are monotonically non-decreasing (a correct tail summary).
 fn assert_tail_ordered(p: &CurvePoint, ctx: &str) {
     assert!(
@@ -185,73 +196,35 @@ fn assert_tail_ordered(p: &CurvePoint, ctx: &str) {
     );
 }
 
-/// PROVES (design §8, the deliverable): a real session run driven through `floor --probe session`
-/// writes a `valid:true` artifact whose curve is non-empty, ascending, tail-ordered per point, carries
-/// exactly `n` samples per point, ties `max_throughput_ops_per_sec` to the top sustained rate, is
-/// tagged with the `session-tcp-rt` metric in `ns`, names its provenance; AND the grid's UNSUSTAINABLE
-/// high band exercises the AC7 validity gate (>= 1 `RUN INVALID … reason=Unsustainable`).
+/// PROVES (design §8, the deliverable): a real session run driven through `floor --probe session` satisfies
+/// the shared SWEEP-PIPELINE CONTRACT — EXIT-IFF (exit non-zero ⇔ `valid:false`), stdout↔artifact bijection,
+/// and the curve invariants (ascending / tail-ordered / `n == DEBT-4 budget` / `max_throughput == last valid`)
+/// — AND is tagged with the `session-tcp-rt` metric in `ns` and names its provenance (harness + env + run).
 ///
-/// ANTI-FAKE: every asserted value is produced by the real pipeline, not the test. An empty-stub
-/// `floor` cannot write a non-empty ascending curve; a phantom emitting canned numbers cannot make
-/// `n == 5` per point AND tie `max_throughput` to `curve.last().offered_ops_per_sec` AND pass tail
-/// ordering AND echo the `--env-note`/`--run`. The `metric == "session-tcp-rt"` assertion catches a
-/// `--probe session` arm copy-pasted from tcp/log. The AC7 assertion is the validity-gate teeth: the
-/// `800_000` rate in [`PIPELINE_RATES`] cannot be held by any framed-session TCP round-trip, so a real
-/// run MUST emit a `RUN INVALID … reason=Unsustainable` — a `floor` that marked every rate valid fails
-/// here. Reusing the SAME `drift::load` the gate uses means a schema the gate could not parse fails too.
+/// ANTI-FAKE: every value is produced by the real pipeline, not the test. The shared
+/// [`floor_sweep::assert_sweep_pipeline`] rejects an empty-stub `floor` (a phantom cannot make the stdout RUN
+/// lines agree field-for-field with a curve it also writes, nor tie `max_throughput` to the last valid rate);
+/// reusing the SAME `drift::load` the gate uses means a schema the gate could not parse fails here too. The
+/// `metric == "session-tcp-rt"` check catches a `--probe session` arm copy-pasted from tcp/log.
+///
+/// DECOUPLED from dev-box throughput (the DEBT-13 fix): the contract holds whether or not the scaffolding
+/// sweep sustained its offered rate. The AC7 physics tooth is a SEPARATE test
+/// ([`floor_session_prints_an_unsustainable_tooth_above_the_wire_ceiling`]).
 #[test]
 fn floor_session_run_writes_a_valid_tail_ordered_ascending_curve() {
     let out = out_path("deliverable");
-    let (success, stdout, stderr) = run_floor(&out, "l3.1a-behavioral-test dev-box", "l3.1a-floor-session-deliverable");
-    assert!(
-        success,
-        "floor --probe session must exit zero on a real session run. The sweep is anchored at rates \
-         carrying 44-110 ms of sustain slack in a 0.7 s window (see PIPELINE_RATES), measured 0 failures \
-         in 12 runs under 12 CPU spinners, so this can no longer fail merely because the box was busy; a \
-         non-zero exit now means the pipeline is genuinely stubbed or incomplete. stdout: {stdout}\nstderr: {stderr}"
-    );
-
-    let artifact: RunArtifact = drift::load(&out).unwrap_or_else(|e| {
-        panic!("floor's --out artifact must load through the same drift::load the gate uses: {e:?}")
-    });
+    let output = run_floor(&out, "l3.1a-behavioral-test dev-box", "l3.1a-floor-session-deliverable");
+    // ★ THE SHARED SWEEP-PIPELINE CONTRACT ★ — EXIT-IFF / bijection / curve invariants, decoupled from whether
+    // the scaffolding sweep sustained its rate. Returns the artifact for the probe-specific checks below.
+    let artifact = floor_sweep::assert_sweep_pipeline(&output, &out, PIPELINE_RATES_GRID, N);
     let _ = std::fs::remove_file(&out);
 
+    // Probe-specific: the metric/unit identity and the D3 provenance round-trip (present even when invalid).
     assert_eq!(
         artifact.metric, SESSION_METRIC,
         "AC metric id (session-tcp-rt, not the tcp/log/ring floors)"
     );
     assert_eq!(artifact.unit, "ns", "session round-trip latency is in ns");
-    assert!(
-        artifact.valid,
-        "a run that sustained at least its lowest rate must be valid:true"
-    );
-    assert!(
-        !artifact.curve.is_empty(),
-        "a valid session run must have a non-empty curve"
-    );
-
-    let mut prev_rate = 0u64;
-    for point in &artifact.curve {
-        assert!(
-            point.offered_ops_per_sec > prev_rate,
-            "curve must be strictly ascending by offered_ops_per_sec; saw {} after {}",
-            point.offered_ops_per_sec,
-            prev_rate
-        );
-        prev_rate = point.offered_ops_per_sec;
-        assert_eq!(
-            point.n, N,
-            "each admitted point must carry exactly the requested {N} samples"
-        );
-        assert_tail_ordered(point, &format!("rate {}", point.offered_ops_per_sec));
-    }
-
-    let top_rate = artifact.curve.last().unwrap().offered_ops_per_sec;
-    assert_eq!(
-        artifact.max_throughput_ops_per_sec, top_rate,
-        "max_throughput_ops_per_sec must equal the highest sustained offered rate in the curve"
-    );
-
     assert!(
         !artifact.provenance.harness.is_empty(),
         "provenance.harness must name the harness"
@@ -266,105 +239,134 @@ fn floor_session_run_writes_a_valid_tail_ordered_ascending_curve() {
         "provenance.run must carry the --run id: {}",
         artifact.provenance.run
     );
-
-    let invalid_lines: Vec<&str> = stdout.lines().filter(|l| l.contains("RUN INVALID")).collect();
-    assert!(
-        invalid_lines
-            .iter()
-            .any(|l| kv(l, "metric") == Some(SESSION_METRIC) && l.contains("reason=Unsustainable")),
-        "the session grid's unsustainable high band must exercise the AC7 gate — floor must print at \
-         least one `RUN INVALID … reason=Unsustainable` line for session-tcp-rt; stdout:\n{stdout}"
-    );
 }
 
-/// PROVES (design §8, the machine line): every `RUN VALID` line `floor --probe session` prints agrees
-/// with the artifact it writes — same metric, same `p99_9` at the same `offered_ops_per_sec`.
+/// PROVES (AC7 physics tooth): a rate ABOVE the session wire floor's physical ceiling is reported `RUN INVALID
+/// … reason=Unsustainable`, and the whole run stays EXIT-IFF / bijection consistent with the (empty) curve it
+/// writes.
 ///
-/// ANTI-FAKE: the stdout line and the JSON artifact are two independently emitted views of one run; a
-/// `floor` that hard-codes a passing line (or computes the printed tail differently from the recorded
-/// one) diverges and fails. There must be >= 1 `RUN VALID` line; each must carry the `session-tcp-rt`
-/// metric, catching a mis-wired probe.
+/// ANTI-FAKE: [`CEILING_ANCHOR`] (1e8 framed-session round-trips/sec = 10 ns/RT) is unsustainable by PHYSICS —
+/// a loopback TCP round-trip driving a busy-spin `conclave-node` child is orders of magnitude slower — so this
+/// cannot pass by dev-box luck and cannot flake on a fast box (unlike the old `800_000` grid-top). A
+/// `floor`/engine with a broken or absent sustain gate marks the anchor VALID; being the only rate it would
+/// then write a NON-empty curve and exit zero, failing both [`floor_sweep::assert_ac7_unsustainable`] and the
+/// helper's EXIT-IFF (clause 1). The helper's bijection also rejects a run that prints the tooth for a
+/// DIFFERENT rate than it swept.
+///
+/// (This slot previously carried a hand-written `RUN VALID`↔artifact cross-check; that is now clause 2
+/// (bijection) of [`floor_sweep::assert_sweep_pipeline`], exercised by the deliverable test above.)
 #[test]
-fn floor_session_stdout_run_valid_lines_match_the_written_artifact() {
-    let out = out_path("machineline");
-    let (success, stdout, stderr) = run_floor(&out, "l3.1a-machine-line", "l3.1a-floor-session-line");
-    assert!(
-        success,
-        "floor --probe session must succeed; stdout: {stdout}\nstderr: {stderr}"
+fn floor_session_prints_an_unsustainable_tooth_above_the_wire_ceiling() {
+    let out = out_path("ac7tooth");
+    let output = run_floor_rates(
+        &out,
+        "l3.1a-ac7-tooth dev-box",
+        "l3.1a-floor-session-ac7-tooth",
+        "100000000",
     );
 
-    let artifact: RunArtifact = drift::load(&out).unwrap_or_else(|e| panic!("floor --out must load: {e:?}"));
+    // The shared pipeline contract still binds an above-ceiling sweep: EXIT-IFF, the bijection (the anchor
+    // appears exactly once, as RUN INVALID), and clause 4 (valid == !empty). It returns the artifact.
+    let artifact = floor_sweep::assert_sweep_pipeline(&output, &out, &[CEILING_ANCHOR], N);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let _ = std::fs::remove_file(&out);
 
-    let valid_lines: Vec<&str> = stdout.lines().filter(|l| l.contains("RUN VALID")).collect();
-    assert!(
-        !valid_lines.is_empty(),
-        "floor must print a `RUN VALID` line per sustained rate; stdout:\n{stdout}"
+    // The DIRECTIONAL physics claim, layered on the direction-agnostic pipeline: THIS anchor is Unsustainable.
+    floor_sweep::assert_ac7_unsustainable(
+        &stdout,
+        SESSION_METRIC,
+        CEILING_ANCHOR,
+        "1e8 framed-session TCP round-trips/sec = 10 ns/RT — impossible for a loopback round-trip driving a \
+         busy-spin conclave-node child on ANY box (measured Graviton ceiling ~50k), unsustainable independent \
+         of load",
     );
-
-    let mut cross_checked = 0usize;
-    for line in valid_lines {
-        assert_eq!(
-            kv(line, "metric"),
-            Some(SESSION_METRIC),
-            "each RUN VALID line must name session-tcp-rt: {line}"
-        );
-        let rate: u64 = kv(line, "offered_ops_per_sec")
-            .unwrap_or_else(|| panic!("RUN VALID line missing offered_ops_per_sec: {line}"))
-            .parse()
-            .unwrap_or_else(|_| panic!("offered_ops_per_sec not an integer: {line}"));
-        let p99_9: u64 = kv(line, "p99_9")
-            .unwrap_or_else(|| panic!("RUN VALID line missing p99_9: {line}"))
-            .parse()
-            .unwrap_or_else(|_| panic!("p99_9 not an integer: {line}"));
-        let point = artifact
-            .curve
-            .iter()
-            .find(|p| p.offered_ops_per_sec == rate)
-            .unwrap_or_else(|| panic!("RUN VALID rate {rate} has no matching curve point"));
-        assert_eq!(
-            point.p99_9, p99_9,
-            "the printed p99_9 at rate {rate} must equal the artifact's recorded p99_9"
-        );
-        cross_checked += 1;
-    }
+    // The above-ceiling anchor is the ONLY rate, so the curve is empty and (by the helper's EXIT-IFF, already
+    // asserted) the artifact is invalid and floor exited non-zero.
     assert!(
-        cross_checked > 0,
-        "at least one RUN VALID line must cross-check against the artifact"
+        artifact.curve.is_empty(),
+        "an above-ceiling-only sweep must write an empty curve; got {} points",
+        artifact.curve.len()
     );
 }
 
-/// PROVES (emitter↔consumer contract): the artifact `floor --probe session` writes is a well-formed,
-/// loadable candidate — invoked with no baseline it is accepted by the real `drift-gate` binary (exit
-/// zero via `NoBaseline`) precisely because it is `valid:true` and schema-conformant.
+/// PROVES (emitter↔consumer contract): the artifact `floor --probe session` writes round-trips through the real
+/// `drift-gate` under BOTH invocations `just ci` uses, run floor ONCE / gate TWICE — the NoBaseline IFF
+/// (`--candidate X` alone) and the C′ SELF-DIFF seam (`--baseline X --candidate X`). Both assert
+/// `gate.success() == artifact.valid` DETERMINISTICALLY: NoBaseline ⇒ a `valid:true` artifact passes and a
+/// `valid:false` one is `InvalidCandidate`; self-diff ⇒ identical curves make every shared-rate ratio exactly
+/// 1× ⇒ `WithinBudget` for valid / `InvalidBaseline` for invalid (checked before any ratio).
 ///
-/// ANTI-FAKE: `drift::diff(None, candidate)` returns `InvalidCandidate` (exit non-zero) for a
-/// `valid:false` candidate and errors on malformed JSON, so a `floor` that writes a `valid:false`,
-/// truncated, or schema-divergent artifact makes `drift-gate` exit non-zero and fails here.
+/// ANTI-FAKE: the self-diff is the ONLY place floor's REAL local bytes reach the intersection/ratio arithmetic
+/// (`just ci` diffs committed-vs-committed; the fixtures use fixture bytes), so a floor serialization
+/// field/unit/ordering change that still PARSES but breaks the compare is caught here, offline. A truncated/
+/// schema-divergent artifact fails to load in BOTH invocations and breaks the biconditional. (Independent of
+/// the recomposed-prior D4/D12 diff, which the committed oracle below exercises.)
 #[test]
 fn floor_session_output_is_a_loadable_candidate_the_drift_gate_accepts() {
     let out = out_path("diffable");
-    let (success, stdout, stderr) = run_floor(&out, "l3.1a-diffable", "l3.1a-floor-session-diffable");
-    assert!(
-        success,
-        "floor --probe session must succeed; stdout: {stdout}\nstderr: {stderr}"
-    );
+    let output = run_floor(&out, "l3.1a-diffable", "l3.1a-floor-session-diffable");
 
-    let gate = Command::new(env!("CARGO_BIN_EXE_drift-gate"))
+    // Sweep-half through the shared contract; then the drift-gate BICONDITIONAL (accept ⇔ valid) — DECOUPLED
+    // from sweep-sustain, proving the emitter↔consumer wiring in whichever direction the loaded box produced.
+    // (The "valid→accept" direction is also proven non-flakily by `committed_session_baseline_...` feeding a
+    // known-valid committed artifact to drift-gate.)
+    let artifact = floor_sweep::assert_sweep_pipeline(&output, &out, PIPELINE_RATES_GRID, N);
+
+    // TWO gate invocations on the ONE artifact, floor run once (the architect's ruling — each pins a different
+    // contract, together ~ms). BOTH assert the biconditional `gate.success() == artifact.valid`, deterministic
+    // on any box/load; under the 16-spinner harness the INVALID branch of each fires live on clipped runs.
+    //
+    // (1) NoBaseline IFF — `--candidate` alone: valid ⇒ NoBaseline (a legitimate pass, exit 0); invalid ⇒
+    //     InvalidCandidate (exit non-zero). No baseline ⇒ no ratio ⇒ no tail/sustain coupling.
+    let nobaseline = Command::new(env!("CARGO_BIN_EXE_drift-gate"))
         .args(["--candidate", out.to_str().unwrap()])
         .output()
         .expect("drift-gate binary must be invocable");
-    let _ = std::fs::remove_file(&out);
-
-    let printed = format!(
+    let nb_printed = format!(
         "{}{}",
-        String::from_utf8_lossy(&gate.stdout),
-        String::from_utf8_lossy(&gate.stderr)
+        String::from_utf8_lossy(&nobaseline.stdout),
+        String::from_utf8_lossy(&nobaseline.stderr)
     );
-    assert!(
-        gate.status.success(),
-        "the artifact floor --probe session writes must be accepted by drift-gate as a valid, \
-         well-formed candidate; a valid:false or malformed artifact would be rejected. printed: {printed}"
+    assert_eq!(
+        nobaseline.status.success(),
+        artifact.valid,
+        "emitter↔consumer (NoBaseline IFF): drift-gate's verdict must EQUAL the candidate's validity — a \
+         valid:true artifact is NoBaseline (exit 0), a valid:false one InvalidCandidate (exit non-zero). floor \
+         wrote valid={}, gate exited success={}. printed: {nb_printed}",
+        artifact.valid,
+        nobaseline.status.success()
+    );
+
+    // (2) ★ C′ SELF-DIFF SEAM ★ — `--baseline X --candidate X`: floor's REAL bytes reach the ratio arithmetic
+    //     (reached NOWHERE else — `just ci` diffs committed-vs-committed, the fixtures use fixture bytes). valid
+    //     ⇒ identical curves ⇒ every shared-rate ratio and the throughput ratio exactly 1× ⇒ WithinBudget (exit
+    //     0); invalid ⇒ InvalidBaseline (exit non-zero, checked BEFORE any ratio — the artifact is the baseline
+    //     too). Catches a floor serialization field/unit/ordering change that still parses but would otherwise
+    //     first surface on the paid D10 rig — offline, for one line.
+    let selfdiff = Command::new(env!("CARGO_BIN_EXE_drift-gate"))
+        .args([
+            "--baseline",
+            out.to_str().unwrap(),
+            "--candidate",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("drift-gate binary must be invocable");
+    let _ = std::fs::remove_file(&out);
+    let sd_printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&selfdiff.stdout),
+        String::from_utf8_lossy(&selfdiff.stderr)
+    );
+    assert_eq!(
+        selfdiff.status.success(),
+        artifact.valid,
+        "emitter↔consumer (self-diff seam): drift-gate's verdict must EQUAL the candidate's validity — a \
+         valid:true artifact self-diffs to WithinBudget (all ratios 1×, exit 0), a valid:false one to \
+         InvalidBaseline (exit non-zero) before any ratio. floor wrote valid={}, gate exited success={}. \
+         printed: {sd_printed}",
+        artifact.valid,
+        selfdiff.status.success()
     );
 }
 
@@ -564,8 +566,9 @@ fn floor_session_sweeps_the_committed_grid_unchanged_when_rates_is_absent() {
     // The exit code is deliberately IGNORED: under load the committed grid's lowest rate (10k) may not
     // sustain, making the run non-zero — the harness being honest, not a defect, and precisely the timing
     // dependence this lock exists to avoid. The GRID is the observable.
-    let (_success, stdout, _stderr) =
-        run_floor_over(&out, "l3.1a-committed-grid", "l3.1a-session-committed-grid", None);
+    // The exit code is deliberately IGNORED (the GRID is the observable) — so we only read stdout off the Output.
+    let output = run_floor_over(&out, "l3.1a-committed-grid", "l3.1a-session-committed-grid", None);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let _ = std::fs::remove_file(&out);
 
     assert_eq!(
