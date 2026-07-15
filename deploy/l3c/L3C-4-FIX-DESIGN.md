@@ -158,6 +158,61 @@ REJECTED: memory bump (band-aid, wrong direction under rule 4), external jsonl p
   (4) rebuild image, re-smoke with the 4 new verdicts, then the matrix.
 - The FF5 GOOD news is preserved as-is (disclosed, not gated): claim13 refutation, claim14 honesty, B′ validation, 38 passes.
 
+## ★ RATIFIED #2/#3 VALUES (aeron-distributed-architect, final, operator-directed 2026-07-15) ★
+Implement VERBATIM; the ceiling-preflight oracle + M4 + the drift gate re-earn everything at re-smoke.
+FLAG RESOLVED: CADENCE cells never sweep (`--duration`, no `--rates`) — untouched except demand. RING cells DO
+sweep (in-process) but have NO smoke transcript (not in SMOKE_CELLS) — so a `1000` insurance anchor is added
+(rule 8: don't trust the unbacked "ring sustains" inference).
+
+### matrix.json — every cell that changes (anything not listed is UNCHANGED):
+| cell | rates (exact) | demand_mc | note |
+|---|---|---|---|
+| gvisor-cpu05-tcp | `500,1000,2000,5000` | 1000 | ladder ≤ C/2 of C≈3947 (500/1000/2000); 5000 = the one above-ceiling record anchor |
+| gvisor-cpu05-tcp-pod2pod | `500,1000,2000,5000` | 1000 | same values as tcp for cross-geometry comparability (all ≤ C/2 of C≈4642) |
+| gvisor-cpu05-session2pod-spin | `100,250,5000` | 1000 | C≈558: 250 ≤ C/2≈279; 100 = variance floor (S0.4 5.35× spread); 500 REJECTED (0.9×C, N=1; B′'s 500 is BACKOFF-only) |
+| gvisor-cpu05-ring | `1000,5000,10000,50000,100000` | 1000 | global grid + the 1000 insurance anchor (no transcript, rule 8) |
+| runc-cpu05-ring | `1000,5000,10000,50000,100000` | 1000 | symmetric 1000 comparand |
+| runc-cpu05-tcp | `500,1000,2000,5000,10000,50000,100000` | 1000 | ADD-only low anchors — else ZERO shared valid rates with gVisor's {500,1000,2000} (the quota'd cross-runtime tail comparison, hypothesis b, would not exist) |
+| runc-cpu05-tcp-pod2pod | `500,1000,2000,5000,10000,50000,100000` | 1000 | same pairing argument |
+| runc-cpu05-session2pod-spin | `250,5000,10000,50000,100000` | 1000 | ONE shared valid rate (250) with the gVisor spin sibling; 100 on runc REJECTED (500 s/run for redundancy) |
+| gvisor-cpumax-cadence-spin | (no rates) | **1750** | measured 1722 + M4 headroom (tolerates re-measure ≤2187); Burstable request → 1750m, single-pod schedulable |
+| gvisor-cpu05-cadence-spin | (no rates) | **1750** | class property (M4 key = runtime\|probe\|geometry, idle-blind); legality yes ⇒ 1750 ≥ 1.5×500 ✓ |
+| gvisor-cpu05-cadence-backoff | (no rates) | **1750** | see backoff note |
+| gvisor-cpu1-cadence-backoff | (no rates) | **1750** | see backoff note |
+| gvisor-cpu3-cadence-spin | — | — | **DROP the cell** (Q3) |
+runc cadence cells ALL stay 1000 (measured 932; M4 1000 ≥ 0.8×932 ✓; runc-cpu3 legality 1000 ≤ ½×3000 ✓). KEEP
+runc-cpu3-cadence-spin (satisfies the oracle's cpu==3 headroom-tier assertion — no oracle change there).
+
+### ★ BACKOFF-DEMAND NOTE (record) ★: a backoff cell's TRUE demand is D13's open question, NOT 1750 — but
+`demand_millicores` is read ONLY by (a) M4's class comparison (key omits idle ⇒ compared vs the spin-measured
+1722; 1000 would REFUSE the matrix: 1000 < 0.8×1722) and (b) the oracle's derived-demand equality. It feeds NO
+legality rule (`backoff ⇒ open`, no demand clause) and NO cpu_request (Guaranteed). So 1750 is the class's
+conservative upper bound, INERT to the cells' own hypothesis. The honest long-term fix — an idle-aware M4 key —
+is a RUNNER change OUTSIDE this slice: record as a candidate refinement (DEBT), do not do it now.
+
+### CEILING-PREFLIGHT ORACLE (the M4 mirror, rule 7): the SMOKE records each quota'd class's measured ceiling C
+into the receipt; `require_preflight` REFUSES unless `2 × min(rates) ≤ C` (integer-exact) for every quota'd cell
+whose (runtime,probe,geometry,quota) class has a measured ceiling. Classes without one are SKIPPED (like M4) —
+incl. backoff-session (it sustained through 50000, no ceiling). Checks: tcp 1000≤3947 ✓, p2p 1000≤4642 ✓,
+session-spin 200≤558 ✓. Do NOT gate on the above-ceiling anchor's existence (that's design; optional static tooth
+in l3c_matrix_manifest: assert each gvisor-cpu05 sweep cell's max(rates) ≥ 5000).
+
+### ORACLE CHANGE (rule 7): `l3c_matrix_manifest.rs` demand derivation becomes RUNTIME-AWARE —
+`("gvisor","cadence",_) ⇒ 1750`, all other classes unchanged; the gvisor-cpu3 drop recorded in the docstring
+(M20-style) + the disclosed gap ("does quota ATTACHMENT alone cost under gVisor when not binding?" — unanswerable
+at 2× on a 4-vCPU node; needs quota ≥3500m). The smoke's generalized low-anchor verdict covers every quota'd
+SMOKE cell incl. the re-anchored tcp cells + session-spin at 100.
+
+### CLAIM-REGISTER ROWS (rule 1 — append to the register at the top):
+| # | claim | type | evidence |
+|---|---|---|---|
+| 11 | gVisor cpu05 ceilings tcp 3947 / p2p 4642 / session-spin 558 | world-fact | the three `*.failed.log` RUN INVALID achieved figures, smoke f3f2e98 |
+| 12 | gVisor cadence pod-slice demand 1722 mc | world-fact | `measured-demands.jsonl`, smoke f3f2e98 |
+| 13 | anchors ≤ C/2 survive cross-box ceiling variance | inference | anchor/C ≤ 0.5; refused only if a box C′ < 2×anchor (>2× ceiling collapse); UNVERIFIED vs multi-box until the N=3 matrix; the ceiling-preflight tooth re-checks every smoke |
+| 14 | cpu05 ring sustains the global grid | inference | rate-independent pacer demand, ≤10 µs/op pessimistic ⇒ ceiling ≥50k; NO transcript ⇒ the 1000 insurance anchor bounds the downside |
+| 15 | 1750 on backoff cells is inert to their D13 hypothesis | inference | feeds M4 (idle-blind key) + oracle equality only; no legality clause, no cpu_request (backoff-demand note) |
+| 16 | gvisor-cpu3 unschedulable at 2× margin | **UNVERIFIED** | needs a `kubectl describe node` allocatable transcript at re-smoke (rule 8) |
+
 ## Traceability
 D16 (containerized characterization) · D13 (idle: the ceilings/anchors are the parked-vs-spin evidence) · D17 (the
 above-ceiling shed record) · D9 (runtime-aware demand) · D11 (unprivileged; readOnly hostPath) · D14 (self-sizing request

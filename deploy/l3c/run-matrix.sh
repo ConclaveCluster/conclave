@@ -728,6 +728,15 @@ require_preflight() {
         if [ "$measured" = "none" ]; then
             continue
         fi
+        # ★ FAIL-CLOSED on a MALFORMED receipt value (NOTE-1) ★ — a present-but-non-integer `measured` (a
+        # float / string / `null` from a corrupted receipt) would COERCE TO 0 inside `$((measured * 4))` and
+        # silently ADMIT an under-declared cell (fail-OPEN — the `[ "null" -gt 0 ]` class smoke.sh:16 warns of).
+        # A demand we cannot read as a positive integer is not evidence; REFUSE. (`… || probe_die` handles the
+        # grep exit under `set -e` — no `2>/dev/null`, the STDERR is never silenced.)
+        printf '%s' "$measured" | grep -qE '^[1-9][0-9]*$' || probe_die "M4 / FIND-2-8: the preflight receipt's
+  measured demand for class \`$class\` is \`$measured\`, not a positive integer. A malformed receipt value must
+  fail CLOSED — never coerce to a bash integer error that admits an under-declared cell. Re-run the smoke to
+  regenerate $PREFLIGHT."
         if [ "$((declared * 5))" -lt "$((measured * 4))" ]; then
             probe_die "M4 / FIND-2-8: cell \`$cell_name\` declares demand ${declared} mc, but its
   (runtime,probe,geometry) class \`$class\` MEASURED ${measured} mc in the smoke — MORE than 20% higher. The
@@ -735,6 +744,47 @@ require_preflight() {
   omits), so this cell's D9 legality proof (\`no ⇒ demand ≤ 0.5×quota\`, \`yes ⇒ demand ≥ 1.5×quota\`) is
   computed from a fiction. Re-derive \`demand_millicores\` for this class from the MEASURED value in
   $PREFLIGHT and re-ratify the matrix — do NOT route around it."
+        fi
+    done < <(jq -c '.cells[]' "$MATRIX")
+
+    # ★ CEILING-PREFLIGHT TOOTH (bucket 2, rule 7 — the M4 MIRROR) ★ — RATES ARE BOUND TO A MEASURED CEILING.
+    # The smoke measured each quota'd class's SUSTAINABLE throughput C (its (runtime,probe,geometry,quota)
+    # ceiling — e.g. gVisor cpu=0.5 tcp topped at 3947 ops/s, session-spin at 558). A ratified per-cell grid
+    # whose LOWEST anchor sits above ½C is a grid the class cannot sustain: every offered rate goes RUN
+    # INVALID, the curve is EMPTY, and the cell measures NOTHING (the M2 defect this bucket exists to kill).
+    # REFUSE unless `2 × min(rates) ≤ C`, integer-exact (the M4 form). Classes the smoke recorded NO ceiling
+    # for — cpu:max (unquota'd, no class here) and backoff-session (it sustained through 50000) — are SKIPPED,
+    # exactly like M4's `none`.
+    local cpu rates min ceiling qclass
+    while IFS= read -r cell_json; do
+        cpu=$(field "$cell_json" cpu)
+        [ "$cpu" = "max" ] && continue # unquota'd — no ceiling class, and 500k is its D10-ruler overlap
+        runtime=$(field "$cell_json" runtime)
+        probe=$(field "$cell_json" probe)
+        geometry=$(field "$cell_json" geometry)
+        cell_name=$(field "$cell_json" cell)
+        rates=$(cell_rates "$cell_json")
+        qclass="${runtime}|${probe}|${geometry}|${cpu}"
+        ceiling=$(jq -r --arg c "$qclass" '.measured_ceiling[$c] // "none"' "$PREFLIGHT")
+        # Only classes the smoke MEASURED a ceiling for are gated (cadence sweeps no rate ⇒ no ceiling class;
+        # backoff-session sustained the grid ⇒ no ceiling). The rest have no comparand — SKIP, like M4.
+        [ "$ceiling" = "none" ] && continue
+        # ★ FAIL-CLOSED on a MALFORMED receipt value (NOTE-1) ★ — same hazard as the M4 tooth above: a
+        # present-but-non-integer `ceiling` (a float / string / `null` from a corrupted receipt) would make
+        # `[ "$((min * 2))" -gt "$ceiling" ]` a bash integer error ⇒ the `if` evaluates FALSE ⇒ the cell is
+        # ADMITTED (fail-OPEN). A ceiling we cannot read as a positive integer is not a ceiling; REFUSE.
+        printf '%s' "$ceiling" | grep -qE '^[1-9][0-9]*$' || probe_die "CEILING / bucket-2: the preflight
+  receipt's measured ceiling for class \`$qclass\` is \`$ceiling\`, not a positive integer. A malformed receipt
+  value must fail CLOSED — never coerce to a bash integer error that admits a below-ceiling-unsustainable grid.
+  Re-run the smoke to regenerate $PREFLIGHT."
+        min=$(printf '%s' "$rates" | tr ',' '\n' | sort -n | head -1)
+        if [ "$((min * 2))" -gt "$ceiling" ]; then
+            probe_die "CEILING / bucket-2: cell \`$cell_name\` sweeps a grid whose LOWEST anchor is ${min} ops/s,
+  but its class \`$qclass\` MEASURED a sustainable ceiling of only ${ceiling} ops/s in the smoke — so
+  2×${min} > ${ceiling}, i.e. the lowest anchor is above ½ the class ceiling. Under that quota every offered
+  rate goes RUN INVALID, the curve is EMPTY, and the cell measures nothing (the M2 defect). Re-anchor
+  \`rates\` for this class at or below ½ the MEASURED ceiling in $PREFLIGHT and re-ratify — do NOT route
+  around it."
         fi
     done < <(jq -c '.cells[]' "$MATRIX")
 

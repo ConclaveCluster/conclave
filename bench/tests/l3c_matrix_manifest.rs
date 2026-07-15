@@ -377,12 +377,25 @@ fn the_ratified_matrix_satisfies_every_parameter_the_design_ratified() {
         // `round_trip()`**, so a sweep probe wants ~1 core; `log` additionally spawns the node duty loop
         // (2 cores); a SINGLE-POD session cell holds the busy-spinning driver AND the node duty loop in one
         // cgroup (2 cores), while a TWO-POD session cell's measured pod holds only the node (1 core).
-        let derived_demand = match (cell.probe.as_str(), cell.geometry.as_str()) {
-            ("log", _) => 2000,
-            ("session", "single-pod") => 2000,
-            ("session", "two-pod") => 1000,
-            ("ring" | "framed" | "tcp" | "cadence" | "tcp-pod2pod", _) => 1000,
-            (probe, _) => panic!(
+        // ★ BUCKET 3 (D9 RUNTIME-AWARE, L3C-4) ★ The derivation key is `(runtime, probe, geometry)`: gVisor's
+        // SENTRY runs on the POD SLICE, so a gVisor CADENCE cell's real pod-slice demand carries the sentry tax
+        // D9's single-thread model OMITS. The smoke MEASURED 1722 mc for the gVisor cadence class (runc 932),
+        // ratified to 1750 (M4 headroom — tolerates a re-measure up to 2187). Only the cadence class was
+        // measured, so every OTHER gVisor probe stays at the runc-derived demand (M4 skips the unmeasured
+        // classes — direction-safe, since an under-declared demand only endangers `no`-with-quota cells). This
+        // is the CONSEQUENCE that makes `gvisor-cpu3-cadence-spin` illegal (2×1750 > 3000) — see the drop test.
+        //
+        // ★ THE RATIO ★ A gVisor cadence cell left at 1000 mc FAILS this equality (1000 ≠ 1750) — and that is
+        // the rule-7 bind that makes the M4 preflight refusal REAL: the smoke measured 1722 mc, and
+        // `require_preflight` refuses the matrix when a declared demand is <0.8× the measured one (1000 <
+        // 0.8×1722). Binding the ORACLE to 1750 here means the offline test and the venue tooth agree.
+        let derived_demand = match (cell.runtime.as_str(), cell.probe.as_str(), cell.geometry.as_str()) {
+            ("gvisor", "cadence", _) => 1750,
+            (_, "log", _) => 2000,
+            (_, "session", "single-pod") => 2000,
+            (_, "session", "two-pod") => 1000,
+            (_, "ring" | "framed" | "tcp" | "cadence" | "tcp-pod2pod", _) => 1000,
+            (_, probe, _) => panic!(
                 "{name}: unknown probe {probe:?}. A cell's CPU demand must be DERIVED FROM THE CODE and \
                  written into the design (D9) before the cell can pre-register anything — a demand nobody \
                  derived is a demand somebody guessed, and the pre-registration it justifies is not physics."
@@ -588,9 +601,24 @@ fn rendered_manifests_for(dir: &Path, key: &str) -> String {
 ///
 /// ANTI-FAKE: it also asserts the two CONVERSES — (1) the `500000` anchor (present ONLY in a per-cell grid;
 /// the global default stops at 100000) NEVER reaches a quota'd cell (`500000` under a ≤1.0-CPU quota is
-/// Unsustainable by construction — the M2 defect that produced the low grid); and (2) B′ — a SUB-FLOOR anchor
-/// (`500`, the parked-node insurance; or `250` via the escape hatch) reaches ONLY a backoff/`open` cell. Both
-/// would come back as an empty curve on the paid cluster; here they fail offline.
+/// Unsustainable by construction — the M2 defect that produced the low grid); and (2) a SUB-FLOOR anchor
+/// (below the `5000` campaign floor) reaches ONLY a `backoff`/`open` cell (B′ parked-node insurance) OR a
+/// QUOTA'D cell (`cpu != "max"`). Both would otherwise come back as an empty curve on the paid cluster; here
+/// they fail offline.
+///
+/// ★ RULE 1b — WHY THE SUB-FLOOR GUARD WAS RELAXED (L3C-4 BUCKET 2, operator-approved). ★
+///  * (a) ORIGINAL premise: "a sub-floor anchor is the D13 parked-node insurance, `backoff`/`open` ONLY — a
+///    spin/none cell has no parked node, so a rate below the campaign floor there is nonsense."
+///  * (b) What CHANGED: BUCKET 2's MEASUREMENT invalidated that premise for QUOTA'D cells. A tight quota plus
+///    the gVisor netstack can push a cell's sustainable ceiling BELOW the campaign floor (gVisor cpu=0.5
+///    session C≈558; tcp C≈3947), so its low anchors are the ONLY sustainable rates — not a fake.
+///  * (c) The NEW, TIGHTER binding: the low-anchor domain is now bound harder than this guard ever bound it —
+///    by the CEILING-PREFLIGHT TOOTH (`2×min(rates) ≤ C` vs the smoke-measured ceiling —
+///    `the_ceiling_preflight_tooth_…` + the offline `every_ratified_gvisor_cpu05_lowest_anchor_…`) and by the
+///    exact-rates table (`the_bucket2_bucket3_ratified_rates_…`), which together pin every quota'd sweep
+///    cell's anchors to the DESIGN and to the MEASURED ceilings.
+///  * (d) The `cpu: max` restriction STAYS: an unquota'd spin/none cell has a high ceiling, so a sub-floor
+///    anchor there is still nonsense and is still refused.
 #[test]
 fn the_runner_renders_each_cells_ratified_per_cell_rates_into_its_floor_command() {
     let manifest = manifest();
@@ -642,17 +670,22 @@ fn the_runner_renders_each_cells_ratified_per_cell_rates_into_its_floor_command(
                 cell.cell
             );
         }
-        // ANTI-FAKE (B′): a SUB-CAMPAIGN-FLOOR anchor (500; or 250 via the smoke's escape hatch) is the D13
-        // PARKED-NODE insurance and may ride ONLY a backoff/`open` cell — a spin/none cell has no parked node,
-        // so a rate below the campaign floor (5000) there is nonsense, and its only effect would be a slow low
-        // point that inflates the matrix cost for nothing. Mirrors the `500000`-only-on-cpu:max guard above.
+        // ANTI-FAKE (B′ + BUCKET 2): a SUB-CAMPAIGN-FLOOR anchor (< 5000) is legitimate in exactly two cases —
+        // (i) a `backoff`/`open` cell, where it is the D13 PARKED-NODE insurance, and (ii) a QUOTA'D cell
+        // (`cpu != "max"`), where a tight quota can push the sustainable ceiling BELOW the campaign floor
+        // (gVisor cpu=0.5 session C≈558), making the low anchors the ONLY sustainable rates (BUCKET 2). On a
+        // cpu:max spin/none cell it is still nonsense (high ceiling ⇒ a low point just inflates cost), so the
+        // cpu:max restriction stays — see the rule-1b record in this test's docstring. The `2×min ≤ C`
+        // relationship is bound by the ceiling-preflight tooth, not here.
         for rate in expected.split(',').filter_map(|r| r.trim().parse::<u64>().ok()) {
             if rate < 5000 {
                 assert!(
-                    cell.idle == "backoff" || cell.expect_throttle == "open",
-                    "cell `{}` renders the sub-floor anchor {rate} but is neither `backoff` nor `open` — a rate \
-                     below the campaign floor (5000) is the parked-node insurance (B′), derived from \
-                     `Backoff` park_max + timer slack + netstack allowance, and belongs ONLY on a backoff cell",
+                    cell.idle == "backoff" || cell.expect_throttle == "open" || cell.cpu != "max",
+                    "cell `{}` renders the sub-floor anchor {rate} but is an UNQUOTA'D (`cpu: max`) spin/none \
+                     cell — a rate below the campaign floor (5000) belongs on a `backoff`/`open` cell (B′ \
+                     parked-node insurance) or a QUOTA'D cell (whose ceiling a tight quota can push below the \
+                     floor, BUCKET 2). On an unquota'd high-ceiling cell it is nonsense — a slow low point that \
+                     inflates the matrix cost for nothing.",
                     cell.cell
                 );
             }
@@ -660,4 +693,200 @@ fn the_runner_renders_each_cells_ratified_per_cell_rates_into_its_floor_command(
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ─── BUCKET 2 / BUCKET 3 (L3C-4) — the smoke-calibrated anchors, the runtime-aware demand, the drop ────
+
+/// The RATIFIED per-cell rate grids (L3C-4-FIX-DESIGN "★ RATIFIED #2/#3 VALUES ★" table). Every entry is a
+/// rule-7 ratified parameter: the smoke MEASURED the gVisor cpu=0.5 ceilings and the operator ratified these
+/// anchors from them, so matrix.json must carry them EXACTLY — not a free grid the runner happens to echo.
+const RATIFIED_RATES: &[(&str, &str)] = &[
+    ("gvisor-cpu05-tcp", "500,1000,2000,5000"),
+    ("gvisor-cpu05-tcp-pod2pod", "500,1000,2000,5000"),
+    ("gvisor-cpu05-session2pod-spin", "100,250,5000"),
+    ("gvisor-cpu05-ring", "1000,5000,10000,50000,100000"),
+    ("runc-cpu05-ring", "1000,5000,10000,50000,100000"),
+    ("runc-cpu05-tcp", "500,1000,2000,5000,10000,50000,100000"),
+    ("runc-cpu05-tcp-pod2pod", "500,1000,2000,5000,10000,50000,100000"),
+    ("runc-cpu05-session2pod-spin", "250,5000,10000,50000,100000"),
+];
+
+/// The gVisor cpu=0.5 class ceilings the SMOKE MEASURED (claim 11: the three `*.failed.log` RUN INVALID
+/// achieved figures, smoke f3f2e98). The offline mirror of `require_preflight`'s ceiling tooth checks the
+/// ratified anchors against THESE.
+const GVISOR_CPU05_CEILINGS: &[(&str, u64)] = &[
+    ("gvisor-cpu05-tcp", 3947),
+    ("gvisor-cpu05-tcp-pod2pod", 4642),
+    ("gvisor-cpu05-session2pod-spin", 558),
+];
+
+/// The campaign's offered-rate floor (below it a rate is a below-ceiling sustainability anchor or B′ parked
+/// insurance, never a mainline point). Mirrors the `5000` the render guard uses.
+const CAMPAIGN_FLOOR: u64 = 5000;
+
+/// Parse a `rates` CSV into ascending `u64`s (panics on a malformed grid — a ratified grid must be numbers).
+fn parse_rates(name: &str, csv: &str) -> Vec<u64> {
+    csv.split(',')
+        .map(|r| {
+            r.trim()
+                .parse::<u64>()
+                .unwrap_or_else(|e| panic!("{name}: rate {r:?} is not a u64: {e}"))
+        })
+        .collect()
+}
+
+/// The cells whose `rates` I look up by name.
+fn cells_by_name(m: &Manifest) -> BTreeMap<&str, &Cell> {
+    m.cells.iter().map(|c| (c.cell.as_str(), c)).collect()
+}
+
+/// PROVES the BUCKET 2/3 anchors in matrix.json EXACTLY equal the ratified design table (rule 7). A
+/// smoke-calibrated anchor is a ratified parameter; a matrix that drifts from the table is a plan the code no
+/// longer implements.
+///
+/// ★ THE RATIO ★ A single wrong rate (a dropped `500`, a `250` that became `500`) turns this RED. This binds
+/// the DESIGN's numbers to the artifact — the existing render test only proves matrix.json agrees with the
+/// runner, which is a mirror if nothing checks matrix.json against the design.
+#[test]
+fn the_bucket2_bucket3_ratified_rates_equal_the_design_table() {
+    let m = manifest();
+    let by_name = cells_by_name(&m);
+    for (name, rates) in RATIFIED_RATES {
+        let cell = by_name
+            .get(name)
+            .unwrap_or_else(|| panic!("the ratified cell `{name}` is missing from matrix.json"));
+        assert_eq!(
+            cell.rates.as_deref(),
+            Some(*rates),
+            "cell `{name}`: rates must EXACTLY match the L3C-4 ratified table (`{rates}`). The smoke-calibrated \
+             anchors are a rule-7 ratified parameter (the operator ratified them from the measured ceilings), \
+             not a grid the runner may carry freely."
+        );
+    }
+}
+
+/// PROVES every gVisor cpu=0.5 SWEEP cell carries the one above-ceiling RECORD anchor (`max(rates) ≥ 5000`) —
+/// the design's disclosed anchor whose achieved throughput IS the measured ceiling (the D4 throughput half +
+/// the D17 shed record).
+///
+/// ★ THE RATIO ★ A gVisor cpu=0.5 sweep cell whose grid tops out below 5000 has NO above-ceiling anchor, so
+/// the campaign records no ceiling for it ⇒ RED.
+#[test]
+fn every_gvisor_cpu05_sweep_cell_carries_the_above_ceiling_record_anchor() {
+    let m = manifest();
+    for c in &m.cells {
+        if c.runtime == "gvisor" && c.cpu == "0.5" && c.probe != "cadence" {
+            let rates = c.rates.as_deref().unwrap_or_else(|| {
+                panic!(
+                    "gVisor cpu=0.5 sweep cell `{}` must carry a ratified per-cell grid",
+                    c.cell
+                )
+            });
+            let max = *parse_rates(&c.cell, rates).iter().max().expect("a grid is non-empty");
+            assert!(
+                max >= CAMPAIGN_FLOOR,
+                "cell `{}`: max(rates)={max} < {CAMPAIGN_FLOOR} — every gVisor cpu=0.5 sweep cell must carry \
+                 the ONE above-ceiling record anchor (≥{CAMPAIGN_FLOOR}), whose achieved throughput IS the \
+                 measured ceiling (D4 throughput + the D17 shed record).",
+                c.cell
+            );
+        }
+    }
+}
+
+/// PROVES (the OFFLINE ceiling tooth, rule 3b) each ratified gVisor cpu=0.5 anchor sits at or below HALF its
+/// class's SMOKE-MEASURED ceiling: `2 × min(rates) ≤ C`. This is the SAME inequality `require_preflight` will
+/// enforce at re-smoke, checked here offline against the measured ceilings (claim 11) — so a boundary anchor
+/// that would flake on the paid cluster fails here first.
+///
+/// ★ THE RATIO ★ If a ratified low anchor exceeded C/2 (e.g. session-spin's min at 500 > 558/2=279), the box's
+/// N=1 ceiling variance would make it Unsustainable and the curve would come back empty ⇒ RED. This is why
+/// the design rejected 500 for the spin cell and chose 100/250.
+#[test]
+fn every_ratified_gvisor_cpu05_lowest_anchor_stays_at_or_below_half_the_measured_ceiling() {
+    let m = manifest();
+    let by_name = cells_by_name(&m);
+    for (name, ceiling) in GVISOR_CPU05_CEILINGS {
+        let cell = by_name
+            .get(name)
+            .unwrap_or_else(|| panic!("the ceiling-bound cell `{name}` is missing from matrix.json"));
+        let rates = cell
+            .rates
+            .as_deref()
+            .unwrap_or_else(|| panic!("cell `{name}` must carry its ratified grid for the ceiling check"));
+        let min = *parse_rates(name, rates).iter().min().expect("a grid is non-empty");
+        assert!(
+            2 * min <= *ceiling,
+            "cell `{name}`: 2 × min(rates) = {} exceeds the smoke-measured ceiling C = {ceiling}. The lowest \
+             anchor sits above C/2, so under N=1 cross-box ceiling variance it will go Unsustainable and the \
+             curve comes back EMPTY — `require_preflight` will REFUSE it at re-smoke. Ratified anchors are \
+             capped at C/2 for exactly this reason.",
+            2 * min
+        );
+    }
+}
+
+/// PROVES the BUCKET 3 consequence: `gvisor-cpu3-cadence-spin` is DROPPED, and `runc-cpu3-cadence-spin`
+/// REMAINS to carry the cpu=3 headroom tier.
+///
+/// With the runtime-aware demand (1750 mc), the gVisor cpu=3 cadence cell is ILLEGAL — `no ⇒ demand ≤
+/// 0.5×quota` gives 2×1750 = 3500 > 3000, unschedulable at the 2× margin on a 4-vCPU node (the disclosed gap:
+/// "does quota ATTACHMENT alone cost under gVisor when not binding?" — unanswerable here, needs quota ≥3500m).
+/// The runc cadence cells stay at 1000 mc (measured 932), so the runc cpu=3 cell is legal and KEEPS the tier.
+///
+/// ★ THE RATIO ★ If the gVisor cell were left in, the runtime-aware demand (1750) would make the existing D9
+/// `no`-legality assertion refuse it (3500 > 3000) — this test makes the DROP a positive requirement so the
+/// cell cannot be re-added, and confirms the cpu=3 tier still stands on the runc cell alone.
+#[test]
+fn the_gvisor_cpu3_cadence_cell_is_dropped_and_the_runc_cpu3_tier_remains() {
+    let m = manifest();
+    assert!(
+        !m.cells.iter().any(|c| c.cell == "gvisor-cpu3-cadence-spin"),
+        "gvisor-cpu3-cadence-spin must be DROPPED (BUCKET 3): with the runtime-aware demand of 1750 mc, \
+         2×1750 = 3500 > 3000 = its cpu=3 quota, so `no ⇒ demand ≤ 0.5×quota` is violated and the cell is \
+         illegal. Do NOT soften the 2× rule to keep it (rule 1b) — the covariate is a disclosed gap."
+    );
+    assert!(
+        m.cells.iter().any(|c| c.cell == "runc-cpu3-cadence-spin"),
+        "runc-cpu3-cadence-spin must REMAIN: runc cadence stays 1000 mc (measured 932; 2×1000 ≤ 3000 ✓), so \
+         it is legal and carries the cpu=3 HEADROOM TIER after the gVisor cpu=3 drop."
+    );
+    assert!(
+        m.cells.iter().any(|c| c.cpu == "3"),
+        "the cpu=3 headroom tier must SURVIVE the gVisor drop — runc-cpu3-cadence-spin carries it, so the \
+         existing `any(cpu==3)` tier assertion is still satisfied by the runc cell alone."
+    );
+}
+
+/// PROVES the CEILING-PREFLIGHT tooth (BUCKET 2, the M4 mirror / rule 7) is wired and correct OFFLINE: the
+/// REAL `require_preflight` REFUSES a quota'd cell whose `2 × min(rates)` exceeds its class's smoke-measured
+/// ceiling C and ACCEPTS one at or below it. Executes the self-checking `ceiling-preflight.sh`, which SOURCES
+/// the real `require_preflight` from `run-matrix.sh` and drives it with a synthetic receipt + matrix — rule 3
+/// (the real function on real bytes, not a re-implemented mirror), the pattern of `l3c_smoke_windowed_field`.
+///
+/// ★ THE RATIO ★ A regression that drops the ceiling tooth, or changes the receipt field (`measured_ceiling`)
+/// or the class key (`runtime|probe|geometry|cpu`) so the lookup silently misses, makes the REFUSE arm ACCEPT
+/// ⇒ the script exits non-zero ⇒ this test goes RED. The offline mirror above binds the COMMITTED anchors to
+/// the KNOWN ceilings; this binds the RUNTIME tooth to WHATEVER ceiling the next smoke measures.
+#[test]
+fn the_ceiling_preflight_tooth_refuses_a_lowest_anchor_above_half_the_measured_ceiling() {
+    let script = deploy_dir().join("tests/ceiling-preflight.sh");
+    let output = Command::new("bash")
+        .arg(&script)
+        .output()
+        .expect("bash must be invocable to run the ceiling-preflight proof");
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "the ceiling-preflight tooth proof ({}) must exit 0. It SOURCES the real `require_preflight` and \
+         proves the CEILING tooth REFUSES a cell whose `2 × min(rates)` exceeds its class's smoke-measured \
+         ceiling and ACCEPTS one at or below it. A non-zero exit means the tooth regressed, or the receipt \
+         schema (`measured_ceiling`, keyed `runtime|probe|geometry|cpu`) drifted so the lookup misses and a \
+         below-ceiling-unsustainable grid would sail onto the paid cluster and come back EMPTY.\n{printed}",
+        script.display()
+    );
 }

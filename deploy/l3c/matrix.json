@@ -79,7 +79,8 @@
       "idle": "none",
       "expect_throttle": "yes",
       "demand_millicores": 1000,
-      "geometry": "single-pod"
+      "geometry": "single-pod",
+      "rates": "1000,5000,10000,50000,100000"
     },
     {
       "cell": "runc-cpumax-tcp",
@@ -101,7 +102,8 @@
       "idle": "none",
       "expect_throttle": "yes",
       "demand_millicores": 1000,
-      "geometry": "single-pod"
+      "geometry": "single-pod",
+      "rates": "500,1000,2000,5000,10000,50000,100000"
     },
     {
       "cell": "runc-cpumax-tcp-pod2pod",
@@ -123,7 +125,8 @@
       "idle": "none",
       "expect_throttle": "yes",
       "demand_millicores": 1000,
-      "geometry": "two-pod"
+      "geometry": "two-pod",
+      "rates": "500,1000,2000,5000,10000,50000,100000"
     },
     {
       "cell": "runc-cpumax-log-spin",
@@ -157,7 +160,8 @@
       "idle": "spin",
       "expect_throttle": "yes",
       "demand_millicores": 1000,
-      "geometry": "two-pod"
+      "geometry": "two-pod",
+      "rates": "250,5000,10000,50000,100000"
     },
     {
       "cell": "runc-cpu05-session2pod-backoff",
@@ -225,18 +229,7 @@
       "metric": "node-cadence-idle",
       "idle": "spin",
       "expect_throttle": "no",
-      "demand_millicores": 1000,
-      "geometry": "single-pod"
-    },
-    {
-      "cell": "gvisor-cpu3-cadence-spin",
-      "runtime": "gvisor",
-      "cpu": "3",
-      "probe": "cadence",
-      "metric": "node-cadence-idle",
-      "idle": "spin",
-      "expect_throttle": "no",
-      "demand_millicores": 1000,
+      "demand_millicores": 1750,
       "geometry": "single-pod"
     },
     {
@@ -247,7 +240,7 @@
       "metric": "node-cadence-idle",
       "idle": "spin",
       "expect_throttle": "yes",
-      "demand_millicores": 1000,
+      "demand_millicores": 1750,
       "geometry": "single-pod"
     },
     {
@@ -258,7 +251,7 @@
       "metric": "node-cadence-idle",
       "idle": "backoff",
       "expect_throttle": "open",
-      "demand_millicores": 1000,
+      "demand_millicores": 1750,
       "geometry": "single-pod"
     },
     {
@@ -269,7 +262,7 @@
       "metric": "node-cadence-idle",
       "idle": "backoff",
       "expect_throttle": "open",
-      "demand_millicores": 1000,
+      "demand_millicores": 1750,
       "geometry": "single-pod"
     },
     {
@@ -293,7 +286,8 @@
       "idle": "none",
       "expect_throttle": "yes",
       "demand_millicores": 1000,
-      "geometry": "single-pod"
+      "geometry": "single-pod",
+      "rates": "1000,5000,10000,50000,100000"
     },
     {
       "cell": "gvisor-cpumax-tcp",
@@ -315,7 +309,8 @@
       "idle": "none",
       "expect_throttle": "yes",
       "demand_millicores": 1000,
-      "geometry": "single-pod"
+      "geometry": "single-pod",
+      "rates": "500,1000,2000,5000"
     },
     {
       "cell": "gvisor-cpumax-tcp-pod2pod",
@@ -337,7 +332,8 @@
       "idle": "none",
       "expect_throttle": "yes",
       "demand_millicores": 1000,
-      "geometry": "two-pod"
+      "geometry": "two-pod",
+      "rates": "500,1000,2000,5000"
     },
     {
       "cell": "gvisor-cpumax-log-spin",
@@ -371,7 +367,8 @@
       "idle": "spin",
       "expect_throttle": "yes",
       "demand_millicores": 1000,
-      "geometry": "two-pod"
+      "geometry": "two-pod",
+      "rates": "100,250,5000"
     },
     {
       "cell": "gvisor-cpu05-session2pod-backoff",

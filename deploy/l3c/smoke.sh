@@ -79,9 +79,11 @@ EVIDENCE="$HERE/evidence/smoke-$(git -C "$HERE" rev-parse --short HEAD).md"
 VERDICTS="$OUT/verdicts.jsonl"   # one {"name":…,"verdict":"PASS"|"FAIL"} per gated check
 FINDINGS="$OUT/findings.jsonl"   # DISCLOSED, NEVER GATED (claim 13, claim 14) — see the warning below
 MEASURED="$OUT/measured-demands.jsonl"  # M4: one {"class":…,"demand_mc":N} per cpu:max cadence class measured
+CEILINGS="$OUT/measured-ceilings.jsonl" # bucket 2: one {"class":…,"ceiling":N} per quota'd SPIN/NONE sweep class
 : >"$VERDICTS"
 : >"$FINDINGS"
 : >"$MEASURED"
+: >"$CEILINGS"
 
 say() { printf '\n\033[1m=== %s\033[0m\n' "$*"; }
 
@@ -435,6 +437,40 @@ for cell in $SMOKE_CELLS; do
         finding "measured_demand_${cell}" "${dmc} mc (class ${class}) — declared $(printf '%s' "$exec_json" | jq -r '.demand_millicores') mc"
     fi
 
+    # ★ BUCKET 2: RECORD THE MEASURED CEILING ★ — for a quota'd SPIN/NONE SWEEP cell, its class's sustainable
+    # throughput C, keyed (runtime|probe|geometry|cpu). `run-matrix.sh`'s ceiling tooth REFUSES a ratified grid
+    # whose LOWEST anchor exceeds ½C (the M2 empty-curve defect). SOURCE: the highest SUSTAINED offered rate
+    # (`max_throughput_ops_per_sec`) when the cell PUBLISHED; else the achieved rate on the first `Unsustainable`
+    # line (that IS the ceiling — e.g. tcp topped at 3947 in the calibration smoke). BACKOFF cells are EXCLUDED
+    # ON PURPOSE: a parked node's sustainable throughput is D13's DISCLOSED question, and recording+gating it
+    # would gate the hypothesis (rule 6); its low anchor is instead checked by the generalized verdict below.
+    if [ "$cpu" != "max" ] && [ "$probe" != "cadence" ] && [ "$idle" != "backoff" ]; then
+        class="${honest_runtime}|${probe}|${geometry}|${cpu}"
+        # ★ NON-ABORTING extraction (NOTE-2) ★ — every read runs INSIDE an `if`/`&&` condition, where `set -e`
+        # (and a `grep` no-match, and a `jq` parse error) does NOT fire. A cell whose `failed.log` has no
+        # `achieved_ops_per_sec=` line, or whose artifact is unreadable, simply records NO ceiling (the empty
+        # string skips the write below); the cell's own `publish_<cell>` verdict already carries the failure.
+        # A top-level `ceiling=$(grep … | head | cut)` would instead trip pipefail and ABORT the whole smoke.
+        ceiling=""
+        if [ "$published" -eq 1 ] && [ -s "$OUT/${key}.json" ]; then
+            # PUBLISHED ⇒ the highest SUSTAINED offered rate; `// empty` ⇒ "" if the field is absent. jq in the
+            # `if` condition, so a corrupted artifact leaves the ceiling empty rather than aborting.
+            if mt=$(jq -r '.max_throughput_ops_per_sec // empty' "$OUT/${key}.json"); then
+                ceiling="$mt"
+            fi
+        elif [ -f "$OUT/${key}.failed.log" ] &&
+            cl=$(grep -m1 -oE 'achieved_ops_per_sec=[0-9]+' "$OUT/${key}.failed.log"); then
+            # EMPTY curve ⇒ the achieved rate on the FIRST `Unsustainable` line (the ONLY place
+            # `achieved_ops_per_sec=` appears — RUN VALID carries offered/percentiles, never achieved). grep in
+            # the `&&` condition ⇒ a no-match (grep exit 1) does NOT trip `set -e`; the ceiling stays empty.
+            ceiling="${cl#*=}"
+        fi
+        if printf '%s' "$ceiling" | grep -qE '^[1-9][0-9]*$'; then
+            printf '{"class":"%s","ceiling":%s}\n' "$class" "$ceiling" >>"$CEILINGS"
+            finding "measured_ceiling_${cell}" "${ceiling} ops/s (class ${class})"
+        fi
+    fi
+
     # ── FIND-4.7-2 (b) / B′: ★ THE D13 BACKOFF ARM MUST REACH THE CLUSTER WITH A CURVE. ★ GATED (a MECHANISM —
     #    *does the parked-loop arm produce anything at all?* — never the hypothesis of *how much load it takes*).
     #
@@ -452,18 +488,25 @@ for cell in $SMOKE_CELLS; do
     #   the canary — the operator LOWERS the backoff SESSION cells to a `"250,5000,…"` grid (a 4 ms
     #   budget) in matrix.json and re-smokes. Do NOT pre-apply 250, and do NOT lower the grid GLOBALLY (a sub-1000
     #   rate on every cell adds ~50 s/rate × 315 executions ≈ hours for zero coverage gain).
-    if [ "$idle" = "backoff" ] && [ "$probe" = "session" ]; then
+    # ★ GENERALIZED (bucket 2): EVERY quota'd SWEEP cell must come back with a NON-EMPTY curve at its LOWEST
+    #   anchor — not just the backoff-session cell it started as. It now covers the re-anchored cells (tcp at
+    #   500, session-spin at 100) as well as the B′ backoff anchor. Still GATED on the ANCHOR only (a MECHANISM
+    #   — does the low anchor produce a point at all?), NEVER on the higher rates: that a parked (or quota'd)
+    #   node sheds load at a HIGHER offered rate is D13's DISCLOSED question, and gating THAT deletes the
+    #   refutation (rule 6). The ceiling recorded above is what re-anchors a class that fails here.
+    if [ "$cpu" != "max" ] && [ "$probe" != "cadence" ]; then
         low_anchor=$(cell_rates "$exec_json" | tr ',' '\n' | sort -n | sed -n '1p')
         if kubectl exec -n kube-system "$HF" -- cat "/out/${key}.json" \
             | jq -e --argjson r "$low_anchor" '.curve | any(.offered_ops_per_sec == $r)' >/dev/null; then
-            verdict "backoff_curve_nonempty_at_low_anchor_${cell}" pass
+            verdict "curve_nonempty_at_low_anchor_${cell}" pass
         else
-            printf '  !!! %s: the D13 backoff curve is EMPTY at its low anchor (%s ops/s = a %s µs budget). A\n' \
+            printf '  !!! %s: the curve is EMPTY at its low anchor (%s ops/s = a %s µs budget) — the class\n' \
                 "$key" "$low_anchor" "$((1000000 / low_anchor))" >&2
-            printf '      parked node behind gVisor'"'"'s netstack could not sustain even that. LOWER the backoff\n' >&2
-            printf '      session cells to a "250,5000,…" grid (a 4 ms budget) in matrix.json and\n' >&2
-            printf '      re-smoke — do NOT lower the grid globally.\n' >&2
-            verdict "backoff_curve_nonempty_at_low_anchor_${cell}" fail
+            printf '      could not sustain even that, so every offered rate went Unsustainable and the cell\n' >&2
+            printf '      measured NOTHING (M2). Re-anchor its `rates` at or below ½ the class ceiling in\n' >&2
+            printf '      matrix.json (a backoff SESSION cell → the "250,5000,…" 4 ms grid) and re-smoke — do\n' >&2
+            printf '      NOT lower the grid globally.\n' >&2
+            verdict "curve_nonempty_at_low_anchor_${cell}" fail
         fi
     fi
 
@@ -684,12 +727,14 @@ jq -n \
     --slurpfile verdicts "$VERDICTS" \
     --slurpfile findings "$FINDINGS" \
     --slurpfile measured "$MEASURED" \
+    --slurpfile ceilings "$CEILINGS" \
     '($verdicts | map({(.name): .verdict}) | add) as $v
      | {preflight: (if ($v | to_entries | all(.value == "PASS")) then "OK" else "FAILED" end),
         git: $git, image: $image, image_digest: $digest,
         verdicts: $v,
         findings: ($findings | map({(.name): .value}) | add),
-        measured_demand: (($measured | map({(.class): .demand_mc}) | add) // {})}' >"$OUT/preflight-ok.json"
+        measured_demand: (($measured | map({(.class): .demand_mc}) | add) // {}),
+        measured_ceiling: (($ceilings | map({(.class): .ceiling}) | add) // {})}' >"$OUT/preflight-ok.json"
 
 jq -e '.preflight == "OK"' "$OUT/preflight-ok.json" >/dev/null \
     || probe_die "a gated verdict FAILED — the receipt says preflight=FAILED and \`run-matrix.sh\` will REFUSE
