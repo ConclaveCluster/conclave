@@ -67,7 +67,8 @@
       "idle": "none",
       "expect_throttle": "no",
       "demand_millicores": 1000,
-      "geometry": "single-pod"
+      "geometry": "single-pod",
+      "rates": "5000,10000,50000,100000,500000"
     },
     {
       "cell": "runc-cpu05-ring",
@@ -133,7 +134,8 @@
       "idle": "spin",
       "expect_throttle": "no",
       "demand_millicores": 2000,
-      "geometry": "single-pod"
+      "geometry": "single-pod",
+      "rates": "5000,10000,50000,100000,500000"
     },
     {
       "cell": "runc-cpumax-session2pod-spin",
@@ -166,7 +168,8 @@
       "idle": "backoff",
       "expect_throttle": "open",
       "demand_millicores": 1000,
-      "geometry": "two-pod"
+      "geometry": "two-pod",
+      "rates": "500,5000,10000,50000,100000"
     },
     {
       "cell": "runc-cpu1-session2pod-backoff",
@@ -177,7 +180,8 @@
       "idle": "backoff",
       "expect_throttle": "open",
       "demand_millicores": 1000,
-      "geometry": "two-pod"
+      "geometry": "two-pod",
+      "rates": "500,5000,10000,50000,100000"
     },
     {
       "cell": "runc-cpumax-session1pod-spin",
@@ -210,7 +214,8 @@
       "idle": "backoff",
       "expect_throttle": "open",
       "demand_millicores": 2000,
-      "geometry": "single-pod"
+      "geometry": "single-pod",
+      "rates": "500,5000,10000,50000,100000"
     },
     {
       "cell": "gvisor-cpumax-cadence-spin",
@@ -276,7 +281,8 @@
       "idle": "none",
       "expect_throttle": "no",
       "demand_millicores": 1000,
-      "geometry": "single-pod"
+      "geometry": "single-pod",
+      "rates": "5000,10000,50000,100000,500000"
     },
     {
       "cell": "gvisor-cpu05-ring",
@@ -342,7 +348,8 @@
       "idle": "spin",
       "expect_throttle": "no",
       "demand_millicores": 2000,
-      "geometry": "single-pod"
+      "geometry": "single-pod",
+      "rates": "5000,10000,50000,100000,500000"
     },
     {
       "cell": "gvisor-cpumax-session2pod-spin",
@@ -375,7 +382,8 @@
       "idle": "backoff",
       "expect_throttle": "open",
       "demand_millicores": 1000,
-      "geometry": "two-pod"
+      "geometry": "two-pod",
+      "rates": "500,5000,10000,50000,100000"
     },
     {
       "cell": "gvisor-cpu1-session2pod-backoff",
@@ -386,7 +394,8 @@
       "idle": "backoff",
       "expect_throttle": "open",
       "demand_millicores": 1000,
-      "geometry": "two-pod"
+      "geometry": "two-pod",
+      "rates": "500,5000,10000,50000,100000"
     }
   ]
 }

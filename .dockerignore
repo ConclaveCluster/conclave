@@ -1,0 +1,74 @@
+# Build-context ALLOWLIST for `deploy/l3c/Dockerfile` (the L3.C campaign image, built by
+# `deploy/l3c/build-image.sh`).
+#
+# ★ SEC-2: THIS IS AN ALLOWLIST, AND THAT IS THE POINT. ★ The build CONTEXT is the REPO ROOT (it must be: the
+# Dockerfile COPYs the workspace manifests, `conclave-core/`, `bench/`, and `deploy/l3c/lib/probe.sh`, none of
+# which a `deploy/l3c` context can see). A DENYLIST over the repo root fails OPEN: `.gitignore` names files this
+# tree may hold that a denylist would ship to the daemon / BuildKit cache — `.env*`, `infra/conclave-bench` (an
+# SSH PRIVATE KEY), `infra/terraform.tfstate`, `references/`, `conclave.legacy/`. So instead: exclude
+# EVERYTHING, then re-include ONLY the Dockerfile's COPY inputs. A new secret dropped at the root is excluded by
+# DEFAULT, not by anyone remembering to add it to a denylist.
+#
+# It also closes the `build-image.sh` `-dirty` GAP (SEC-2 secondary): `git status --porcelain` does not see
+# GITIGNORED files, but a gitignored file UNDER an allowed dir would still be COPYed. So the re-exclusions at the
+# bottom mirror `.gitignore`'s build-noise patterns — making the build context equal the git-TRACKED state, so
+# the `-dirty` tag accurately answers "can `git checkout <sha>` reproduce these bytes?". (Residual: a NEW
+# `.gitignore` pattern not mirrored here — disclosed, not silently closed.)
+
+# ── exclude everything ───────────────────────────────────────────────────────────────────────────────
+*
+
+# ── re-include ONLY the Dockerfile's COPY inputs ─────────────────────────────────────────────────────
+# The workspace the builder stage compiles.
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!conclave-core
+!bench
+
+# The FF1 preamble the collector EXECUTES (`deploy/l3c/lib/probe.sh`). A file cannot be re-included while a
+# parent directory is excluded, so each path component is re-included and its other children re-excluded — the
+# net effect is that ONLY `deploy/l3c/lib/probe.sh` survives out of the whole `deploy/` tree (the run-artifact
+# dirs, manifests, scripts and evidence are all left out of the context).
+!deploy
+deploy/*
+!deploy/l3c
+deploy/l3c/*
+!deploy/l3c/lib
+deploy/l3c/lib/*
+!deploy/l3c/lib/probe.sh
+
+# ── re-exclude GITIGNORED build-noise under the allowed source dirs (never a build input, and invisible to
+#    the `-dirty` check). These win because a later pattern overrides an earlier `!` re-include. ───────────
+**/target/
+**/*.rs.bk
+**/*.pdb
+**/*.o
+**/*.so
+**/*.dylib
+**/*.mmap
+**/*.wal
+**/*.snap
+**/*.log
+**/*.profraw
+**/*.profdata
+**/.DS_Store
+**/*.swp
+**/*.swo
+
+# ── re-exclude SECRET patterns under the allowed dirs (security FIND-2-3). The whole-dir re-includes
+#    (`!conclave-core`, `!bench`) would otherwise admit a secret dropped INSIDE them into the build context
+#    (shipped to the daemon / BuildKit cache) — the `.gitignore`-mirror above only covers BUILD NOISE, not
+#    secrets. These win over the `!` re-includes. None matches a real build input (verified). ────────────────
+**/*.env
+**/*.env.*
+**/.envrc
+**/*.pem
+**/*.key
+**/id_rsa*
+**/id_ecdsa*
+**/id_ed25519*
+**/*.tfstate
+**/*.tfstate.*
+**/*.p12
+**/*.pfx

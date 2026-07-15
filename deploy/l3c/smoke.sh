@@ -46,6 +46,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # FF1 — the positive control is part of the probe (CLAUDE.md rule 8).
 . "${HERE}/lib/probe.sh"
+# The idle-axis verdicts' `windowed_field` — the ONE definition, shared with the hazard test (no mirror).
+. "${HERE}/lib/smoke-verdicts.sh"
 
 CLUSTER="${CLUSTER:-conclave-l3c-smoke}"
 REGION="${REGION:-us-east-1}"
@@ -65,6 +67,12 @@ export OUT
 
 require_tool kubectl jq git eksctl sed
 IMAGE="${IMAGE:?set IMAGE to the ECR ref}"
+# SEC-7: the SAME guard `run-matrix.sh` applies — `$IMAGE` is substituted into every manifest by `render()`'s
+# `sed s|__IMAGE__|…|`, so a `|`/`&`/`\` would break the replacement. The `@` in the `tag@digest` ref is fine.
+case "$IMAGE" in
+*[\|\&\\]*) probe_die "IMAGE contains one of \`| & \\\` — it is substituted into every manifest via a
+  \`sed s|__IMAGE__|\$IMAGE|\` and those characters would break the replacement." ;;
+esac
 
 mkdir -p "$OUT"
 EVIDENCE="$HERE/evidence/smoke-$(git -C "$HERE" rev-parse --short HEAD).md"
@@ -347,24 +355,45 @@ cell_json() { # <cell-name> -> that cell's replica-1, run-1 execution
 # The last smoke was a hand-written list of two geometries × two runtimes, all cpu=0.5/Guaranteed — a coverage
 # CLAIM that never exercised Burstable (`cpu: max`, the P0-1 finder path), the single-pod session template, or
 # the inverted-role `tcp-pod2pod` geometry, and every P0/P1 hid in the omitted tuples (RC7, in the file written
-# to close RC7). So the list below is ONE cell per distinct `(geometry, pod-template, QoS-class, runtime)`
-# tuple present in `matrix.json`, and `bench/tests/l3c_smoke_coverage.rs` asserts it covers EVERY such tuple —
-# a deficient list fails `just test`, offline, before a dollar is spent. 14 tuples ⇒ 14 cells.
+# to close RC7). So the list below is ONE cell per distinct COVERAGE TUPLE present in `matrix.json`, and
+# `bench/tests/l3c_smoke_coverage.rs` asserts it covers EVERY such tuple — a deficient list fails `just test`,
+# offline, before a dollar is spent.
+#
+# ★ FIND-4.7-2: the tuple now CARRIES THE `--idle` AXIS — `(geometry, pod-template, QoS-class, runtime, idle)`.
+# The old tuple was BLIND to `idle`, the very axis D16 exists to measure: the smoke exercised ZERO backoff
+# cells, so the D13 PARKED-LOOP arm (`--idle backoff`: the node `thread::sleep`s ~50 µs and is NOT woken by an
+# arriving frame) first ran on the PAID cluster. The harness pacer does a BLOCKING round-trip on one thread, so
+# the lowest offered rate is a HARD RTT CEILING (5000 ops/s = a 200 µs budget); a parked node behind gVisor's
+# userspace netstack can blow it, making every rate Unsustainable ⇒ an EMPTY curve ⇒ `valid:false` ⇒ the gate
+# REFUSES ⇒ the cell publishes NOTHING — found ~5 h and one cluster in. Carrying `idle` forces one smoke cell
+# per distinct idle behaviour, so every backoff (and every `none`) tuple is crossed offline. 23 tuples ⇒ 23
+# cells. The nine added below its predecessor are the tcp/`none` and the backoff cells the old tuple folded
+# away; `gvisor-cpu05-session2pod-backoff` is the WORST case (tight quota + sentry netstack + parked node) and
+# is asserted BY NAME in the oracle.
 SMOKE_CELLS="\
 runc-cpumax-cadence-spin \
 runc-cpu05-cadence-spin \
+runc-cpu05-cadence-backoff \
+runc-cpumax-tcp \
+runc-cpu05-tcp \
 runc-cpumax-tcp-pod2pod \
 runc-cpu05-tcp-pod2pod \
 runc-cpumax-session2pod-spin \
 runc-cpu05-session2pod-spin \
+runc-cpu05-session2pod-backoff \
 runc-cpumax-session1pod-spin \
 runc-cpu05-session1pod-spin \
+runc-cpu1-session1pod-backoff \
 gvisor-cpumax-cadence-spin \
 gvisor-cpu05-cadence-spin \
+gvisor-cpu05-cadence-backoff \
+gvisor-cpumax-tcp \
+gvisor-cpu05-tcp \
 gvisor-cpumax-tcp-pod2pod \
 gvisor-cpu05-tcp-pod2pod \
 gvisor-cpumax-session2pod-spin \
-gvisor-cpu05-session2pod-spin"
+gvisor-cpu05-session2pod-spin \
+gvisor-cpu05-session2pod-backoff"
 
 # M4: the measured pod-slice demand (usage_usec/wall) of a cpu:max cadence cell — millicores over its PRESENT
 # sample series. This is the term FIND-2-8 says D9's demand model omits (a gVisor slice includes the sentry).
@@ -384,6 +413,7 @@ for cell in $SMOKE_CELLS; do
     key=$(execution_key "$exec_json")
     cpu=$(printf '%s' "$exec_json" | jq -r '.cpu')
     probe=$(printf '%s' "$exec_json" | jq -r '.probe')
+    idle=$(printf '%s' "$exec_json" | jq -r '.idle')
     geometry=$(printf '%s' "$exec_json" | jq -r '.geometry')
     honest_runtime=$(printf '%s' "$exec_json" | jq -r '.runtime')
     say "5/7  cell ${key}"
@@ -403,6 +433,48 @@ for cell in $SMOKE_CELLS; do
         class="${honest_runtime}|${probe}|${geometry}"
         printf '{"class":"%s","demand_mc":%s}\n' "$class" "$dmc" >>"$MEASURED"
         finding "measured_demand_${cell}" "${dmc} mc (class ${class}) — declared $(printf '%s' "$exec_json" | jq -r '.demand_millicores') mc"
+    fi
+
+    # ── FIND-4.7-2 (b) / B′: ★ THE D13 BACKOFF ARM MUST REACH THE CLUSTER WITH A CURVE. ★ GATED (a MECHANISM —
+    #    *does the parked-loop arm produce anything at all?* — never the hypothesis of *how much load it takes*).
+    #
+    # A backoff SESSION cell parks the node (`Backoff`: `thread::sleep` up to park_max = 1 ms, NOT woken by an
+    # arriving frame — `idle.rs`) and runs through gVisor's userspace netstack. If (RTT + park residual) exceeds
+    # the LOW ANCHOR's inter-send budget, EVERY offered rate is Unsustainable ⇒ the curve is EMPTY ⇒ `valid:false`
+    # ⇒ the gate REFUSES ⇒ the cell publishes NOTHING. Merely asserting the gate PUBLISHED is too weak: this reads
+    # the artifact's OWN curve (fresh, off the node) and requires a point at the cell's LOW ANCHOR — the min of
+    # its effective grid. B′ PRE-APPLIES a derived 500 anchor (a 2 ms budget = park_max 1 ms + ~50 µs Linux timer
+    # slack + netstack allowance) to these cells, so the anchor checked here is 500. Gated on the ANCHOR
+    # (mechanism), never on the higher rates (that a parked node sheds load at higher offered rate is D13's
+    # DISCLOSED question — gating it would delete the refutation, CLAUDE.md rule 6).
+    # ★ ESCAPE HATCH (the residual gVisor case). If even 500 does not sustain — the sentry's netstack slack is
+    #   worse than the derivation assumed; the `gvisor-cpu05-cadence-backoff` slack cell already in SMOKE_CELLS is
+    #   the canary — the operator LOWERS the backoff SESSION cells to a `"250,5000,…"` grid (a 4 ms
+    #   budget) in matrix.json and re-smokes. Do NOT pre-apply 250, and do NOT lower the grid GLOBALLY (a sub-1000
+    #   rate on every cell adds ~50 s/rate × 315 executions ≈ hours for zero coverage gain).
+    if [ "$idle" = "backoff" ] && [ "$probe" = "session" ]; then
+        low_anchor=$(cell_rates "$exec_json" | tr ',' '\n' | sort -n | sed -n '1p')
+        if kubectl exec -n kube-system "$HF" -- cat "/out/${key}.json" \
+            | jq -e --argjson r "$low_anchor" '.curve | any(.offered_ops_per_sec == $r)' >/dev/null; then
+            verdict "backoff_curve_nonempty_at_low_anchor_${cell}" pass
+        else
+            printf '  !!! %s: the D13 backoff curve is EMPTY at its low anchor (%s ops/s = a %s µs budget). A\n' \
+                "$key" "$low_anchor" "$((1000000 / low_anchor))" >&2
+            printf '      parked node behind gVisor'"'"'s netstack could not sustain even that. LOWER the backoff\n' >&2
+            printf '      session cells to a "250,5000,…" grid (a 4 ms budget) in matrix.json and\n' >&2
+            printf '      re-smoke — do NOT lower the grid globally.\n' >&2
+            verdict "backoff_curve_nonempty_at_low_anchor_${cell}" fail
+        fi
+    fi
+
+    # The mislabelled-bytes differential (M18) below is only meaningful when the HONEST arm PUBLISHED: there
+    # must be bytes to re-label, and the differential (honest publishes, lie refused) is undefined otherwise. A
+    # non-publishing cell has ALREADY failed its publish verdict; and its `pod-uid` may not exist at all — a
+    # sweep that produced an empty curve exits NON-ZERO (`floor` exits 0 iff `artifact.valid`), so `execute_one`
+    # never records the UID — and reading it under `set -e` would ABORT the whole smoke, precisely on the D13
+    # backoff cells FIND-4.7-2 added to be ALLOWED to fail (so the escape hatch can be applied and re-smoked).
+    if [ "$published" -ne 1 ]; then
+        continue
     fi
 
     # ★ AND THE SAME BYTES, MISLABELLED, MUST BE REFUSED. ★
@@ -441,6 +513,158 @@ for cell in $SMOKE_CELLS; do
         verdict "refuse_mislabelled_${cell}" pass
     fi
 done
+
+# ── 5b. ★ B′ / ARCHITECT RULING — THE IDLE-AXIS PHYSICS VERDICTS (RC8 controls, made executable). ★ GATED.
+#
+# The muddy backoff÷spin LATENCY ratio is REPLACED by two GATED verdicts on the HOST-ATTESTED throttle
+# counters — a clean discriminator at ANY quota. (Latency INVERTS under a tight quota: a CFS throttle stall
+# hurts MORE than a park-wake, so backoff is FASTER than spin at cpu=0.5; the "backoff slower" direction only
+# holds unthrottled. A latency ratio pre-registered ≥5× backoff-slower was a rule-1 slip — unconditioned on the
+# quota regime.) The counters are the SUBJECT pod-slice's (the `conclave-node` SUT under quota — `<key>`, not
+# the `<key>-peer` driver), from the SAME host-attested, out-of-sandbox source for both arms (a gVisor cell's
+# own /proc is the sandbox's alibi). Both verdicts evaluate ONLY when both arms PUBLISHED.
+#
+# ★ WINDOW-BRACKETED, NOT LIFETIME — and that is a false-pass FIX, not a style call. ★ WRITE THE RATIO: if
+# `--idle` were silently stuck on BACKOFF for BOTH arms (one of the two wiring faults verdict 2 exists to
+# catch), the "spin" arm's SWEEP throttles ~0 (it actually parked) — but its pod-LIFETIME counters still carry
+# the gVisor SENTRY-BOOT throttle burst (the claim-13 confound, BEFORE the window). A lifetime read then makes
+# verdict 1 PASS on boot throttle alone, and verdict 2 compare two near-zero ratios with unequal denominators
+# (the backoff grid's 500-leg adds ~1000 periods to one) ⇒ the strict `<` becomes a coin flip. A campaign whose
+# spin cells ALL silently ran backoff would sail through both gates. So the counters are read as the delta
+# `l3c-verify` already brackets to the `.sweep-begin`/`.sweep-end` marks (its D3 read) and DISCLOSES verbatim in
+# its `HOST-WINDOW … windowed_delta={periods=…,throttled=…}` note — parsed here, ONE authoritative method (rule
+# 1b: never a second, subtly-different re-bracketing of the same counters). Window-bracketed, the mis-wired
+# spin arm's in-window delta is ~0 ⇒ verdict 1 FAILS ⇒ the fault dies. (The claim-13 read above deliberately
+# wants the BOOT span and is a different purpose — left alone.) The hazard proof is EXECUTABLE and permanent:
+# `deploy/l3c/tests/window-bracket-hazard.sh` shows the lifetime read false-passing verdict 1 on this exact
+# both-backoff mis-wire while the windowed read (and `windowed_field`'s parse) correctly fail it.
+say "5b/7 ★ B′: the idle-axis physics verdicts (windowed throttle counters, GATED) ★"
+
+# Was `publish_<cell>` recorded PASS this run? Reads the verdicts already written — no /dev/null, no swallow.
+published_ok() { # <cell>
+    [ "$(jq -r --arg n "publish_$1" 'select(.name == $n) | .verdict' "$VERDICTS" | tail -1)" = "PASS" ]
+}
+# `windowed_field <key> <periods|throttled>` is DEFINED ONCE in `lib/smoke-verdicts.sh` (sourced above) and
+# shared with the hazard test — never copied, so a regression cannot pass a mirror. It reads the WINDOW-
+# BRACKETED delta from `l3c-verify`'s `HOST-WINDOW … windowed_delta={…}` note (the `windowed_delta` block ONLY,
+# never `lifetime_absolute`), failing CLOSED (empty) if the note is absent.
+# <backoff-cell> <spin-cell> <differential: yes|no>. Verdict 1 (spin throttles) for BOTH runtimes; verdict 2
+# (the strict-direction differential) only for the load-bearing gVisor pair.
+idle_axis_verdicts() {
+    local bcell="$1" scell="$2" diff="$3" bkey skey bt bp st sp
+    if ! published_ok "$bcell" || ! published_ok "$scell"; then
+        printf '  idle-axis physics for (%s, %s) SKIPPED — an arm did not publish (its own verdict already\n' \
+            "$bcell" "$scell" >&2
+        printf '  failed, so the receipt is FAILED regardless).\n' >&2
+        return 0
+    fi
+    bkey=$(execution_key "$(cell_json "$bcell")")
+    skey=$(execution_key "$(cell_json "$scell")")
+    bt=$(windowed_field "$bkey" throttled)
+    bp=$(windowed_field "$bkey" periods)
+    st=$(windowed_field "$skey" throttled)
+    sp=$(windowed_field "$skey" periods)
+
+    # ── VERDICT 1 — the RC8 POSITIVE control. A full-core busy-spin duty loop under a HALF-core quota MUST
+    #    throttle (under runsc harder still — the pod slice meters the sentry too). An unthrottled 0.5-quota
+    #    spinner means the quota was not applied, the host counters were not read, or `--idle spin` did not
+    #    propagate = an INSTRUMENT fault, refuse the campaign. Rule-6: it forbids no legitimate experiment.
+    if [ -n "$st" ] && [ "$st" -gt 0 ]; then
+        verdict "spin_throttles_${scell}" pass
+    else
+        printf '  !!! %s: spin subject-slice IN-WINDOW nr_throttled=%s — a full-core busy-spinner under a\n' \
+            "$scell" "${st:-ABSENT}" >&2
+        printf '      HALF-core quota MUST throttle IN THE MEASUREMENT WINDOW. Zero in-window ⇒ the quota was not\n' >&2
+        printf '      applied, --idle spin did not propagate (the both-backoff mis-wire this bracketing catches),\n' >&2
+        printf '      or the windowed note was unreadable = INSTRUMENT FAULT. (Local ref: 1145/1146.)\n' >&2
+        verdict "spin_throttles_${scell}" fail
+    fi
+
+    # ── VERDICT 2 — the RC8 DIFFERENTIAL control. Backoff throttles a STRICTLY smaller FRACTION of its periods
+    #    than spin: `bt/bp < st/sp`, cross-multiplied to stay integer-exact — DIRECTION only, never a magnitude
+    #    margin (magnitude is venue-dependent; direction is not). ★ THE GUARANTEE: a PARKED loop below saturation
+    #    yields CPU, so its throttled-period fraction sits below a BUSY-SPINNER's — a full-core spinner under a
+    #    tight quota throttles nearly EVERY period (fraction ~1.0). That holds at any sub-saturation quota,
+    #    INDEPENDENT of B′'s 500 anchor. ★ B′'s 500-leg only WIDENS the margin (~100 s of deeply-idle unthrottled
+    #    periods); it is NOT what makes the inequality true, and a future editor must not treat it as load-bearing
+    #    to verdict 2's soundness. So a real D13 refutation (backoff throttling at SOME high anchors, its ladder
+    #    resetting under load) still PASSES — its fraction stays below spin's ~1.0 (rule-6, the refutation is
+    #    preserved). The only violations: the two arms IDENTICAL (the mis-wired backoff-actually-spin fault this
+    #    exists to catch), or backoff throttling MORE than a near-every-period throttler (no physics).
+    if [ "$diff" = "yes" ]; then
+        if [ -n "$bt" ] && [ -n "$bp" ] && [ -n "$st" ] && [ -n "$sp" ] &&
+            [ "$bp" -gt 0 ] && [ "$sp" -gt 0 ] && [ "$((bt * sp))" -lt "$((st * bp))" ]; then
+            verdict "idle_axis_differential" pass
+        else
+            printf '  !!! idle_axis_differential FAILED: backoff throttle-fraction (%s/%s) is NOT STRICTLY below\n' \
+                "${bt:-ABSENT}" "${bp:-ABSENT}" >&2
+            printf '      spin (%s/%s) — same quota, each arm over its own sweep. A pass is the RC8 proof the probe\n' \
+                "${st:-ABSENT}" "${sp:-ABSENT}" >&2
+            printf '      DISCRIMINATES the idle axis; the only violations are the two arms identical (mis-wired\n' >&2
+            printf '      backoff-actually-spin) or no-physics. A legitimate D13 refutation still passes.\n' >&2
+            verdict "idle_axis_differential" fail
+        fi
+    fi
+}
+idle_axis_verdicts gvisor-cpu05-session2pod-backoff gvisor-cpu05-session2pod-spin yes
+idle_axis_verdicts runc-cpu05-session2pod-backoff runc-cpu05-session2pod-spin no
+
+# ── 5c. THE IDLE-AXIS LATENCY CHANNEL — DISCLOSED, NEVER GATED (rule 6). The physics verdicts above are the
+#    clean discriminator; the latency numbers are the D13 DELIVERABLE and are disclosed, never asserted. The
+#    5000 shared anchor is fine for a disclosed number; the 500 point is backoff-only (B′ forbids a sub-floor
+#    anchor on the spin cell, and the oracle enforces it).
+say "5c/7 the idle-axis latency channel (DISCLOSED, NOT gated)"
+BUDGET_NS=2000000 # the 2 ms round-trip budget the 500 anchor was derived from.
+p99_at() {        # <key> <rate> -> p99 ns at that offered rate, or the literal `absent`
+    if kubectl exec -n kube-system "$HF" -- test -f "/out/${1}.json"; then
+        kubectl exec -n kube-system "$HF" -- cat "/out/${1}.json" \
+            | jq -r --argjson r "$2" '(.curve[] | select(.offered_ops_per_sec == $r) | .p99) // "absent"'
+    else
+        printf 'absent'
+    fi
+}
+BK=$(execution_key "$(cell_json gvisor-cpu05-session2pod-backoff)")
+SK=$(execution_key "$(cell_json gvisor-cpu05-session2pod-spin)")
+B500=$(p99_at "$BK" 500)
+B5K=$(p99_at "$BK" 5000)
+S5K=$(p99_at "$SK" 5000)
+finding "bprime_backoff_p99_at_500_ns" "$B500 (2 ms budget = ${BUDGET_NS} ns)"
+finding "bprime_backoff_p99_at_5000_ns" "$B5K"
+finding "bprime_spin_p99_at_5000_ns" "$S5K"
+{
+    printf '\n## [E:smoke-05] B'"'"' — the idle-axis LATENCY channel (DISCLOSED, never gated)\n\n'
+    printf 'gVisor, cpu=0.5, 2-pod session; ONLY the idle strategy differs. p99 in ns (measured this run):\n\n'
+    printf '| quantity | value (ns) |\n|---|---|\n'
+    printf '| backoff p99 @ 500 (backoff-only deep anchor) | `%s` |\n' "$B500"
+    printf '| the 2 ms round-trip budget | `%s` |\n' "$BUDGET_NS"
+    printf '| backoff p99 @ 5000 (shared anchor) | `%s` |\n' "$B5K"
+    printf '| spin p99 @ 5000 (shared anchor) | `%s` |\n\n' "$S5K"
+    printf 'PRE-REGISTERED D13 IDLE-AXIS LATENCY EXPECTATIONS (two regimes; the SIGN FLIP is the D13 result —\n'
+    printf 'DISCLOSED, never gated; the gated discriminator is the throttle differential above, not this):\n'
+    printf '  * TIGHT QUOTA (cpu=0.5): backoff expected FASTER than spin at every shared anchor — a park-wake\n'
+    printf '    (~ms) beats a CFS throttle stall (~tens of ms, the frozen remainder of a 100 ms period). Local\n'
+    printf '    runc ref: at 5000 backoff 15.7 ms vs spin 21.5 ms; at 500 (backoff-only) 7.55 ms vs spin 27.3 ms\n'
+    printf '    (spin max 51.2 ms ≈ one 50 ms frozen window). On a quiet EKS box the separation should WIDEN.\n'
+    printf '    Direction disclosed; magnitude is a RESULT, not an assertion.\n'
+    printf '  * UNTHROTTLED (cpu=1/max): direction REVERSES — backoff pays the park/yield-wake and is SLOWER\n'
+    printf '    than spin (local 3–8× at p99). Those numbers come from the CAMPAIGN'"'"'s cpu1/cpumax cells, not\n'
+    printf '    this smoke.\n'
+    printf '  * The quota regime where parking flips from a latency COST to a latency WIN is the D13 DELIVERABLE\n'
+    printf '    — the measured justification for the Backoff default (D13/D14) and the "bend" half of D17'"'"'s first\n'
+    printf '    direct measurement.\n'
+    printf '  * A backoff cell with nonzero nr_throttled at HIGH anchors is a legitimate D13 data point (the\n'
+    printf '    ladder resets under load ⇒ spin-equivalent), NEVER a fault.\n\n'
+    printf 'DEEP-PARK HYPOTHESIS (★ UNVERIFIED — observe on the quiet cluster, NEVER gate ★): the bounded ladder\n'
+    printf 'predicts a backoff cell'"'"'s p99 FALLS from the 500 anchor toward mid rates, by a SUB-MILLISECOND amount\n'
+    printf 'bounded above by park_max + venue timer slack (≈1 ms + slack) — resolvable only where ambient tails\n'
+    printf 'are ≪ 1 ms. The local $0 run could NOT isolate it: its CO-corrected noise tail GROWS with offered rate\n'
+    printf '(a ms-scale host stall backlogs ~stall×rate subsequent samples), and that rising noise term swamped —\n'
+    printf 'and locally INVERTED — the falling sub-ms park term. A quiet-venue backoff curve that still RISES from\n'
+    printf '500 toward mid rates at sub-ms ambient tails REFUTES the hypothesis; one that FALLS by ≲1 ms confirms\n'
+    printf 'it and measures the venue'"'"'s effective park+slack from the LATENCY side — cross-checkable against the\n'
+    printf 'cadence-backoff cells'"'"' iterations/s figure (two independent instruments, one physical quantity: the\n'
+    printf 'strongest authentication either gets).\n'
+} >>"$EVIDENCE"
 
 # ── 6. THE RECEIPT. `run-matrix.sh` refuses to start without it, matching the IMAGE DIGEST (not the mutable
 #      tag, and NOT HEAD — the "COMMIT the evidence" step below moves HEAD, so a HEAD-equality gate would

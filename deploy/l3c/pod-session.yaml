@@ -74,6 +74,8 @@ spec:
     # waited 0 s for the driver. Both halves are fixed now (order HERE, `--connect-timeout` THERE).
     - name: driver
       image: __IMAGE__
+      # SEC-1: `tag@sha256:…` ⇒ containerd resolves by digest regardless of pull policy; belt-and-braces.
+      imagePullPolicy: IfNotPresent
       command: ["/bin/sh", "-c"]
       args:
         - |
@@ -93,6 +95,8 @@ spec:
     # ---- THE SUBJECT: the node. It exits on EOF when the driver closes, so the pod completes. -------------
     - name: conclave-node
       image: __IMAGE__
+      # SEC-1: `tag@sha256:…` ⇒ containerd resolves by digest regardless of pull policy; belt-and-braces.
+      imagePullPolicy: IfNotPresent
       command: ["/bin/sh", "-c"]
       args:
         - |

@@ -71,6 +71,9 @@ spec:
   containers:
     - name: driver
       image: __IMAGE__
+      # SEC-1: the ref is a `tag@sha256:…`; containerd resolves by digest regardless of pull policy — this is
+      # belt-and-braces so the node reuses the pulled bytes.
+      imagePullPolicy: IfNotPresent
       command: ["/bin/sh", "-c"]
       args:
         - |

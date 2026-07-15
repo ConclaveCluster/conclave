@@ -87,6 +87,13 @@ struct Cell {
     demand_millicores: u64,
     /// `single-pod` | `two-pod`.
     geometry: String,
+    /// FIND-4.7-3: an OPTIONAL per-cell offered-rate grid (comma-separated ops/sec, like `--rates`), used by
+    /// `run-matrix.sh`'s `floor_command` INSTEAD OF the global grid when present. Absent ⇒ the global grid.
+    /// The 4 `cpu: max` ring/log cells add `500000` so their curves share an anchor with their committed D10
+    /// baselines; the escape hatch of FIND-4.7-2 rides the same field for a LOWER anchor on session cells.
+    /// A ratified PLAN parameter — asserted against what the runner RENDERS below (CLAUDE.md rule 7).
+    #[serde(default)]
+    rates: Option<String>,
 }
 
 /// One PLANNED EXECUTION the runner enumerates: a cell, at a replica, at a run.
@@ -102,11 +109,12 @@ struct Execution {
 }
 
 impl Execution {
-    /// A canonical, sortable key — every field, so a difference in ANY of them is a difference.
+    /// A canonical, sortable key — every field, so a difference in ANY of them is a difference. `rates` is
+    /// included so a ratified per-cell grid emitted-but-not-ratified (or the reverse) is a key mismatch.
     fn key(&self) -> String {
         let c = &self.cell;
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|replica={}|run={}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|rates={:?}|replica={}|run={}",
             c.cell,
             c.runtime,
             c.cpu,
@@ -116,6 +124,7 @@ impl Execution {
             c.expect_throttle,
             c.demand_millicores,
             c.geometry,
+            c.rates,
             self.replica,
             self.run
         )
@@ -550,4 +559,105 @@ fn the_ratified_matrix_satisfies_every_parameter_the_design_ratified() {
             && by_runtime.get("gvisor").copied().unwrap_or_default() > 0,
         "the matrix must contain BOTH runtimes — hypothesis (b) is decided by comparing them: {by_runtime:?}"
     );
+}
+
+/// The global default grid `run-matrix.sh` sweeps when a cell declares no `rates` of its own.
+const GLOBAL_DEFAULT_RATES: &str = "5000,10000,50000,100000";
+
+/// Every `.yaml` the runner rendered for one execution key, concatenated (subject + peer). Exactly ONE
+/// `floor` command lives across the pair, so a single `--rates` token appears.
+fn rendered_manifests_for(dir: &Path, key: &str) -> String {
+    let mut text = String::new();
+    for suffix in [".subject.yaml", ".peer.yaml"] {
+        if let Ok(t) = std::fs::read_to_string(dir.join(format!("{key}{suffix}"))) {
+            text.push_str(&t);
+        }
+    }
+    text
+}
+
+/// PROVES (**★ CLAUDE.md rule 7 / FIND-4.7-3 ★**): the runner actually RENDERS each cell's ratified
+/// per-cell `rates` into the `floor` command it will RUN — not merely echoes it in `--list-cells`.
+///
+/// `--list-cells` reflects `matrix.json` by construction, so the equality test above proves the enumeration
+/// CARRIES the field; it does NOT prove the runner USES it. This renders the actual manifests (pure — no
+/// cluster, no image, no kubectl) and asserts the `floor` command a cell will sweep with carries EXACTLY its
+/// effective grid: its own `rates` when the matrix ratified one, else the global default. *"The plan says a
+/// cell sweeps grid X" and "the runner sweeps grid X" are two different facts* — this checks them against
+/// each other, so a per-cell grid that never reaches `floor_command` cannot pass as an enforced parameter.
+///
+/// ANTI-FAKE: it also asserts the two CONVERSES — (1) the `500000` anchor (present ONLY in a per-cell grid;
+/// the global default stops at 100000) NEVER reaches a quota'd cell (`500000` under a ≤1.0-CPU quota is
+/// Unsustainable by construction — the M2 defect that produced the low grid); and (2) B′ — a SUB-FLOOR anchor
+/// (`500`, the parked-node insurance; or `250` via the escape hatch) reaches ONLY a backoff/`open` cell. Both
+/// would come back as an empty curve on the paid cluster; here they fail offline.
+#[test]
+fn the_runner_renders_each_cells_ratified_per_cell_rates_into_its_floor_command() {
+    let manifest = manifest();
+    let dir = std::env::temp_dir().join(format!("l3c-render-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let script = deploy_dir().join("run-matrix.sh");
+    let output = Command::new("bash")
+        .arg(&script)
+        .arg("--render-manifests")
+        .arg(&dir)
+        .env_remove("IMAGE")
+        .env_remove("RATES")
+        .output()
+        .expect("bash must be invocable");
+    assert!(
+        output.status.success(),
+        "`run-matrix.sh --render-manifests` must succeed (pure: no cluster, no image, no kubectl):\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for cell in &manifest.cells {
+        // `cadence` sweeps no rates (it uses `--duration`), so it carries no `--rates` to check.
+        if cell.probe == "cadence" {
+            continue;
+        }
+        let key = format!("{}-n1-r1", cell.cell);
+        let rendered = rendered_manifests_for(&dir, &key);
+        assert!(
+            !rendered.is_empty(),
+            "no manifest was rendered for {key} — the runner did not enumerate a cell the matrix ratifies"
+        );
+        let expected = cell.rates.clone().unwrap_or_else(|| GLOBAL_DEFAULT_RATES.to_string());
+        assert!(
+            rendered.contains(&format!("--rates {expected}")),
+            "cell `{}` must render `--rates {expected}` into its floor command (its ratified per-cell grid \
+             when it has one, else the global default), but did not. A per-cell `rates` that `--list-cells` \
+             echoes but `floor_command` never uses is an UNENFORCED plan parameter (rule 7).\nrendered:\n{rendered}",
+            cell.cell
+        );
+        // ANTI-FAKE / M2: the 500k anchor may ride ONLY a `cpu: max` (Burstable, unquota'd) cell.
+        if rendered.contains("500000") {
+            assert_eq!(
+                cell.cpu, "max",
+                "cell `{}` renders the 500000 anchor but is NOT `cpu: max` — 500k under a quota is \
+                 Unsustainable by construction (the M2 defect), so a per-cell grid with 500k must never reach \
+                 a quota'd cell",
+                cell.cell
+            );
+        }
+        // ANTI-FAKE (B′): a SUB-CAMPAIGN-FLOOR anchor (500; or 250 via the smoke's escape hatch) is the D13
+        // PARKED-NODE insurance and may ride ONLY a backoff/`open` cell — a spin/none cell has no parked node,
+        // so a rate below the campaign floor (5000) there is nonsense, and its only effect would be a slow low
+        // point that inflates the matrix cost for nothing. Mirrors the `500000`-only-on-cpu:max guard above.
+        for rate in expected.split(',').filter_map(|r| r.trim().parse::<u64>().ok()) {
+            if rate < 5000 {
+                assert!(
+                    cell.idle == "backoff" || cell.expect_throttle == "open",
+                    "cell `{}` renders the sub-floor anchor {rate} but is neither `backoff` nor `open` — a rate \
+                     below the campaign floor (5000) is the parked-node insurance (B′), derived from \
+                     `Backoff` park_max + timer slack + netstack allowance, and belongs ONLY on a backoff cell",
+                    cell.cell
+                );
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

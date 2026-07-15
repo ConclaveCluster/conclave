@@ -26,8 +26,11 @@ test: check
 #     passes a project binary is EXECUTED against the real parser (rule 2).
 #   * guard_registry      — every must-survive test named in the guard registry still
 #     exists (rule 1b: deleting a safeguard shows up as a deleted row).
+#   * l3c_smoke_windowed_field — the smoke's shared `windowed_field` reads the WINDOW-
+#     BRACKETED throttle delta, not the pod-lifetime one (executes the hazard proof; a
+#     regression to `lifetime_absolute` re-opens the both-backoff false-pass — rule 1b/3).
 guardrails:
-    cargo test --test evidence_transcripts --test shell_invocations --test guard_registry
+    cargo test --test evidence_transcripts --test shell_invocations --test guard_registry --test l3c_smoke_windowed_field
 
 # end-of-slice (pre-commit ONLY): tests + the drift gate.
 # The gate runs for real: it builds and invokes `drift-gate` on each committed floor

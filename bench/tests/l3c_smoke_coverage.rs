@@ -22,9 +22,9 @@
 //!  * the rule is computed from `matrix.json` in Rust, NOT read back from the smoke — a deficient
 //!    `SMOKE_CELLS` fails, it cannot be a mirror of itself;
 //!  * every smoke cell must EXIST in the ratified matrix (a typo fails), so the coverage it claims is real;
-//!  * the three cells the R2 board named explicitly (DEBT-7's coefficient, the single-pod session template,
-//!    the inverted-role geometry) are asserted by name — the tuple rule forces their TUPLES, this pins the
-//!    exact cells the board required.
+//!  * the cells the boards named explicitly (DEBT-7's coefficient, the single-pod session template, the
+//!    inverted-role geometry, and FIND-4.7-2's worst-case D13 backoff cell) are asserted by name — the tuple
+//!    rule forces their TUPLES, this pins the exact cells the boards required.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -40,6 +40,10 @@ struct Cell {
     cpu: String,
     probe: String,
     geometry: String,
+    /// `spin` | `backoff` | `none` — the NODE's duty-loop strategy. **FIND-4.7-2:** carried in the coverage
+    /// tuple so the smoke cannot be blind to the very axis D16 exists to measure. The old tuple omitted it,
+    /// so the smoke exercised ZERO backoff cells and the D13 parked-loop arm first ran on the paid cluster.
+    idle: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,12 +51,16 @@ struct Manifest {
     cells: Vec<Cell>,
 }
 
-/// The three cells the R2 board named as MUST-ADD (P1-5): DEBT-7's coefficient (Burstable cadence), the
-/// single-pod session template, and the inverted-role pod-to-pod geometry that has never run.
+/// The cells the review boards named as MUST-ADD by name. The R2 board (P1-5): DEBT-7's coefficient
+/// (Burstable cadence), the single-pod session template, and the inverted-role pod-to-pod geometry that had
+/// never run. The FIND-4.7-2 board: `gvisor-cpu05-session2pod-backoff` — the WORST-CASE D13 backoff cell
+/// (tight quota + gVisor's userspace netstack + a parked node). The idle-carrying tuple rule forces SOME
+/// backoff cell per tuple, but not this specific worst case; the board named it, so it is pinned here.
 const REQUIRED_SMOKE_CELLS: &[&str] = &[
     "runc-cpumax-cadence-spin",
     "runc-cpu05-session1pod-spin",
     "runc-cpu05-tcp-pod2pod",
+    "gvisor-cpu05-session2pod-backoff",
 ];
 
 fn deploy_dir() -> PathBuf {
@@ -87,14 +95,21 @@ fn qos_class(cpu: &str) -> &'static str {
     if cpu == "max" { "Burstable" } else { "Guaranteed" }
 }
 
-/// The coverage tuple `(geometry, pod-template, QoS-class, runtime)`, as one canonical string.
+/// The coverage tuple `(geometry, pod-template, QoS-class, runtime, idle)`, as one canonical string.
+///
+/// **FIND-4.7-2 added the `idle` dimension.** A backoff cell PARKS the node (`thread::sleep`, not woken by an
+/// arriving frame) — a materially different runtime behaviour that can make every offered rate Unsustainable
+/// ⇒ an empty curve ⇒ the gate refuses ⇒ the cell publishes nothing. That outcome is invisible to a tuple
+/// that folds spin, backoff and none together, and it is exactly the class the R1 campaign discovered EMPTY
+/// ~5 h and one cluster in. Carrying the raw `idle` value forces one smoke cell per distinct idle behaviour.
 fn tuple_of(cell: &Cell) -> String {
     format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}",
         cell.geometry,
         pod_template(&cell.probe, &cell.geometry),
         qos_class(&cell.cpu),
-        cell.runtime
+        cell.runtime,
+        cell.idle
     )
 }
 
@@ -186,10 +201,12 @@ fn the_smoke_covers_every_ratified_geometry_pod_template_qos_runtime_tuple() {
     );
 }
 
-/// PROVES (**the three cells the R2 board named explicitly are in the smoke**): the tuple rule above forces
-/// each of their TUPLES, but the board named these exact cells for reasons the tuple does not capture —
+/// PROVES (**the cells the boards named explicitly are in the smoke**): the tuple rule above forces each of
+/// their TUPLES, but the boards named these exact cells for reasons the tuple does not capture —
 /// `runc-cpumax-cadence-spin` IS DEBT-7's coefficient cell, `runc-cpu05-session1pod-spin` is the single-pod
-/// session control template, and `runc-cpu05-tcp-pod2pod` is the inverted-role geometry that has never run.
+/// session control template, `runc-cpu05-tcp-pod2pod` is the inverted-role geometry that had never run, and
+/// `gvisor-cpu05-session2pod-backoff` is the WORST-CASE D13 backoff cell (FIND-4.7-2) — the tuple rule forces
+/// some backoff cell per tuple, but not this specific tight-quota gVisor-netstack parked-node one.
 #[test]
 fn the_smoke_runs_the_cells_the_r2_board_named_by_name() {
     let smoke: BTreeSet<String> = smoke_cells().into_iter().collect();
@@ -201,10 +218,10 @@ fn the_smoke_runs_the_cells_the_r2_board_named_by_name() {
     missing.sort_unstable();
     assert!(
         missing.is_empty(),
-        "the R2 board (P1-5) named these cells as MUST-ADD to the smoke, and they are absent from \
+        "the review boards named these cells as MUST-ADD to the smoke, and they are absent from \
          SMOKE_CELLS:\n  {}\n(runc-cpumax-cadence-spin = DEBT-7's coefficient; runc-cpu05-session1pod-spin = \
-         the single-pod session template; runc-cpu05-tcp-pod2pod = the inverted-role geometry that has never \
-         run.)",
+         the single-pod session template; runc-cpu05-tcp-pod2pod = the inverted-role geometry that had never \
+         run; gvisor-cpu05-session2pod-backoff = FIND-4.7-2's worst-case D13 backoff arm.)",
         missing.join("\n  ")
     );
 }

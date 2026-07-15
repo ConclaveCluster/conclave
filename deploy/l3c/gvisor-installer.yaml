@@ -64,7 +64,11 @@ spec:
       # DaemonSet, not product code — privilege here says nothing about the product's D11 posture.
       initContainers:
         - name: install-runsc
-          image: public.ecr.aws/amazonlinux/amazonlinux:2023
+          # SEC-3 / FIND-2-1: PINNED BY DIGEST — this initContainer runs `privileged: true` + `hostPID`,
+          # `nsenter`s to pid 1 and restarts the host's containerd. A mutable `:2023` tag is exactly the trust
+          # a most-privileged supply-chain step must not extend. Digest is the linux/arm64/v8 manifest of
+          # `public.ecr.aws/amazonlinux/amazonlinux:2023` (via `docker buildx imagetools inspect`, 2026-07-14).
+          image: public.ecr.aws/amazonlinux/amazonlinux:2023@sha256:7987b50e4c77953a22535d2bb054dd80feb7a2e8b531eb092df3d3063f0cb4f8
           securityContext:
             privileged: true
           command: ["/bin/bash", "-euxo", "pipefail", "-c"]
@@ -88,16 +92,26 @@ spec:
                 command -v "$t" >/dev/null || { echo "!!! required tool '$t' is MISSING from this image"; exit 1; }
               done
 
-              # gVisor for aarch64 — Graviton. The sha512 files are fetched and CHECKED; an unverified
-              # binary running as the sandbox under a measurement we intend to publish is not acceptable.
-              URL="https://storage.googleapis.com/gvisor/releases/release/latest/aarch64"
+              # ★ SEC-3 / FIND-2-1: the runsc supply chain is PINNED. ★ gVisor for aarch64 (Graviton), from a
+              # DATED release — NOT the mutable `latest` — verified against a sha512 COMMITTED IN THIS MANIFEST,
+              # never the `.sha512` co-fetched from the same origin as the binary. A same-origin checksum is
+              # TOFU: it catches CORRUPTION, never SUBSTITUTION (a swap replaces both). A committed hash catches
+              # both — a swapped binary at storage.googleapis.com no longer matches the hash a reviewer approved
+              # here, and the initContainer dies (⇒ `rollout status` fails ⇒ the smoke fails for $0.50, before
+              # the matrix). The hashes were obtained OUT-OF-BAND (2026-07-14): the dated-release binaries were
+              # downloaded and their sha512 computed LOCALLY, confirmed aarch64 ELF, and cross-checked against
+              # gVisor's published `.sha512`; `latest` resolved to this same 20260706 release. (cosign was
+              # unavailable at pin time, so FIND-2-1 option (a) — the committed out-of-band hash — is used.)
+              URL="https://storage.googleapis.com/gvisor/releases/release/20260706/aarch64"
+              RUNSC_SHA512="a4962fe56ee62c841c270443a3617b6626db3fb282e65793f6762df78b3209304dfe2e094e524b3d2b4c781c05b1b95744ce9fe50b49edee43090b27c2956c4b"
+              SHIM_SHA512="2ddb4eacc5a30e2aadf882b6dfa86b579ce46861f0cd13bc415c18b88d9c4d8309ec0bc7ddfe741b2fb5747af6c9f2f736e2169c1a46fb6f1a227f4b8962a88b"
               cd /tmp
               curl -fsSLO "${URL}/runsc"
-              curl -fsSLO "${URL}/runsc.sha512"
               curl -fsSLO "${URL}/containerd-shim-runsc-v1"
-              curl -fsSLO "${URL}/containerd-shim-runsc-v1.sha512"
-              sha512sum -c runsc.sha512
-              sha512sum -c containerd-shim-runsc-v1.sha512
+              # Verify against the COMMITTED hash (from git), NOT a co-fetched `.sha512`. A mismatch exits
+              # non-zero under `set -e` — a substituted binary never reaches the host.
+              printf '%s  runsc\n' "$RUNSC_SHA512" | sha512sum -c -
+              printf '%s  containerd-shim-runsc-v1\n' "$SHIM_SHA512" | sha512sum -c -
 
               chmod a+rx runsc containerd-shim-runsc-v1
               cp runsc containerd-shim-runsc-v1 /host/usr/local/bin/
@@ -179,7 +193,9 @@ spec:
         # The install happens in the initContainer; this just parks so the DaemonSet stays Ready and we can
         # see at a glance which nodes finished.
         - name: pause
-          image: public.ecr.aws/eks-distro/kubernetes/pause:3.9
+          # SEC-3 / FIND-2-1: PINNED BY DIGEST (linux/arm64 manifest of `pause:3.9`, 2026-07-14). Even the
+          # park container of a privileged, hostPID DaemonSet is part of the campaign's supply chain.
+          image: public.ecr.aws/eks-distro/kubernetes/pause:3.9@sha256:7fb46ae767414da712554b994f83eeb2b1f1ddf9c4169c4bbe08d7562dbea119
       volumes:
         - name: host-usr-local-bin
           hostPath:

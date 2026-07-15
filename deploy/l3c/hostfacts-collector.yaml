@@ -63,6 +63,10 @@ spec:
       containers:
         - name: collector
           image: __IMAGE__
+          # SEC-1: the ref is a `tag@sha256:…`, so containerd resolves BY DIGEST regardless of pull policy;
+          # belt-and-braces so the node reuses the pulled bytes. `require_running_image_digest` binds every
+          # collector's reported imageID to the smoke's receipt, on all N nodes.
+          imagePullPolicy: IfNotPresent
           securityContext:
             privileged: true
             # The image's default user is 10001 (D11: the PRODUCT runs unprivileged). The INSTRUMENT is not

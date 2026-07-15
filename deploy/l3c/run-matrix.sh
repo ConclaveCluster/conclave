@@ -148,6 +148,30 @@ to_millicores() { # <cpu-label>
     printf '%d' "$((whole * 1000 + 10#$frac))"
 }
 
+# FIND-4.7-3: the offered-rate grid a cell sweeps — its OWN `rates` when the ratified matrix gives it one,
+# else the global `$RATES`. Defined in ONE place so `floor_command` and the smoke's low-anchor assertion
+# (`smoke.sh`) cannot disagree about what a cell sweeps.
+#
+# WHY A PER-CELL GRID EXISTS: the 4 `cpu: max` ring/log cells have NO rate in common with their committed D10
+# baselines (the campaign grid is 5000–100000; `inproc-ring-rt` is [500k…8M], `log-apply-rt` is [500k…8M]),
+# so their curves could not be diffed against the frozen ruler at any point — defeating the cpu:max tier's
+# whole purpose (the delta vs the pinned rig, ENVELOPE §1d). Those cells add `500000` — present in BOTH
+# committed grids and sustainable unquota'd on c7g.xlarge — so the diff has an anchor. It is NEVER added to a
+# `cpu=0.5` cell: 500k under a 0.5 quota is Unsustainable by construction (that is the M2 defect the low grid
+# fixed). The escape hatch of FIND-4.7-2 rides the SAME field: a backoff SESSION cell may be given a
+# LOWER anchor (e.g. `250,…`) if the smoke shows its low anchor does not sustain — a decision the smoke makes,
+# never a grid pre-applied here. The RATIFIED value is asserted against what the runner RENDERS by
+# `bench/tests/l3c_matrix_manifest.rs` (CLAUDE.md rule 7).
+cell_rates() { # <exec-json>
+    local r
+    r=$(field "$1" rates)
+    if [ "$r" = "null" ] || [ -z "$r" ]; then
+        printf '%s' "$RATES"
+    else
+        printf '%s' "$r"
+    fi
+}
+
 # ── COMMAND LINES. Derived in ONE place from the ratified cell, so a probe cannot be enumerated one way and
 #    executed another.
 #
@@ -163,9 +187,11 @@ to_millicores() { # <cpu-label>
 #   these addresses produce.
 floor_command() { # <exec-json> <key> <mode: solo|listen-loopback|listen-podip|peer> <peer-ip>
     local exec_json="$1" key="$2" mode="$3" peer_ip="$4"
-    local probe idle note wire=""
+    local probe idle note wire="" rates
     probe=$(field "$exec_json" probe)
     idle=$(field "$exec_json" idle)
+    # FIND-4.7-3: the cell's OWN grid when the matrix ratified one, else the global $RATES.
+    rates=$(cell_rates "$exec_json")
     note="L3.C cell=$(field "$exec_json" cell) replica=$(field "$exec_json" replica) run=$(field "$exec_json" run) (D16; DISCLOSED, NON-GATING)"
 
     case "$mode" in
@@ -189,17 +215,17 @@ floor_command() { # <exec-json> <key> <mode: solo|listen-loopback|listen-podip|p
     case "$probe" in
     ring | framed)
         printf 'floor --probe %s --rates %s --n %s --mark-window %s --out %s/%s.json --env-note "%s" --run "%s"' \
-            "$probe" "$RATES" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
+            "$probe" "$rates" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
         ;;
     # M3: `--read-timeout 30`. The committed default is 1 s, and a >1 s CFS-throttle stall would become a
     # LostSample that VOIDS THE WHOLE RATE — deleting the exact tail this campaign came for.
     tcp | tcp-pod2pod)
         printf 'floor --probe tcp %s --rates %s --n %s --read-timeout 30 --mark-window %s --out %s/%s.json --env-note "%s" --run "%s"' \
-            "$wire" "$RATES" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
+            "$wire" "$rates" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
         ;;
     log)
         printf 'floor --probe log --idle %s --rates %s --n %s --mark-window %s --out %s/%s.json --env-note "%s" --run "%s"' \
-            "$idle" "$RATES" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
+            "$idle" "$rates" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
         ;;
     cadence)
         printf 'floor --probe cadence --idle %s --duration %s --mark-window %s --out %s/%s.json --env-note "%s" --run "%s"' \
@@ -209,7 +235,7 @@ floor_command() { # <exec-json> <key> <mode: solo|listen-loopback|listen-podip|p
         # `--idle` is NOT passed: floor's session arm ignores it (the NODE takes its own `--idle`), and a flag
         # that is accepted-and-ignored reads as a label somebody set.
         printf 'floor --probe session %s --rates %s --n %s --read-timeout 30 --mark-window %s --out %s/%s.json --env-note "%s" --run "%s"' \
-            "$wire" "$RATES" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
+            "$wire" "$rates" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
         ;;
     *)
         probe_die "unknown probe \`$probe\` in the ratified matrix — the runner REFUSES to invent a command
@@ -527,10 +553,28 @@ execute_one() { # <exec-json> <node>
     local sweep_phase
     sweep_phase=$(wait_pod_phase "$floor_pod" 1500 Succeeded)
     if [ "$sweep_phase" != "Succeeded" ]; then
-        printf '  !!! %s: %s did not Succeed (phase=%s) — NOT published. Logs:\n' \
+        printf '  !!! %s: %s did not Succeed (phase=%s) — NOT published.\n' \
             "$key" "$floor_pod" "$sweep_phase" >&2
-        if ! kubectl logs "pod/$floor_pod" --all-containers --tail=40; then
-            printf '  !!! %s: …and its logs are unreadable too\n' "$key" >&2
+        # ── B′ / EVIDENCE PRESERVATION (additive, NOT a gating change). `floor` writes its `--out` artifact
+        #    UNCONDITIONALLY — "the artifact is written EVEN when invalid — it is the evidence of what went
+        #    wrong" (floor.rs) — but this branch used to SKIP the fetch, so that evidence DIED with the
+        #    ephemeral cluster, contradicting floor's own design. ARCHIVE the logs and the artifact best-effort
+        #    for a re-examiner, then STILL fail the cell. The archived artifact is NEVER handed to the gate and
+        #    NEVER published (it is `<key>.failed-artifact.json`, a name nothing downstream reads); a genuinely
+        #    crashed pod that wrote nothing simply leaves nothing to archive — recorded, never swallowed.
+        if kubectl logs "pod/$floor_pod" --all-containers >"$OUT/${key}.failed.log" 2>&1; then
+            printf '  archived logs → %s (last 40 lines):\n' "$OUT/${key}.failed.log" >&2
+            tail -n 40 "$OUT/${key}.failed.log" >&2
+        else
+            printf '  !!! %s: …and its logs are unreadable too (nothing to archive)\n' "$key" >&2
+        fi
+        if kubectl exec -n kube-system "$collector" -- test -s "${OUT_DIR_IN_POD}/${key}.json"; then
+            if fetch_from_node "$collector" "${OUT_DIR_IN_POD}/${key}.json" "$OUT/${key}.failed-artifact.json"; then
+                printf '  archived the failed cell'"'"'s artifact → %s (evidence ONLY, never gated, never published)\n' \
+                    "$OUT/${key}.failed-artifact.json" >&2
+            fi
+        else
+            printf '  %s: no artifact on the node to archive (the pod wrote none before it failed)\n' "$key" >&2
         fi
         failed=1
     fi
@@ -680,23 +724,35 @@ require_preflight() {
     printf 'PREFLIGHT-OK accepted: image=%s (git provenance=%s)\n' "$image" "$(jq -r '.git' "$PREFLIGHT")"
 }
 
-# ── P2-8: bind the receipt to the IMAGE DIGEST. Run AFTER the collector rolls out (its imageID is only
-#    readable when it is running). A re-pushed mutable tag between the smoke and this run would otherwise
-#    validate one image and run another.
+# ── P2-8 / SEC-1: bind the receipt to the IMAGE DIGEST, on EVERY measured node's collector — not just
+#    `.items[0]`. The campaign runs N=3 replicas, one collector per node, and the ~54 SUBJECT pods carry the
+#    tag@digest ref that `build-image.sh` now emits, so containerd resolves them BY DIGEST regardless of pull
+#    policy. But a mutable tag can still be re-pushed between the smoke and this run, and a collector that
+#    happened to pull earlier would run OLD bytes while a peer runs new ones. Checking a single item would
+#    authenticate ONE of three nodes and leave the other two — where cells actually run in parallel — bound to
+#    nothing. Run AFTER the collector rolls out (its imageID is only readable when it is Running).
 require_running_image_digest() {
-    local running receipt
-    running=$(kubectl get pods -n kube-system -l name=l3c-hostfacts \
-        -o jsonpath='{.items[0].status.containerStatuses[0].imageID}')
+    local receipt running_ids id count
     receipt=$(jq -r '.image_digest' "$PREFLIGHT")
-    [ -n "$running" ] || probe_die "cannot read the running collector's imageID — the receipt cannot be bound
-  to the image DIGEST (P2-8). The collector is not reporting a container status."
-    [ "$running" = "$receipt" ] || probe_die "the smoke validated collector image DIGEST
+    [ -n "$receipt" ] || probe_die "the preflight receipt carries no image_digest — nothing to bind the
+  running collectors to (P2-8)."
+    running_ids=$(kubectl get pods -n kube-system -l name=l3c-hostfacts \
+        -o jsonpath='{range .items[*]}{.status.containerStatuses[0].imageID}{"\n"}{end}' | sed -n '/[^[:space:]]/p')
+    [ -n "$running_ids" ] || probe_die "no collector is reporting a container imageID — the receipt cannot be
+  bound to the image DIGEST (P2-8). No l3c-hostfacts pod is Running with a container status."
+    count=0
+    while IFS= read -r id; do
+        count=$((count + 1))
+        [ "$id" = "$receipt" ] || probe_die "the smoke validated collector image DIGEST
     $receipt
-  but the collector now running on the matrix cluster is
-    $running
-  A mutable tag ($IMAGE) was re-pushed between the smoke and this run — the smoke validated a DIFFERENT image.
-  Re-run the smoke against the image this matrix will actually use."
-    printf 'IMAGE-DIGEST accepted: %s\n' "$running"
+  but a collector now running on the matrix cluster reports
+    $id
+  A mutable tag ($IMAGE) was re-pushed between the smoke and this run — the smoke validated a DIFFERENT image,
+  or the N collectors do not all run the same bytes. Re-run the smoke against the image this matrix will use."
+    done <<EOF
+$running_ids
+EOF
+    printf 'IMAGE-DIGEST accepted on %s collector(s): %s\n' "$count" "$receipt"
 }
 
 main() {
@@ -719,6 +775,15 @@ main() {
 
     require_tool kubectl jq sed
     IMAGE="${IMAGE:?set IMAGE to the ECR ref}"
+    # SEC-7: `$IMAGE` is substituted into every manifest by `render()`, which builds a `sed s|__IMAGE__|…|`.
+    # The components `build-image.sh` produces cannot contain these, but a HAND-TYPED `IMAGE` is the intended
+    # input path, and a `|` would break out of the sed replacement (an `&` its own hazard). The `@` in the new
+    # `tag@digest` ref is fine — it is not in the set. The guarantee lives where the assumption is USED.
+    case "$IMAGE" in
+    *[\|\&\\]*) probe_die "IMAGE contains one of \`| & \\\` — it is substituted into every manifest via a
+  \`sed s|__IMAGE__|\$IMAGE|\` and those characters would break the replacement. A legitimate ECR ref
+  (\`<acct>.dkr.ecr.<region>.amazonaws.com/<repo>:<tag>@sha256:<digest>\`) contains none of them." ;;
+    esac
     require_preflight
     mkdir -p "$OUT" "$OUT/manifests"
 
@@ -735,13 +800,19 @@ main() {
     render "$HERE/hostfacts-collector.yaml" "IMAGE=$IMAGE" | kubectl apply -f -
     kubectl -n kube-system rollout status ds/l3c-hostfacts --timeout=5m
 
-    # The GATE must EXIST where we will run it. A bare `l3c-verify` that is not there exits 127, the `if`
-    # takes the else branch, and EVERY cell prints "REFUSED" — a missing binary masquerading as the gate.
-    local first_collector
-    first_collector=$(kubectl get pods -n kube-system -l name=l3c-hostfacts -o jsonpath='{.items[0].metadata.name}')
-    [ -n "$first_collector" ] || probe_die "no l3c-hostfacts pod exists — no cell could be authenticated"
-    kubectl exec -n kube-system "$first_collector" -- l3c-verify --help >/dev/null \
-        || probe_die "l3c-verify is not runnable inside the collector pod — the gate would be a missing binary"
+    # The GATE must EXIST where we will run it, ON EVERY NODE — a bare `l3c-verify` that is not there exits
+    # 127, the `if` takes the else branch, and EVERY cell prints "REFUSED": a missing binary masquerading as
+    # the gate. SEC-1: the gate runs on EACH collector (the window marks' host-set mtimes exist only on that
+    # node), and the N replicas run in parallel, so probing `.items[0]` alone leaves two nodes' gates unproven.
+    local all_collectors collector
+    all_collectors=$(kubectl get pods -n kube-system -l name=l3c-hostfacts \
+        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sed -n '/[^[:space:]]/p')
+    [ -n "$all_collectors" ] || probe_die "no l3c-hostfacts pod exists — no cell could be authenticated"
+    for collector in $all_collectors; do
+        kubectl exec -n kube-system "$collector" -- l3c-verify --help >/dev/null \
+            || probe_die "l3c-verify is not runnable inside collector $collector — the gate would be a missing
+  binary on that node, and every cell run there would be REFUSED after the run is paid for."
+    done
 
     # P2-8: NOW that the collector is running, bind the smoke's receipt to the image DIGEST it actually runs.
     require_running_image_digest
