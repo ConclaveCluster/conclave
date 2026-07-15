@@ -1,0 +1,165 @@
+# L3.C-4 FIX DESIGN — four defects the FF5 smoke caught on the first live EKS run (`f3f2e98`)
+
+> The mandatory smoke (FF5) ran on a real one-node EKS c7g.xlarge + gVisor cluster against image `f3f2e98`
+> and did its job: it caught FOUR real, matrix-blocking measurement defects (preflight=FAILED) before the paid
+> 315-cell matrix — plus one genuine REFUTATION disclosed per rule 6. Evidence: `deploy/l3c/evidence/smoke-f3f2e98.md`
+> + `deploy/l3c/smoke-results/` (per-cell `*.verify.txt`, `*.hostfacts.jsonl`, `preflight-ok.json`). Root-cause
+> analysis (proven from collector data) in the session finding notes. Design below is the aeron-distributed-architect's,
+> reconciled through the RC1-8 rules / D11 / measure-first / the determinism spine. **SPEC wins; the drift gate
+> re-earns every claim; the operator ratifies the matrix.json revisions (rule 7).**
+
+## The calibration-phase framing (name it, per architect)
+The campaign is formally a **two-phase pre-registered design**: the smoke is the **CALIBRATION phase** (it measures
+each venue's per-class ceilings + demands), whose outputs the operator RATIFIES into `matrix.json`, executable
+oracles bind (rule 7), and the matrix then MEASURES against a fixed grid. B′ (backoff 500 anchor) and M4 (measured
+demand) were already this pattern; buckets 2+3 generalize it. L4/L5 reuse it deliberately.
+
+## LOAD-BEARING CLAIM REGISTER (rule 1 — an `inference` row with an empty ratio cell is a HARD REVIEW FAILURE)
+| # | claim | type | evidence |
+|---|---|---|---|
+| 1 | gVisor cpu=0.5 tcp sustainable ceiling ≈ 3947 ops/s | `world-fact` | `[E:smoke-…]` `gvisor-cpu05-tcp-n1-r1.failed.log` RUN INVALID achieved=3947 |
+| 2 | gVisor cpu=0.5 tcp-pod2pod ceiling ≈ 4642 ops/s | `world-fact` | `gvisor-cpu05-tcp-pod2pod-n1-r1.failed.log` achieved=4642 |
+| 3 | gVisor cpu=0.5 session2pod-spin ceiling ≈ 558 ops/s | `world-fact` | `gvisor-cpu05-session2pod-spin-n1-r1.failed.log` achieved=558 |
+| 4 | gVisor cadence pod-slice demand ≈ 1722 mc (runc 932) | `world-fact` | `preflight-ok.json` `.findings.measured_demand_gvisor-cpumax-cadence-spin` |
+| 5 | claim13 REFUTED: gVisor 0 throttled periods at boot AND steady-state | `world-fact` | `preflight-ok.json` claim13_* (boot_tax 107301 µs, 0 throttle) |
+| 6 | B′ 500 anchor SUSTAINS under gVisor cpu=0.5 backoff (p99 1.17 ms < 2 ms) | `world-fact` | `gvisor-cpu05-session2pod-backoff-n1-r1.json` curve[500].p99=1173503 |
+| 7 | **one bracket-eligible sample ⇒ the gate's per-sample PRE-bracket refusals all pass — PER ROLE** | **`inference`** | **The biconditional is PER-ROLE, not universal (security FIND-1-1 corrected this): the gate applies the FULL per-sample checks (`check_container_cgroup` + restart/sandbox/pod-cgroup) ONLY to the SUBJECT series (`--host-facts`); the INSTRUMENT/peer series (`--instrument-facts`) gets only `check_instrument_facts` (bracket = pod_cgroup Present). So there are TWO predicates: `is_bracket_eligible` ≡ the gate's SUBJECT pre-bracket acceptance (5 conditions), proven by the A2 subject-role lockstep test; `is_instrument_bracket_eligible` ≡ the gate's INSTRUMENT bracket acceptance (pod_cgroup Present), proven by the instrument-role lockstep test. BOTH evaluated over the REAL producer's bytes through the REAL gate (rule 3). Applying the full subject predicate to the peer file (the original bug) is STRICTER than the gate ⇒ the biconditional is false for the peer ⇒ a valid two-pod cell spuriously times out (fail-closed, never a false publish). The instrument is NOT subject to the container-cgroup race (its pod slice appears early), so its weaker predicate is correct, not a shortcut. Ratio per role: waiter-eligible(sample, role) ↔ gate-accepts(sample, role) is the SAME boolean fn for that role.** |
+| 8 | **demand `measured_demand_mc` (first→last PRESENT sample) ≈ steady demand (boot immaterial)** | **`inference`** | **107301 µs boot CPU / ~20 s span ≈ +5 mc on 1722 ⇒ <0.3%; within M4's 20% band. Derivation written; not gated on.** |
+| 9 | streaming gate verdict ≡ load-all-then-verdict, on the SAME bytes | **`inference`** | **brackets are order-independent extrema (`max_by_key`/`min_by_key`, `:565-575`); a single-pass fold tracking best-before/best-after + incremental binding folds ⟹ identical `(bracket, bindings)` ⟹ identical verdict. Proven by the ~100k-line synthetic-series behavioral-equivalence test.** |
+| 10 | gvisor-cpu3-cadence-spin schedulability (3500m Guaranteed fits the node) | **`UNVERIFIED`** | **needs a live `kubectl describe node` allocatable read during re-smoke (rule 8). The ~3695 mc figure in `run-matrix.sh:88` has no transcript. The cell is DROPPED regardless (illegal under 2× demand); this only decides whether the covariate is recoverable on a bigger box.** |
+
+---
+
+## BUCKET 0 — smoke.sh heredoc backtick (trivial, no ceremony — per operator's proportionality call)
+`smoke.sh:132` unquoted heredoc evaluated two backticked words in YAML comments. Cosmetic (measurement valid,
+verified). FIX: **escape/remove the two backticks; no new lib/test.** (Audited: sole instance; `run-matrix.sh:752`
+is a single-variable body, safe.) Fold into this slice's first commit.
+
+## BUCKET 1 — container-cgroup race → OBSERVED-RENDEZVOUS on the collector's own output (HARNESS + repo; rebuild)
+ROOT: the gate's PRE-window bracket takes the last sample ≤ `begin_ns`; the container scope cgroup becomes
+host-observable a few ms AFTER `.sweep-begin` (pod slice precedes container scope; 20 Hz collector lag). Coin flip
+(proven: passing cell present −9 ms vs failing +15 ms). Rule 5: `lookup-failed ≠ absent ≠ 0`, gate fail-closes correctly.
+DESIGN (Aeron `isDriverActive` heartbeat-await lineage, NOT LoadTestRig warm-up — warm-up is open-loop vs the
+collector cadence, a rule-7 hazard):
+- `floor` gains repeatable `--await-observed <facts-file>`. Before `stamp_window(Begin)` (`floor.rs:124`; cadence
+  `:498`): poll the file for ≥1 **bracket-eligible** sample; bounded ~60 s timeout; **fail-closed** with a named
+  refusal; print `observed-rendezvous satisfied after N ms` (RC8 positive control — a silent no-op wait is the
+  probe's silence).
+- **Bracket-eligibility = ONE shared fn `is_bracket_eligible(&HostFacts) -> bool` in `bench/src/hostfacts.rs`** =
+  EXACTLY the gate's per-sample pre-bracket requirements. TRUE iff ALL FIVE (pinned by the Step-2 tests against the
+  REAL gate): (1) `pod_cgroup` Present; (2) `sandbox_evidence` Present, non-empty, AND derives to a known identity
+  (Runc|Runsc, not Unknown); (3) `restart_count == Present(0)` (non-zero OR non-Present ⇒ ineligible — a restarted
+  attempt's CPU is in the counters); (4) `container_cgroup` Present, OR (AbsentByConstruction AND derived sandbox ==
+  Runsc); (5) **the producer's `sandbox` claim string == the evidence-derived identity string.** Producer + gate +
+  waiter share the TYPE AND the PREDICATE ⇒ cannot drift (claim 7). Unit test proves eligibility ≡ gate pre-bracket
+  acceptance. **★ Condition 5 is LOAD-BEARING, not over-coupling:** the gate emits `REFUSE sandbox` on a
+  claim-vs-evidence disagreement (a per-sample pre-bracket refusal), so the biconditional (claim 7) is only TOTAL if
+  eligibility requires it too; the honest collector derives claim and evidence from ONE fn so it never rejects a real
+  sample — it only keeps the `iff` total against a tampered/synthetic sample. Dropping it turns the gate-agreement
+  test RED. (Deliberately NOT in the predicate: `runtime_version` — gated only on the `after` bracket, read once at
+  collector start, never flips mid-race; `sandbox_platform` — disclosed, never gated.)
+- **Symmetric END await**: after `stamp_window(End)`, await one eligible sample with `sampled_at ≥ end_ns` before
+  exit. The gate needs a POST bracket too (`bracket()`); the smoke only hit PRE, but POST survives today by teardown
+  timing, not construction. Verify from the jsonl whether post-end samples show the container present.
+- Geometry wiring (WHO marks unchanged — the sweeper, one marker): single-pod → `--await-observed /facts/<key>.jsonl`;
+  two-pod → that + `/facts/<key>-peer.jsonl` (the peer instrument bracket, `check_instrument_facts :624-646`, is the
+  same race class); session1pod driver awaits `<key>.jsonl` (becomes eligible only when the collector resolves the
+  `conclave-node` container — the `containers:["driver"]` flavor).
+- Pod templates mount `/facts` **readOnly**. NO collector change. The D6 per-execution `rm` already covers the awaited
+  object (no new artifact ⇒ no stale-beacon lifecycle bug). Gate UNCHANGED, sole authority: a wrong rendezvous can only
+  waste a cell (refused in ~60 s), never publish falsely.
+- ★ THE gVisor READ-DIRECTION ASSUMPTION (load-bearing; corrected per cloud FIND) ★: the fix has the sandboxed
+  SUBJECT read bytes the host collector APPENDS after the subject started — **host-append → sandbox-read**, a NEW
+  direction. (Do NOT justify it by the window-marks mechanism: that is the OPPOSITE direction — subject WRITES, host
+  READS by mtime.) It works because runsc serves bind/volume mounts with `--file-access-mounts=shared` (revalidate-on-
+  access, so host appends are visible), which is the DEFAULT and the `gvisor-installer.yaml` runsc registration writes
+  no options block, so it inherits it; `floor` re-opens the file each poll, so revalidation surfaces the growing file.
+  Because runsc is **version-pinned** (`release-20260706`), that default is FIXED for us — no future flip under us, so
+  NO option-pin is needed (it would be redundant with the version pin). This assumption is not asserted-and-trusted: it
+  is **empirically GATED by the re-smoke** — a gVisor cell's `observed-rendezvous satisfied` line is a REQUIRED gated
+  verdict (a gofer-read failure ⇒ 60 s timeout ⇒ failed publish ⇒ the matrix refuses to start), so it cannot reach the
+  paid 315-cell matrix unverified (RC8 / rule 3: the real thing runs before we pay). ★ RE-SMOKE OBLIGATION: the
+  rendezvous gated verdict MUST cover a gVisor cell specifically. ★
+REJECTED: gate-walks-bracket-forward (weakens rule 5), fixed sleep (open-loop, copies collector cadence), initContainer
+(chicken-egg: the container cgroup can't exist before the app container), collector-written beacon (new artifact
+lifecycle + 2nd predicate location).
+ASSERTIONS: offline — `--await-observed` fixture test (fail-closed on ineligible-only; proceeds on eligible, BOTH runc
+and gVisor AbsentByConstruction shapes); eligibility↔gate consistency unit test; `shell_invocations.rs` auto-covers the
+new flag. Smoke — gated verdict: every cell's floor log carries the rendezvous-satisfied line + zero pre-bracket
+window/container-cgroup refusals.
+
+## BUCKET 2 — gVisor cpu=0.5 ceilings → per-(geometry×runtime×quota) RATIFIED anchors (CONFIG; no rebuild)
+The committed grid starts at 5000; gVisor+0.5-quota ceilings are geometry-specific (claims 1-3). Empty curves ⇒ no data.
+DESIGN (fixed grid stays; values become smoke-calibrated — B′ generalized; Aeron never auto-discovers rate mid-run):
+- Per-cell `rates` (the B′ `cell_rates` mechanism) derived by a WRITTEN rule: geometric ladder capped at ~C/2 of the
+  class's measured ceiling C (NOT 0.8-0.9×C — N=1 ceilings vary, a boundary anchor flakes); ≥1 rate shared with the
+  sibling arm; **exactly ONE above-ceiling anchor** (its achieved throughput IS the measured ceiling = the D4 throughput
+  half + the D17 shed record — the correct D17 contribution; graceful-shedding BEHAVIOR is §6's oracle at load-bearing
+  rungs, NOT this campaign with fake curves).
+- PROPOSED values (operator ratifies): gvisor-cpu05-tcp + tcp-pod2pod → `500,1000,2000,5000`; gvisor-cpu05-session2pod-spin
+  → `100,250,5000`. (500 = 0.9×C for the SPIN cell ⇒ too high; B′'s validated 500 is BACKOFF-only, don't borrow across the
+  idle axis.) cpu:max cells UNTOUCHED (500000 D10-ruler overlap preserved).
+- OPTIONAL (operator): add `500` to the runc-cpu05 siblings for same-rate gVisor-vs-runc comparison (hypothesis b). Cost:
+  DEBT-4 ⇒ ~100 s/point ×3×3. Recommend just `500`.
+ASSERTIONS: (a) generalize `backoff_curve_nonempty_at_low_anchor` (`smoke.sh:455-468`) to EVERY quota'd smoke cell
+(mechanism, rule 6; how-much stays disclosed). (b) NEW receipt field + preflight tooth (M4 mirror): smoke records each
+class's measured ceiling; `require_preflight` refuses if any quota'd cell's LOWEST anchor > ½ its class's measured ceiling
+(integer-exact). This is the oracle binding the ratified rates to reality (rule 7).
+REJECTED: in-cell pre-probe (rule 7 + destroys N×M comparability + burns quota'd CPU), global grid lowering (hours across
+315 execs), empty cells (deletes the gVisor-under-quota tail D16 exists for).
+
+## BUCKET 3 — gVisor demand under-declared → runtime-aware D9 derivation (CONFIG + oracle; no rebuild)
+`l3c_matrix_manifest.rs:380-390` derives demand from `(probe, geometry)` only — runtime-blind (FIND-2-8), measured 1722
+vs 1000. Sentry tax is real pod-slice physics (M9 enforcement point), not a fudge.
+DESIGN: derivation becomes `(runtime, probe, geometry)`: gVisor = runc-derived + MEASURED sentry tax (722 mc for cadence).
+Ratify the 5 gVisor cadence cells at **1750 mc** (headroom: M4 tolerates up to 2187 next smoke; exactly-1722 leaves zero
+margin). Footnote (claim 8): `measured_demand_mc` spans pod-lifetime incl. boot ≈ +5 mc, immaterial.
+- CONSEQUENCE 1: `gvisor-cpu3-cadence-spin` becomes ILLEGAL (`1750×2=3500 > 3000` under `no ⇒ demand ≤ 0.5×quota`). The
+  oracle working — DO NOT soften. RESOLUTION (ranked): **DROP the cell** (M20 precedent); `gvisor-cpumax-cadence-spin`
+  remains gVisor's unthrottled control. The dropped covariate ("does quota ATTACHMENT alone cost under gVisor when not
+  binding?") is a DISCLOSED gap, unanswerable at 2× on a 4-vCPU node (needs quota ≥3.5 CPU). Schedulability = claim 10
+  UNVERIFIED. Rejected: weaken 2× (forbidden, rule 1b); bigger instance (venue fork, defer).
+- CONSEQUENCE 2: gVisor cpumax cadence request → 1750m (single-pod, schedulable). Two-pod gVisor cpumax stay 1000
+  (unmeasured ⇒ M4 skips; direction-safe — under-declared demand only endangers `no`-with-quota cells, the only one was
+  cpu3). Record all cpu:max measured demands as receipt FINDINGS (data exists), but DO NOT extend M4's gating scope this
+  slice (gating half the matrix off N=1 forces mass re-ratification for no safety gain). Flag for NEXT ratification: a
+  two-pod gVisor class measuring >~1695 mc ⇒ subject+DRIVER_CPU 2000m exceeds allocatable ⇒ re-run the co-scheduling check.
+
+## BUCKET 4 — l3c-verify OOM (exit 137) → STREAM the series, O(1) memory (HARNESS; rebuild)
+ROOT: `load_series` (`l3c-verify.rs:1538-1559`) `read_to_string` + `Vec<HostFacts>`; a 63 MB / 14.8k-line series (long
+gVisor+quota backoff sweep at 20 Hz) blows the collector's Guaranteed **128Mi** limit. The limit is rule 4 working — KEEP it.
+DESIGN: single-pass streaming fold over `BufReader::lines()` AFTER `load_window` (window known). Per line: parse fail-closed
+(same line-numbered messages — tests read gate output); fold `bind_series_to_the_run` (`:447-513`) checks incrementally
+(schema, cell, pod-uid distinct-set — bounded); maintain best-before (max `sampled_at ≤ begin`) + best-after (min `≥ end`)
+as ORDER-INDEPENDENT extrema (match the current `bracket()` `max_by_key`/`min_by_key`; track extrema, never first-crossing).
+Retain ≤2 `HostFacts` + current line; same for the instrument series. WATCH: (a) refusal ordering may shift — check tests
+pinning output; (b) MUST still read the whole file to end (pod-uid-mixing + cell-binding refusals need all lines) — the win
+is not RETAINING, not not-READING (claim 9).
+ASSERTIONS: offline — ~100k-line synthetic series through the real gate = identical verdict as a small series (behavioral
+equivalence); Linux RLIMIT-capped child. REAL tooth (venue, rule 3): a re-smoke step generates a long synthetic series
+INSIDE the collector (duplicate a real sample, advancing timestamps) and runs `l3c-verify` under the pod's own 128Mi,
+asserting the NAMED refusal and specifically NOT exit 137 — SIZE-INDEPENDENT, so bucket 2's shorter sweeps can't mask a
+regression (decouples #2↔#4).
+REJECTED: memory bump (band-aid, wrong direction under rule 4), external jsonl pre-trim (2nd producer edits evidence, rule 3).
+
+---
+
+## SCOPE / SEQUENCE / COUPLINGS
+- SCOPE: #1 = `floor.rs` + `hostfacts.rs` (shared eligibility) + pod templates (readOnly /facts) + `run-matrix.sh` (flag
+  wiring) → REBUILD. #4 = `l3c-verify.rs` → REBUILD. #2 = `matrix.json` + `smoke.sh` + `run-matrix.sh` (ceiling tooth) +
+  oracle tests → no rebuild. #3 = `matrix.json` + `l3c_matrix_manifest.rs` + `smoke.sh` → no rebuild. #0 = `smoke.sh`.
+  ⇒ ONE image rebuild covers #1+#4; ONE re-smoke (FF5, digest-bound) validates all four.
+- COUPLINGS: #2 masks #4 (shorter files) — broken by #4's size-independent venue assertion. #2+#3 both extend the receipt
+  schema — land together (one migration). #1 orthogonal (wait is outside the window). No fix touches the frozen ruler or any
+  committed baseline.
+- SEQUENCE (architect): (1) #4 streaming gate, offline-green (pure Rust). (2) #1 rendezvous, offline-green vs fixture series
+  (collector `--host-root` fixture ⇒ locally testable for $0, rule 3b; only the ceiling VALUES are cloud-only and their
+  transcripts exist). (3) #2+#3 one matrix.json revision the operator RATIFIES + oracle updates + receipt extensions.
+  (4) rebuild image, re-smoke with the 4 new verdicts, then the matrix.
+- The FF5 GOOD news is preserved as-is (disclosed, not gated): claim13 refutation, claim14 honesty, B′ validation, 38 passes.
+
+## Traceability
+D16 (containerized characterization) · D13 (idle: the ceilings/anchors are the parked-vs-spin evidence) · D17 (the
+above-ceiling shed record) · D9 (runtime-aware demand) · D11 (unprivileged; readOnly hostPath) · D14 (self-sizing request
+= measured demand) · rules 1 (claim register) / 3 (real producer→real consumer) / 4 (instrument memory limit) / 5 (eligibility
+enum) / 6 (mechanism not hypothesis) / 7 (oracle binds ratified rates+demands) / 8 (claim 10 UNVERIFIED transcript).
