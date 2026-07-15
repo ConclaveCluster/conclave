@@ -31,13 +31,15 @@ use std::io::{BufWriter, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use conclave_bench::drift::Provenance;
 use conclave_bench::env;
 use conclave_bench::fmt::render_curve_table;
 use conclave_bench::harness::run_probe;
-use conclave_bench::hostfacts::{WindowMark, mark_window};
+use conclave_bench::hostfacts::{
+    HostFacts, WindowMark, is_bracket_eligible, is_instrument_bracket_eligible, mark_window, window_mark_unix_ns,
+};
 use conclave_bench::probes::cadence::{CADENCE_METRIC, kernel_witness, measure_idle_cadence};
 use conclave_bench::probes::fdatasync::{FDATASYNC_OFFERED_RATES_OPS_PER_SEC, FdatasyncProbe};
 use conclave_bench::probes::framed::{FRAMED_OFFERED_RATES_OPS_PER_SEC, FramedRingProbe};
@@ -107,6 +109,161 @@ fn stamp_window(cli: &Cli, mark: WindowMark) -> Result<(), String> {
     })
 }
 
+/// The default `--await-observed` timeout (design L3C-4 BUCKET 1). Generous: the container-cgroup race
+/// resolves in ~tens of milliseconds, so this bounds only a run whose collector NEVER observes an eligible
+/// sample — a cell that will be refused anyway. `floor` fails CLOSED after this rather than hanging.
+const AWAIT_OBSERVED_DEFAULT: Duration = Duration::from_secs(60);
+
+/// How often each `--await-observed` file is re-read while polling for a bracket-eligible sample. The file
+/// GROWS under the collector (≥10 Hz), so the eligible sample arrives a few polls in — the wait must
+/// RE-READ, never scan once at startup.
+const AWAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// The STDOUT prefix printed the moment `floor` begins polling the rendezvous file(s), before the first
+/// poll returns. Two jobs (design L3C-4 BUCKET 1): the smoke's "floor entered the wait" observable, and the
+/// synchronization point the live-append test blocks on to append race-free. `println!` so Rust's stdout
+/// LineWriter flushes the newline to a piped reader immediately — a block-buffered write would strand it.
+const AWAITING_RENDEZVOUS_PREFIX: &str = "awaiting-rendezvous";
+
+/// The STDOUT prefix printed once every rendezvous file has yielded an eligible sample — an RC8 positive
+/// control (a silent no-op wait is the probe's silence) and the line the smoke's gated verdict greps.
+const RENDEZVOUS_SATISFIED_PREFIX: &str = "observed-rendezvous satisfied after";
+
+/// Block until the host-facts collector has OBSERVED a bracket-eligible sample of this cell in EVERY
+/// rendezvous file, so the measured window never opens on the container-cgroup PRE-WINDOW race (design
+/// L3C-4 BUCKET 1). The SUBJECT file(s) (`--await-observed`) are held to the full [`is_bracket_eligible`]
+/// predicate; the PEER/instrument file(s) (`--await-observed-instrument`) to the gate's weaker
+/// [`is_instrument_bracket_eligible`] (pod-cgroup present only) — the roles are checked differently by the
+/// gate, so a single predicate on both would over-constrain the peer (security FIND-1-1). No-op when neither
+/// flag was passed, so every existing invocation is byte-identical.
+///
+/// OFF THE MEASURED PATH by construction: this returns BEFORE `stamp_window(Begin)`, so its clock reads and
+/// its polling sit entirely outside the window the gate authenticates. FAIL-CLOSED: a file that never
+/// yields an eligible sample within the timeout is a named refusal, and `.sweep-begin` is NEVER stamped — a
+/// window opened before an eligible sample is exactly the race this removes.
+fn await_rendezvous_begin(cli: &Cli) -> Result<(), String> {
+    if cli.await_observed.is_empty() && cli.await_observed_instrument.is_empty() {
+        return Ok(());
+    }
+    let total = cli.await_observed.len() + cli.await_observed_instrument.len();
+    println!(
+        "{AWAITING_RENDEZVOUS_PREFIX}: polling {total} rendezvous file(s) for a bracket-eligible sample of \
+         {:?} before the measured window opens (timeout {:?})",
+        cli.run, cli.await_observed_timeout
+    );
+    let started = Instant::now();
+    let deadline = started + cli.await_observed_timeout;
+    for facts in &cli.await_observed {
+        await_eligible_sample(facts, deadline, is_bracket_eligible, "opened")?;
+    }
+    for facts in &cli.await_observed_instrument {
+        await_eligible_sample(facts, deadline, is_instrument_bracket_eligible, "opened")?;
+    }
+    println!(
+        "{RENDEZVOUS_SATISFIED_PREFIX} {} ms ({total} file(s))",
+        started.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+/// The SYMMETRIC END rendezvous (design L3C-4 BUCKET 1): after `.sweep-end` is stamped, block until every
+/// rendezvous file carries an eligible sample taken AT OR AFTER the window closed, so the gate's POST
+/// bracket is guaranteed observable too (today it survives by teardown timing, not by construction). Same
+/// per-role split as the begin await.
+///
+/// No-op without a rendezvous flag. **Asymmetry with the begin await, by design (NOTE-3):** this is skipped
+/// when no window was stamped (`--mark-window` absent), because the post-window instant it filters on IS the
+/// `.sweep-end` mark's host mtime — with no mark there is no window to be "after". The begin await needs no
+/// mark (it only checks that an eligible sample EXISTS), so it still runs. `run-matrix.sh` always pairs
+/// `--mark-window` with the rendezvous flags, so the asymmetry is never reached in production; it is the
+/// correct behaviour for the degenerate combination, not an oversight.
+fn await_rendezvous_end(cli: &Cli) -> Result<(), String> {
+    if cli.await_observed.is_empty() && cli.await_observed_instrument.is_empty() {
+        return Ok(());
+    }
+    let Some(dir) = &cli.mark_window else {
+        return Ok(());
+    };
+    let end_ns = window_mark_unix_ns(dir, &cli.run, WindowMark::End)?;
+    let total = cli.await_observed.len() + cli.await_observed_instrument.len();
+    println!(
+        "{AWAITING_RENDEZVOUS_PREFIX}-end: polling {total} rendezvous file(s) for a bracket-eligible sample \
+         at or after the window closed ({end_ns} ns)"
+    );
+    let started = Instant::now();
+    let deadline = started + cli.await_observed_timeout;
+    for facts in &cli.await_observed {
+        await_eligible_sample(
+            facts,
+            deadline,
+            |sample| sample.sampled_at_unix_ns >= end_ns && is_bracket_eligible(sample),
+            "closed",
+        )?;
+    }
+    for facts in &cli.await_observed_instrument {
+        await_eligible_sample(
+            facts,
+            deadline,
+            |sample| sample.sampled_at_unix_ns >= end_ns && is_instrument_bracket_eligible(sample),
+            "closed",
+        )?;
+    }
+    println!(
+        "{RENDEZVOUS_SATISFIED_PREFIX}-end {} ms ({total} file(s))",
+        started.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+/// Poll one rendezvous file until it carries ≥1 sample the `accept` predicate admits, RE-READING the
+/// (growing) file each poll. Returns `Ok(())` on the first admitted sample; a named, fail-closed `Err` at
+/// the `deadline`. A partial trailing line (the collector appending concurrently) or a not-yet-created file
+/// is not a failure — it is skipped and re-polled; only the deadline decides.
+fn await_eligible_sample(
+    facts_path: &Path,
+    deadline: Instant,
+    accept: impl Fn(&HostFacts) -> bool,
+    when: &str,
+) -> Result<(), String> {
+    loop {
+        if scan_for_eligible(facts_path, &accept) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "no bracket-eligible sample appeared in the rendezvous file {} before the window {when} \
+                 within the --await-observed timeout: the host-facts collector never observed this cell as \
+                 bracket-eligible (pod slice, and for the subject its sandbox identity, zero restarts and \
+                 container cgroup, all present at once). Refusing to proceed — a measured window that opens \
+                 before an eligible sample is exactly the container-cgroup pre-window race this removes",
+                facts_path.display()
+            ));
+        }
+        std::thread::sleep(AWAIT_POLL_INTERVAL);
+    }
+}
+
+/// Whether the current contents of `facts_path` hold any sample `accept` admits, STREAMING the file line by
+/// line (design L3C-4 BUCKET 1, F3 — O(1) memory, matching bucket 4's direction). `read_to_string` would
+/// allocate the WHOLE file, and a long gVisor backoff sweep's series is measured in tens of MB; the END
+/// await re-polls, so a whole-file allocation per poll is the exact O(file) anti-pattern bucket 4 removes.
+///
+/// A missing/unreadable file reads as "not yet" (`false`) — the collector may not have created it — and an
+/// unparseable line (a sample mid-append, or a read error mid-stream) is skipped; the caller's deadline
+/// turns a persistent absence into the fail-closed refusal. `.any()` short-circuits on the first admitted
+/// sample, so a satisfied poll stops reading at that line.
+fn scan_for_eligible(facts_path: &Path, accept: &impl Fn(&HostFacts) -> bool) -> bool {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(facts_path) else {
+        return false;
+    };
+    std::io::BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<HostFacts>(line.trim()).ok())
+        .any(|sample| accept(&sample))
+}
+
 /// Sweep the grid with the window STAMPED around it: `.sweep-begin` immediately before the first offered
 /// rate and `.sweep-end` immediately after the last.
 ///
@@ -114,6 +271,11 @@ fn stamp_window(cli: &Cli, mark: WindowMark) -> Result<(), String> {
 /// node child, the accept handshake, the session handshake) happens BEFORE the begin mark, so its CPU and
 /// its throttled periods fall OUTSIDE the window the gate authenticates. That is the whole point of D3:
 /// **pod creation is not measurement start**, and neither is probe construction.
+///
+/// The OBSERVED RENDEZVOUS (design L3C-4 BUCKET 1) is awaited around the marks: `await_rendezvous_begin`
+/// blocks before `.sweep-begin` until the collector has observed a bracket-eligible sample, and
+/// `await_rendezvous_end` blocks after `.sweep-end` until a post-window one exists. Both are no-ops unless
+/// `--await-observed` was passed, so every non-L3.C invocation is byte-identical.
 fn swept_run(
     cli: &Cli,
     probe: &mut impl conclave_bench::harness::Probe,
@@ -121,9 +283,11 @@ fn swept_run(
     n: u64,
     provenance: Provenance,
 ) -> Result<(conclave_bench::drift::RunArtifact, Vec<String>), String> {
+    await_rendezvous_begin(cli)?;
     stamp_window(cli, WindowMark::Begin)?;
     let swept = run_probe(probe, rates, n, cli.warmup, provenance);
     stamp_window(cli, WindowMark::End)?;
+    await_rendezvous_end(cli)?;
     Ok(swept)
 }
 
@@ -138,7 +302,9 @@ fn main() -> ExitCode {
                 "usage: floor --probe <ring|framed|log|tcp|session|udp|fdatasync|shm|cadence> --out <path> \
                  --n <N> [--warmup <N>] [--rates <r1,r2,…>] [--read-timeout <secs>] [--idle <spin|backoff>] \
                  [--listen <port>] [--listen-addr <ip>] [--peer <ip:port>] [--listen-timeout <secs>] \
-                 [--mark-window <dir>] [--duration <secs>] [--scratch-dir <path>] [--env-root <dir>] \
+                 [--mark-window <dir>] [--await-observed <facts-file>]... \
+                 [--await-observed-instrument <facts-file>]... [--await-observed-timeout <secs>] \
+                 [--duration <secs>] [--scratch-dir <path>] [--env-root <dir>] \
                  --env-note <s> --run <id>"
             );
             return ExitCode::FAILURE;
@@ -492,6 +658,12 @@ fn run_cadence(cli: &Cli, pre: &env::EnvSnapshot, mut provenance: Provenance) ->
         }
     };
 
+    // The OBSERVED RENDEZVOUS (design L3C-4 BUCKET 1) — awaited BEFORE the window opens, so the container
+    // scope cgroup is host-observable by the time `.sweep-begin` is stamped. No-op without `--await-observed`.
+    if let Err(message) = await_rendezvous_begin(cli) {
+        eprintln!("floor: {message}");
+        return ExitCode::FAILURE;
+    }
     // The MEASURED WINDOW, stamped host-side (D3) — tight around the duty-loop observation and nothing
     // else. A cadence cell's window is the one DEBT-7's coefficient is divided by, so it is exactly the
     // window the host's counter delta must bracket.
@@ -507,6 +679,12 @@ fn run_cadence(cli: &Cli, pre: &env::EnvSnapshot, mut provenance: Provenance) ->
         }
     };
     if let Err(message) = stamp_window(cli, WindowMark::End) {
+        eprintln!("floor: {message}");
+        return ExitCode::FAILURE;
+    }
+    // The SYMMETRIC END rendezvous — a post-window eligible sample guarantees the gate's POST bracket is
+    // observable too. No-op without `--await-observed`.
+    if let Err(message) = await_rendezvous_end(cli) {
         eprintln!("floor: {message}");
         return ExitCode::FAILURE;
     }
@@ -747,6 +925,22 @@ struct Cli {
     /// collector also sees, because **pod creation is not measurement start**: without a host-observed
     /// window, the collector's counter deltas silently become pod-LIFETIME absolutes.
     mark_window: Option<PathBuf>,
+    /// The host-facts file(s) to await a BRACKET-ELIGIBLE sample in before opening the measured window
+    /// (design L3C-4 BUCKET 1). REPEATABLE — a two-pod cell passes both `/facts/<cell>.jsonl` and the peer
+    /// instrument's `/facts/<cell>-peer.jsonl`, since the peer's pre-window bracket is the same race class.
+    /// EMPTY ⇒ no rendezvous is awaited and every existing invocation is byte-identical; the L3.C cell
+    /// passes the shared readOnly `/facts` hostPath the collector writes, because the container scope cgroup
+    /// becomes host-observable a few ms AFTER the pod slice — so a window opened at `.sweep-begin` races it.
+    await_observed: Vec<PathBuf>,
+    /// Like [`await_observed`](Cli::await_observed), but for the PEER/INSTRUMENT facts of a two-pod cell —
+    /// awaited with the gate's WEAKER instrument-bracket requirement (`is_instrument_bracket_eligible`: pod
+    /// cgroup present only), because `l3c-verify` checks the `--instrument-facts` series with only
+    /// `check_instrument_facts`, never the subject's full per-sample checks (security FIND-1-1). REPEATABLE.
+    await_observed_instrument: Vec<PathBuf>,
+    /// How long the rendezvous awaits poll each file before failing CLOSED. Defaults to
+    /// [`AWAIT_OBSERVED_DEFAULT`] (~60 s); the offline floor tests override it down so a blocked wait costs
+    /// a few seconds, not a minute.
+    await_observed_timeout: Duration,
     /// Wall-clock duration of the `cadence` probe's idle observation window, in seconds. Required by
     /// that probe; ignored by every other.
     duration: Option<u64>,
@@ -785,6 +979,9 @@ impl Cli {
         let mut peer = None;
         let mut listen_timeout = None;
         let mut mark_window = None;
+        let mut await_observed: Vec<PathBuf> = Vec::new();
+        let mut await_observed_instrument: Vec<PathBuf> = Vec::new();
+        let mut await_observed_timeout = None;
         let mut duration = None;
         let mut env_root = None;
         let mut env_note = None;
@@ -850,6 +1047,18 @@ impl Cli {
                     listen_timeout = Some(parse_seconds(&take_value(args, index, flag)?, "--listen-timeout")?)
                 }
                 "--mark-window" => mark_window = Some(PathBuf::from(take_value(args, index, flag)?)),
+                // REPEATABLE: each occurrence adds a SUBJECT facts file to await (full eligibility).
+                "--await-observed" => await_observed.push(PathBuf::from(take_value(args, index, flag)?)),
+                // REPEATABLE: each occurrence adds a PEER/INSTRUMENT facts file (weaker instrument bracket).
+                "--await-observed-instrument" => {
+                    await_observed_instrument.push(PathBuf::from(take_value(args, index, flag)?))
+                }
+                "--await-observed-timeout" => {
+                    await_observed_timeout = Some(parse_seconds(
+                        &take_value(args, index, flag)?,
+                        "--await-observed-timeout",
+                    )?)
+                }
                 "--duration" => {
                     duration = Some(
                         take_value(args, index, flag)?
@@ -905,6 +1114,9 @@ impl Cli {
             peer,
             listen_timeout: listen_timeout.unwrap_or(LISTEN_TIMEOUT),
             mark_window,
+            await_observed,
+            await_observed_instrument,
+            await_observed_timeout: await_observed_timeout.unwrap_or(AWAIT_OBSERVED_DEFAULT),
             duration,
             env_root: env_root.unwrap_or_else(|| PathBuf::from(DEFAULT_ENV_ROOT)),
             env_note: env_note.ok_or("--env-note <s> is required")?,

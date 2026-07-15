@@ -194,6 +194,23 @@ floor_command() { # <exec-json> <key> <mode: solo|listen-loopback|listen-podip|p
     rates=$(cell_rates "$exec_json")
     note="L3.C cell=$(field "$exec_json" cell) replica=$(field "$exec_json" replica) run=$(field "$exec_json" run) (D16; DISCLOSED, NON-GATING)"
 
+    # ── L3C-4 BUCKET 1: the OBSERVED RENDEZVOUS. This floor is the SWEEPER (the one marker), so it AWAITS a
+    #    bracket-eligible sample of THIS cell in the collector's own output BEFORE it stamps `.sweep-begin` —
+    #    closing the container-cgroup PRE-WINDOW race (the pod slice becomes host-observable a few ms before
+    #    the container scope). A TWO-POD cell ALSO awaits the PEER, but with `--await-observed-instrument`,
+    #    NOT a second `--await-observed`: the gate checks the `--instrument-facts` series with only
+    #    `check_instrument_facts` (pod_cgroup present), so holding the peer to the SUBJECT's full 5-condition
+    #    bar would be STRICTER than the gate and spuriously time out a valid cell (security FIND-1-1). The
+    #    SUBJECT `--await-observed` is a literal token, so `bench/tests/shell_invocations.rs` executes it
+    #    against floor's real parser; the conditional `--await-observed-instrument` rides in a variable, the
+    #    same accepted pattern as the conditional `--peer` / `--listen` in `$wire` (validated instead by the
+    #    instrument-role lockstep test, which spawns floor with the flag).
+    local subject_facts peer_await=""
+    subject_facts="${FACTS_DIR_IN_POD}/${key}.jsonl"
+    if [ "$(field "$exec_json" geometry)" = "two-pod" ]; then
+        peer_await=" --await-observed-instrument ${FACTS_DIR_IN_POD}/${key}-peer.jsonl"
+    fi
+
     case "$mode" in
     solo) wire="" ;;
     # DEFAULT bind address — NO `--listen-addr`. This is the topology the committed `session-tcp-rt` baseline
@@ -214,28 +231,28 @@ floor_command() { # <exec-json> <key> <mode: solo|listen-loopback|listen-podip|p
 
     case "$probe" in
     ring | framed)
-        printf 'floor --probe %s --rates %s --n %s --mark-window %s --out %s/%s.json --env-note "%s" --run "%s"' \
-            "$probe" "$rates" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
+        printf 'floor --probe %s --rates %s --n %s --mark-window %s --await-observed %s%s --out %s/%s.json --env-note "%s" --run "%s"' \
+            "$probe" "$rates" "$SAMPLES" "$OUT_DIR_IN_POD" "$subject_facts" "$peer_await" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
         ;;
     # M3: `--read-timeout 30`. The committed default is 1 s, and a >1 s CFS-throttle stall would become a
     # LostSample that VOIDS THE WHOLE RATE — deleting the exact tail this campaign came for.
     tcp | tcp-pod2pod)
-        printf 'floor --probe tcp %s --rates %s --n %s --read-timeout 30 --mark-window %s --out %s/%s.json --env-note "%s" --run "%s"' \
-            "$wire" "$rates" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
+        printf 'floor --probe tcp %s --rates %s --n %s --read-timeout 30 --mark-window %s --await-observed %s%s --out %s/%s.json --env-note "%s" --run "%s"' \
+            "$wire" "$rates" "$SAMPLES" "$OUT_DIR_IN_POD" "$subject_facts" "$peer_await" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
         ;;
     log)
-        printf 'floor --probe log --idle %s --rates %s --n %s --mark-window %s --out %s/%s.json --env-note "%s" --run "%s"' \
-            "$idle" "$rates" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
+        printf 'floor --probe log --idle %s --rates %s --n %s --mark-window %s --await-observed %s%s --out %s/%s.json --env-note "%s" --run "%s"' \
+            "$idle" "$rates" "$SAMPLES" "$OUT_DIR_IN_POD" "$subject_facts" "$peer_await" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
         ;;
     cadence)
-        printf 'floor --probe cadence --idle %s --duration %s --mark-window %s --out %s/%s.json --env-note "%s" --run "%s"' \
-            "$idle" "$CADENCE_SECS" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
+        printf 'floor --probe cadence --idle %s --duration %s --mark-window %s --await-observed %s%s --out %s/%s.json --env-note "%s" --run "%s"' \
+            "$idle" "$CADENCE_SECS" "$OUT_DIR_IN_POD" "$subject_facts" "$peer_await" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
         ;;
     session)
         # `--idle` is NOT passed: floor's session arm ignores it (the NODE takes its own `--idle`), and a flag
         # that is accepted-and-ignored reads as a label somebody set.
-        printf 'floor --probe session %s --rates %s --n %s --read-timeout 30 --mark-window %s --out %s/%s.json --env-note "%s" --run "%s"' \
-            "$wire" "$rates" "$SAMPLES" "$OUT_DIR_IN_POD" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
+        printf 'floor --probe session %s --rates %s --n %s --read-timeout 30 --mark-window %s --await-observed %s%s --out %s/%s.json --env-note "%s" --run "%s"' \
+            "$wire" "$rates" "$SAMPLES" "$OUT_DIR_IN_POD" "$subject_facts" "$peer_await" "$OUT_DIR_IN_POD" "$key" "$note" "$key"
         ;;
     *)
         probe_die "unknown probe \`$probe\` in the ratified matrix — the runner REFUSES to invent a command

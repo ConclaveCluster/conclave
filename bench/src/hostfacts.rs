@@ -607,6 +607,98 @@ pub fn derive_sandbox(evidence: &[ProcEvidence]) -> SandboxIdentity {
     SandboxIdentity::Unknown
 }
 
+// ─── The per-sample PRE-BRACKET eligibility predicate — shared by the gate and the rendezvous waiter ──
+
+/// Whether ONE [`HostFacts`] sample is BRACKET-ELIGIBLE: the EXACT predicate `l3c-verify` applies to a
+/// bracketing sample before it will authenticate a cell, expressed once so the gate and the collector's
+/// rendezvous waiter (`floor --await-observed`) CANNOT DRIFT (design L3C-4 BUCKET 1, claim 7).
+///
+/// The container's scope cgroup becomes host-observable a few milliseconds AFTER the pod slice, so a naive
+/// `floor` stamps `.sweep-begin` while the pre-window bracket is still a `container_cgroup: lookup-failed`
+/// sample and the gate FAIL-CLOSES (rule 5: `lookup-failed ≠ absent ≠ 0`). `floor` must not open the window
+/// until the collector's OWN output carries a sample that clears every per-sample pre-bracket check — this
+/// is that check, and `is_bracket_eligible(&s) == false` on a sample the gate would refuse, `== true` on one
+/// it would accept. Divergence in EITHER direction is the defect: too lenient and the race survives; too
+/// strict and every real cell times out on a good sample.
+///
+/// TRUE iff ALL FIVE hold, each the inverse of one of the gate's four per-sample pre-bracket refusals:
+///  1. `pod_cgroup` is [`Fact::Present`] — the pod slice is the SOLE enforcement point under runsc (M9), so
+///     `bracket()` refuses (`REFUSE window`) a bracket sample that carries no pod-cgroup reading.
+///  2. `sandbox_evidence` is `Present`, NON-EMPTY, and [`derive_sandbox`] classifies it to a RECOGNISED
+///     identity (`Runc` | `Runsc`, never `Unknown`) — an empty evidence list, an unreadable `/proc`, or exe
+///     links that name no sandbox is the probe's silence, which `check_identity` refuses (`REFUSE sandbox`).
+///  3. `restart_count` is exactly `Present(0)` — a restart folds a dead attempt's CPU into the pod-scoped
+///     counters, and `we could not tell` is not `it did not restart`, so a non-zero OR non-`Present` count
+///     is refused (`REFUSE restart`).
+///  4. `container_cgroup` is `Present`, OR it is `AbsentByConstruction` AND the derived identity is `Runsc`
+///     — under runsc the app container has ZERO cgroups of its own (M9), but a runc pod MUST have one, so a
+///     `lookup-failed` (always) and an off-runsc absence are refused (`REFUSE container-cgroup`).
+///  5. the producer's `sandbox` CLAIM equals the evidence-derived identity's spelling — the gate refuses a
+///     conclusion that contradicts its own evidence (`REFUSE sandbox`). LOAD-BEARING: the honest collector
+///     derives claim and evidence from ONE function, so this never rejects a real sample, but without it the
+///     gate-agreement biconditional is not TOTAL against a tampered/synthetic sample.
+///
+/// The operator's LABEL (`runc` | `gvisor`) is deliberately NOT consulted: the gate's label-vs-evidence
+/// refusal is label business, not bracket-eligibility, and requiring it here would make a waiter that has no
+/// label refuse every cell. A sample this predicate accepts is refused by the gate for a label mismatch ONLY
+/// when the operator mislabelled the cell — an orthogonal error the rendezvous is not responsible for.
+pub fn is_bracket_eligible(sample: &HostFacts) -> bool {
+    // (1) The pod slice — the sole enforcement point — must have been read.
+    if sample.pod_cgroup.present().is_none() {
+        return false;
+    }
+    // (2) The sandbox identity must be established from non-empty evidence that derives to something we
+    // recognise. `derive_sandbox` is the SAME classification `check_identity` re-derives from, so this arm
+    // cannot disagree with the gate about what the exe links mean.
+    let identity = match &sample.sandbox_evidence {
+        Fact::Present(evidence) if !evidence.is_empty() => derive_sandbox(evidence),
+        _ => return false,
+    };
+    if identity == SandboxIdentity::Unknown {
+        return false;
+    }
+    // (5) The producer's own claim must agree with its evidence — the gate refuses a self-contradiction.
+    if sample.sandbox != identity.as_str() {
+        return false;
+    }
+    // (3) `restart_count` must be exactly zero, and PRESENT: a non-zero count carries a dead attempt's CPU,
+    // and a `lookup-failed`/`absent` cannot promise it did not restart.
+    if !matches!(sample.restart_count, Fact::Present(0)) {
+        return false;
+    }
+    // (4) The container cgroup must be present, or absent by construction ONLY under runsc (M9).
+    match &sample.container_cgroup {
+        Fact::Present(_) => true,
+        Fact::AbsentByConstruction { .. } => identity == SandboxIdentity::Runsc,
+        Fact::LookupFailed { .. } => false,
+    }
+}
+
+/// Whether ONE [`HostFacts`] sample is eligible as an INSTRUMENT (pacer) bracket — the gate's requirement
+/// for the `--instrument-facts` series, which is DIFFERENT from (and weaker than) the SUBJECT's.
+///
+/// ★ THE BICONDITIONAL IS PER-ROLE ★ (security FIND-1-1). `l3c-verify` applies the full per-sample checks
+/// ([`is_bracket_eligible`]'s five conditions) ONLY to the SUBJECT series (`--host-facts`). The
+/// INSTRUMENT/peer series (`--instrument-facts`) is checked ONLY by `check_instrument_facts`, which calls
+/// `bracket()` and reads the WINDOWED throttle delta — so the per-sample PRE-BRACKET observability
+/// requirement is exactly what `bracket()` demands of a bracket sample: **`pod_cgroup` is `Present`.**
+///
+/// Everything else the subject needs is deliberately ABSENT here, and each omission is the gate's, not a
+/// shortcut:
+///  * sandbox identity / restart / container cgroup — `check_instrument_facts` never reads them, so a peer
+///    predicate that required them would be STRICTER than the gate, making the biconditional FALSE for the
+///    peer and timing out a valid two-pod cell whose pacer is (correctly) not held to the subject's bar.
+///  * the pacer's non-throttling — a property of the two-sample WINDOWED delta (`brackets.delta.nr_throttled`),
+///    NOT a per-sample observability fact, so it cannot and must not gate the rendezvous.
+///
+/// The instrument is not even subject to the container-cgroup PRE-WINDOW race the rendezvous exists for (its
+/// pod slice is host-observable early, and it has no `conclave-node` container scope the gate authenticates).
+/// The rendezvous still awaits it so the gate's instrument bracket (`bracket()` over the peer series) is
+/// guaranteed to exist — a peer with no pod-cgroup reading at the bracket is the `instrument-facts` refusal.
+pub fn is_instrument_bracket_eligible(facts: &HostFacts) -> bool {
+    facts.pod_cgroup.present().is_some()
+}
+
 // ─── The window marks (design D3) — written by the SUBJECT, mtimed by the HOST ───────────────────────
 
 /// Which end of the measurement window a mark stamps.

@@ -68,6 +68,11 @@ spec:
   volumes:
     - name: out
       hostPath: { path: /var/log/l3c-out, type: DirectoryOrCreate }
+    # L3C-4 BUCKET 1: the collector's OWN output, mounted READ-ONLY. In the two-pod SESSION geometry the
+    # driver here is the sweeper (`floor --probe session --listen`) and AWAITS both the subject's and this
+    # peer's bracket-eligible samples before opening the window. Same hostPath the DaemonSet WRITES.
+    - name: facts
+      hostPath: { path: /var/log/l3c-facts, type: DirectoryOrCreate }
   containers:
     - name: driver
       image: __IMAGE__
@@ -96,3 +101,7 @@ spec:
       volumeMounts:
         - name: out
           mountPath: /out
+        # READ-ONLY: the session driver AWAITS the collector's samples here (L3C-4 BUCKET 1); never writes.
+        - name: facts
+          mountPath: /facts
+          readOnly: true

@@ -81,6 +81,11 @@ spec:
     # kernel sets (D3: the delta must bracket the MEASUREMENT WINDOW, never the pod's lifetime).
     - name: out
       hostPath: { path: /var/log/l3c-out, type: DirectoryOrCreate }
+    # L3C-4 BUCKET 1: the collector's OWN output, mounted READ-ONLY so the sweeper can AWAIT a
+    # bracket-eligible sample of this cell before it opens the measured window (`floor --await-observed`).
+    # Same hostPath the l3c-hostfacts DaemonSet WRITES (`/var/log/l3c-facts`); the sweeper only reads it.
+    - name: facts
+      hostPath: { path: /var/log/l3c-facts, type: DirectoryOrCreate }
   containers:
     # The container name is `conclave-node` in EVERY template, whatever binary it runs. It is not cosmetic:
     # the host-side collector locates this container's own cgroup (runc) and its kubelet restart-count log
@@ -120,3 +125,7 @@ spec:
       volumeMounts:
         - name: out
           mountPath: /out
+        # READ-ONLY: the sweeper AWAITS the collector's samples here, it never writes them (L3C-4 BUCKET 1).
+        - name: facts
+          mountPath: /facts
+          readOnly: true
