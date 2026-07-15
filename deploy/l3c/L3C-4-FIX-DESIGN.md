@@ -27,6 +27,8 @@ demand) were already this pattern; buckets 2+3 generalize it. L4/L5 reuse it del
 | 8 | **demand `measured_demand_mc` (first→last PRESENT sample) ≈ steady demand (boot immaterial)** | **`inference`** | **107301 µs boot CPU / ~20 s span ≈ +5 mc on 1722 ⇒ <0.3%; within M4's 20% band. Derivation written; not gated on.** |
 | 9 | streaming gate verdict ≡ load-all-then-verdict, on the SAME bytes | **`inference`** | **brackets are order-independent extrema (`max_by_key`/`min_by_key`, `:565-575`); a single-pass fold tracking best-before/best-after + incremental binding folds ⟹ identical `(bracket, bindings)` ⟹ identical verdict. Proven by the ~100k-line synthetic-series behavioral-equivalence test.** |
 | 10 | gvisor-cpu3-cadence-spin schedulability (3500m Guaranteed fits the node) | **`UNVERIFIED`** | **needs a live `kubectl describe node` allocatable read during re-smoke (rule 8). The ~3695 mc figure in `run-matrix.sh:88` has no transcript. The cell is DROPPED regardless (illegal under 2× demand); this only decides whether the covariate is recoverable on a bigger box.** |
+| 11 | floor's `--await-observed` file IS the gate's `--host-facts` series (the same `${key}.jsonl`) | `world-fact` | `run-matrix.sh` L209 `subject_facts=${FACTS_DIR_IN_POD}/${key}.jsonl`; L234/240/244/248/254 bind every probe arm's `floor --await-observed %s` to `$subject_facts`; L668 `l3c-verify … --host-facts "${key}.jsonl"` — SAME file, appended all cell by the `l3c-hostfacts` DaemonSet (L881); it is the 297 MiB series bucket 4 streams |
+| 12 | ~~floor's verify may MATERIALIZE the await file (it is "small, per-cell")~~ — **REFUTED** | **`inference`** | **FALSE, and attempted TWICE during implementation. `select_before(&[HostFacts])` intrinsically requires a materialized slice; by row 11 that slice is the 297 MiB series ⇒ the bucket-4 OOM under the cell's memory limit, in a re-read poll loop (rule 1b — a mechanism-deletion hazard, not gone). CONSTRAINT: floor's verify STREAMS via `fold_series` (≤1 owned sample); `select_before`/`select_after` are the SMALL-fixture TEST adapters ONLY; the gate + floor both use the STREAM adapter `fold_before_bracket`/`fold_after_bracket`; one shared tie-break predicate `before_bracket_wins`/`after_bracket_wins` (rule 3 — no mirror). GUARDED by `floor_streams_the_rendezvous_series_under_a_tight_address_space_cap`: a materialize floor SIGABRTs (signal 6) under a 128 MiB `RLIMIT_AS` cap on the 228 MiB fixture; the streaming floor exits clean — proven by row 11 (the file-identity transcript) + the Linux CI RLIMIT mutation-proof (materialize floor → SIGABRT under the cap; streaming → clean).** |
 
 ---
 
@@ -212,6 +214,69 @@ SMOKE cell incl. the re-anchored tcp cells + session-spin at 100.
 | 14 | cpu05 ring sustains the global grid | inference | rate-independent pacer demand, ≤10 µs/op pessimistic ⇒ ceiling ≥50k; NO transcript ⇒ the 1000 insurance anchor bounds the downside |
 | 15 | 1750 on backoff cells is inert to their D13 hypothesis | inference | feeds M4 (idle-blind key) + oracle equality only; no legality clause, no cpu_request (backoff-demand note) |
 | 16 | gvisor-cpu3 unschedulable at 2× margin | **UNVERIFIED** | needs a `kubectl describe node` allocatable transcript at re-smoke (rule 8) |
+
+## ★ BEGIN-RENDEZVOUS BRACKET RACE — the re-smoke (cc5b158) caught it; architect-ratified fix ★
+The bucket-1 rendezvous had a CROSS-CLOCK-DOMAIN bug: `await_rendezvous_begin` returned when ANY sample was
+`is_bracket_eligible`, then floor stamped `.sweep-begin`; but the eligible sample's `sampled_at` (collector
+`CLOCK_REALTIME`) can be a few µs–ms AFTER the mark's FILESYSTEM MTIME (kernel coarse clock, lagging real time
+up to one jiffy). So the gate's pre-window bracket (last sample ≤ begin_mtime) was the PREVIOUS ineligible
+sample. PROVEN: runc-cpumax-cadence-spin — first eligible at begin+36µs (le_begin=false), bracket = begin−52ms
+[/runc]-unknown ⇒ REFUSE sandbox/restart/container. 4 of 6 re-smoke cells hit it (runc cpu:max cadence/tcp/
+tcp-pod2pod — they PUBLISHED pre-rendezvous). ★ CLAIM-7-ADJACENT CORRECTION (rule 1): the original register
+inference "one eligible sample at-or-before begin ⇒ pre-bracket passes" had its ratio written against the WRONG
+clock pair (it assumed mtime ≈ now: `sampled_at < now ⇒ sampled_at < begin_mtime`). That unwritten step is the
+bug. Eligibility-MONOTONICITY (row 15-adjacent) is likewise NO LONGER load-bearing — deleted.
+
+RATIFIED FIX (verify-and-re-stamp — the loop's exit condition IS the gate's precondition, on the gate's actual
+reads, so no clock-domain assumption survives): keep `await_rendezvous_begin` (phase-1 existence await), stamp
+Begin, then NEW `verify_rendezvous_begin` (phase 2, no-op unless rendezvous+`--mark-window`, mirroring the end
+await's NOTE-3): loop {read begin_ns via `window_mark_unix_ns` (the GATE'S exact helper); for each await file
+select the LAST sample ≤ begin_ns (the gate's bracket selection) and require it exists && `is_bracket_eligible`
+(instrument files: `is_instrument_bracket_eligible`); all-ok ⇒ print the satisfied line + return; else sleep +
+RE-STAMP Begin + continue} until the shared `--await-observed-timeout` deadline ⇒ named fail-closed Err. The
+RE-STAMP is essential (a fixed mtime lets an eligible sample at mtime+36µs stay ahead forever); samples +
+re-touched mtimes both advance in real time ⇒ converges in ~1–2 collector intervals, deadline bounds pathology.
+Window semantics CONSERVATIVE (each re-touch precedes run_probe; begin mtime = the LAST pre-sweep touch). Floor
+can never proceed early (the predicate is the gate's own); it only waits longer or fails closed.
+- Q2 mid-wait: HANDLED — the verified sample IS the bracket. A restart ⇒ restart_count Present(≥1), still
+  bracket-ELIGIBLE (eligibility = lookups SUCCEEDED, not values) ⇒ floor proceeds ⇒ gate refuses on `restart`
+  (a GENUINE refusal). A crash ⇒ LookupFailed ⇒ predicate false ⇒ deadline ⇒ fail-closed. Both correct.
+- Q3 END await: no change to its `sampled_at >= end_ns` comparison (correct by construction — it reads the
+  mtime), BUT close its one asymmetry with the gate: it accepts ANY eligible sample ≥ end; the gate's
+  after-bracket is the FIRST ≥ end (`min_by_key`). Use the same select-then-check (select FIRST ≥ end, check
+  THAT sample). One shape both sides.
+- SHARED SELECTION (chosen): extract the bracket SELECTION into `hostfacts.rs` — an O(1) order-independent fold
+  (max-≤-begin / min-≥-end extrema, matching the gate's `max_by_key`/`min_by_key`) — used by BOTH floor's verify
+  AND `l3c-verify`'s streaming bracket (bucket 4's `fold_bracket_candidate`). The eligibility predicate is already
+  shared; after this bug the SELECTION is provably load-bearing on both sides. Gate change = pure refactor pinned
+  by its output tests. (Fallback: floor keeps a private fold + a randomized cross-impl equivalence test.)
+- ★ MEMORY MODEL (rule 1b — the materialize hazard, register row 12, attempted TWICE during impl): the shared fold is
+  the STREAM adapter (`fold_series` → `fold_before_bracket`/`fold_after_bracket`, ≤1 owned sample, O(1) over the 297 MiB
+  series). floor's verify MUST use it — NEVER materialize the await file into a `&[HostFacts]` slice (that file IS the
+  gate's series, register row 11 ⇒ the bucket-4 OOM). `select_before`/`select_after` are the small-fixture TEST adapters
+  over the SAME predicate. Guarded by the RLIMIT streaming test (materialize ⇒ SIGABRT under the cap).
+- TRANSCRIPT (RC8): `RENDEZVOUS_SATISFIED_PREFIX` prints ONLY after verification succeeds, carrying the final
+  begin_ns, the bracket sample's sampled_at, the slack (begin_ns − sampled_at) per file, and the RE-STAMP count
+  — so the smoke's existing gated grep automatically means the full guarantee, and `restamps=N>0` is the race
+  being caught + absorbed, visible in every log.
+- FF3b FREE REPRODUCTION (docker, $0, before the paid rebuild — rule 3b): the REAL fixed `floor` binary in a container
+  exhibits verify-and-re-stamp. `[E:docker-venue-build]` `[E:docker-venue-cellA]` `[E:docker-venue-cellB]` `[E:docker-venue-cellC]` (`deploy/l3c/evidence/docker-venue-restamp.md`):
+  cell A (forward-skew straddle) re-stamps + PROCEEDS (`restamps=19`, exit 0, RUN VALID, both marks); cell B (ineligible-only)
+  PHASE-1 fail-closed (exit 1, NO begin mark); cell C (eligible-then-ineligible bracket) PHASE-2 fail-closed after 56
+  re-stamps (exit 1, begin mark PRESENT — mark-state reconciled to reality, rule 6). The differential (A proceeds / B,C
+  refuse, SAME binary + SAME container) + cell A's positive control (satisfied line fires) = RC8-clean intake. CAVEAT (in
+  the doc): docker proves the re-stamp MECHANISM (skew-magnitude-agnostic — a controlled 1 s forward skew drives the
+  IDENTICAL code path as the live sub-ms coarse-clock lag); it CANNOT reproduce the kernel-clock lag itself; ONLY the
+  re-smoke proves the live skew FIRES in real runc/gVisor cells (`restamps>0` in a real floor log) and the 4-of-6
+  pre-rendezvous refusals are gone.
+TEST CONTRACT (regression pins): (1) CORE PIN (fails on OLD code): mark → m1; facts = ineligible@m1−10ms +
+eligible@m1+1ms; ONE verification pass returns NOT-satisfied. (2) CONVERGENCE+POSTCONDITION: run the loop vs a
+live-append file, append eligible@now, assert it completes AND the shared before-selection over the final file at
+the final mark mtime returns an eligible sample (that postcondition IS the gate's precondition). (3) LIVE-APPEND
+sharpened, through real floor: append eligible@now+5s (extreme skew, deterministic block) ⇒ NOT satisfied; append
+eligible@now ⇒ satisfied. (4) END-side alignment (first-≥-end ineligible + later eligible ⇒ end verify blocks).
+SCOPE: floor.rs + hostfacts.rs (the shared fold) + l3c-verify.rs (pure refactor to the shared fold) — HARNESS ⇒
+image REBUILD ⇒ RE-SMOKE. No runner/template/matrix change, no new flags/artifacts/timeout.
 
 ## Traceability
 D16 (containerized characterization) · D13 (idle: the ceilings/anchors are the parked-vs-spin evidence) · D17 (the

@@ -78,7 +78,8 @@ use conclave_bench::drift::{CurvePoint, EnvFacts, Provenance};
 use conclave_bench::env::{label_millicpu, quota_millicpu};
 use conclave_bench::hostfacts::{
     CgroupCounters, CgroupSample, Fact, HOST_FACTS_SCHEMA_VERSION, HostFacts, LABEL_GVISOR, LABEL_RUNC, RestartBracket,
-    SandboxBracket, SandboxIdentity, WindowMark, pre_bracket_status, window_mark_unix_ns,
+    SandboxBracket, SandboxIdentity, WindowMark, fold_after_bracket, fold_before_bracket, pre_bracket_status,
+    window_mark_unix_ns,
 };
 use serde::Deserialize;
 
@@ -634,25 +635,19 @@ fn brackets_from<'a>(
 /// Fold one sample into the running bracket extrema, ORDER-INDEPENDENTLY — the SELECTION half of the old
 /// `bracket()`, as a single-pass fold that retains at most the two current best samples (claim 9).
 ///
-/// The tie-breaking matches the old `filter(..).max_by_key(..)` / `min_by_key(..)` EXACTLY, so an
-/// out-of-order series reaches the identical verdict (streaming test 2 guards this):
-///  * BEFORE = max `sampled_at ≤ begin`. [`Iterator::max_by_key`] returns the LAST of equal-key elements, so
-///    a later sample with an EQUAL timestamp REPLACES the current best ⇒ the guard is `≥`.
-///  * AFTER = min `sampled_at ≥ end`. [`Iterator::min_by_key`] returns the FIRST of equal-key elements, so a
-///    later sample with an equal timestamp does NOT replace ⇒ the guard is strict `<`.
+/// The per-side selection is [`fold_before_bracket`] / [`fold_after_bracket`] in `hostfacts.rs` — the ONE
+/// place the SELECTION lives now that `floor`'s begin-rendezvous verification brackets on the SAME reads
+/// (the cross-clock BEGIN-RENDEZVOUS race fix). This is a PURE REFACTOR: the tie-breaks are byte-identical to
+/// the old inline `filter(..).max_by_key(..)` / `min_by_key(..)`, so every gate verdict and REFUSE message is
+/// unchanged (streaming test 2 — the out-of-order decoy — guards it).
 fn fold_bracket_candidate(
     sample: &HostFacts,
     window: Window,
     before: &mut Option<HostFacts>,
     after: &mut Option<HostFacts>,
 ) {
-    let ts = sample.sampled_at_unix_ns;
-    if ts <= window.begin_ns && before.as_ref().is_none_or(|b| ts >= b.sampled_at_unix_ns) {
-        *before = Some(sample.clone());
-    }
-    if ts >= window.end_ns && after.as_ref().is_none_or(|a| ts < a.sampled_at_unix_ns) {
-        *after = Some(sample.clone());
-    }
+    fold_before_bracket(sample, window.begin_ns, before);
+    fold_after_bracket(sample, window.end_ns, after);
 }
 
 /// The bracketing SLACK in whole CFS periods: how many accounting periods the bracket extends BEYOND the

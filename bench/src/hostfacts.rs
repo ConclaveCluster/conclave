@@ -792,6 +792,84 @@ pub fn is_instrument_bracket_eligible(facts: &HostFacts) -> bool {
     facts.pod_cgroup.present().is_some()
 }
 
+// ─── The bracket SELECTION — the ONE tie-break the gate and floor's rendezvous both bracket a window with ──
+//
+// Three callers select the same two window brackets; two of them stream a HUGE input and MUST NOT materialize:
+//  * the GATE (`l3c-verify`'s `stream_series`) and FLOOR's rendezvous verify (`fold_series`) both read the same
+//    ~297 MiB POST-hoc `${key}.jsonl` (L3C-4 BUCKET 4) — floor re-reads it every poll — so both fold it
+//    line-by-line via the STREAM adapter [`fold_before_bracket`]/[`fold_after_bracket`], retaining ≤1 owned
+//    sample. Materializing it into a slice reintroduces the exact O(series) OOM the 128Mi RLIMIT test guards.
+//  * the regression TESTS hold small in-memory fixtures and select by BORROW ([`select_before`]/[`select_after`]).
+// Stream-own vs slice-borrow is a memory-model adapter — the LOAD-BEARING comparison (the ≤begin/≥end filter and
+// the equal-key tie-break) lives ONCE, in `before_bracket_wins` / `after_bracket_wins`, so the adapters
+// cannot drift (rule 3: no mirror).
+
+/// Whether `cand_ns` should REPLACE the current BEFORE-bracket best (`best_ns`, `None` if none seen): the
+/// candidate must be ≤ `begin_ns`, and among equal timestamps the LATER one wins (`≥` replace) — byte-matching
+/// [`Iterator::max_by_key`], which returns the LAST of several equal-key elements. The gate's pre-window
+/// bracket is `filter(≤begin).max_by_key(sampled_at)`; this is that comparison, order-independent.
+#[inline]
+fn before_bracket_wins(cand_ns: u64, best_ns: Option<u64>, begin_ns: u64) -> bool {
+    cand_ns <= begin_ns && best_ns.is_none_or(|best| cand_ns >= best)
+}
+
+/// The AFTER mirror: the candidate must be ≥ `end_ns`, and among equal timestamps the FIRST one wins (strict
+/// `<` replace) — byte-matching [`Iterator::min_by_key`], which returns the FIRST of several equal-key elements.
+#[inline]
+fn after_bracket_wins(cand_ns: u64, best_ns: Option<u64>, end_ns: u64) -> bool {
+    cand_ns >= end_ns && best_ns.is_none_or(|best| cand_ns < best)
+}
+
+/// Fold one sample into the running BEFORE-bracket (the STREAM adapter, for the gate's `stream_series`): the
+/// MAXIMUM `sampled_at_unix_ns` still ≤ `begin_ns`. Retains ≤1 owned sample, so a 63 MB series folds in O(1)
+/// space. The tie-break is `before_bracket_wins` — the same comparison [`select_before`] uses on a slice.
+pub fn fold_before_bracket(sample: &HostFacts, begin_ns: u64, before: &mut Option<HostFacts>) {
+    if before_bracket_wins(
+        sample.sampled_at_unix_ns,
+        before.as_ref().map(|b| b.sampled_at_unix_ns),
+        begin_ns,
+    ) {
+        *before = Some(sample.clone());
+    }
+}
+
+/// The AFTER stream adapter: the MINIMUM `sampled_at_unix_ns` still ≥ `end_ns`. Tie-break `after_bracket_wins`.
+pub fn fold_after_bracket(sample: &HostFacts, end_ns: u64, after: &mut Option<HostFacts>) {
+    if after_bracket_wins(
+        sample.sampled_at_unix_ns,
+        after.as_ref().map(|a| a.sampled_at_unix_ns),
+        end_ns,
+    ) {
+        *after = Some(sample.clone());
+    }
+}
+
+/// The gate's PRE-window bracket over an in-memory series: the sample with the MAXIMUM `sampled_at_unix_ns`
+/// that is still ≤ `begin_ns`, or `None` if none is. The SLICE/borrow adapter (`floor`'s rendezvous
+/// verification and the regression tests) of `before_bracket_wins` — byte-identical selection to the gate's
+/// streaming [`fold_before_bracket`], order-independent, allocation-free (returns a borrow, never a clone).
+pub fn select_before(samples: &[HostFacts], begin_ns: u64) -> Option<&HostFacts> {
+    let mut best: Option<&HostFacts> = None;
+    for sample in samples {
+        if before_bracket_wins(sample.sampled_at_unix_ns, best.map(|b| b.sampled_at_unix_ns), begin_ns) {
+            best = Some(sample);
+        }
+    }
+    best
+}
+
+/// The gate's POST-window bracket over an in-memory series: the MINIMUM `sampled_at_unix_ns` still ≥ `end_ns`,
+/// or `None`. The slice adapter of `after_bracket_wins`; the mirror of [`select_before`].
+pub fn select_after(samples: &[HostFacts], end_ns: u64) -> Option<&HostFacts> {
+    let mut best: Option<&HostFacts> = None;
+    for sample in samples {
+        if after_bracket_wins(sample.sampled_at_unix_ns, best.map(|b| b.sampled_at_unix_ns), end_ns) {
+            best = Some(sample);
+        }
+    }
+    best
+}
+
 // ─── The window marks (design D3) — written by the SUBJECT, mtimed by the HOST ───────────────────────
 
 /// Which end of the measurement window a mark stamps.

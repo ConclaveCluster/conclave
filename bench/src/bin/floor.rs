@@ -38,7 +38,8 @@ use conclave_bench::env;
 use conclave_bench::fmt::render_curve_table;
 use conclave_bench::harness::run_probe;
 use conclave_bench::hostfacts::{
-    HostFacts, WindowMark, is_bracket_eligible, is_instrument_bracket_eligible, mark_window, window_mark_unix_ns,
+    HostFacts, WindowMark, fold_after_bracket, fold_before_bracket, is_bracket_eligible,
+    is_instrument_bracket_eligible, mark_window, window_mark_unix_ns,
 };
 use conclave_bench::probes::cadence::{CADENCE_METRIC, kernel_witness, measure_idle_cadence};
 use conclave_bench::probes::fdatasync::{FDATASYNC_OFFERED_RATES_OPS_PER_SEC, FdatasyncProbe};
@@ -129,19 +130,18 @@ const AWAITING_RENDEZVOUS_PREFIX: &str = "awaiting-rendezvous";
 /// control (a silent no-op wait is the probe's silence) and the line the smoke's gated verdict greps.
 const RENDEZVOUS_SATISFIED_PREFIX: &str = "observed-rendezvous satisfied after";
 
-/// Block until the host-facts collector has OBSERVED a bracket-eligible sample of this cell in EVERY
-/// rendezvous file, so the measured window never opens on the container-cgroup PRE-WINDOW race (design
-/// L3C-4 BUCKET 1). The SUBJECT file(s) (`--await-observed`) are held to the full [`is_bracket_eligible`]
-/// predicate; the PEER/instrument file(s) (`--await-observed-instrument`) to the gate's weaker
-/// [`is_instrument_bracket_eligible`] (pod-cgroup present only) — the roles are checked differently by the
-/// gate, so a single predicate on both would over-constrain the peer (security FIND-1-1). No-op when neither
-/// flag was passed, so every existing invocation is byte-identical.
+/// PHASE 1 of the begin rendezvous — the CHEAP EXISTENCE pre-gate (design L3C-4 BUCKET 1): don't stamp
+/// `.sweep-begin` until the collector has observed ≥1 bracket-eligible sample of this cell in EVERY rendezvous
+/// file. The SUBJECT file(s) (`--await-observed`) are held to the full [`is_bracket_eligible`] predicate; the
+/// PEER/instrument file(s) (`--await-observed-instrument`) to the gate's weaker [`is_instrument_bracket_eligible`]
+/// (pod-cgroup present only) — the roles are checked differently by the gate, so one predicate on both would
+/// over-constrain the peer (security FIND-1-1). No-op when neither flag was passed, so every existing
+/// invocation is byte-identical.
 ///
-/// OFF THE MEASURED PATH by construction: this returns BEFORE `stamp_window(Begin)`, so its clock reads and
-/// its polling sit entirely outside the window the gate authenticates. FAIL-CLOSED: a file that never
-/// yields an eligible sample within the timeout is a named refusal, and `.sweep-begin` is NEVER stamped — a
-/// window opened before an eligible sample is exactly the race this removes.
-fn await_rendezvous_begin(cli: &Cli) -> Result<(), String> {
+/// This proves an eligible sample EXISTS; it does NOT prove the sample the gate will BRACKET is eligible —
+/// [`verify_rendezvous_begin`] (phase 2, after the stamp) does that. The satisfied line is printed there, not
+/// here. `started` is the shared deadline origin so phases 1+2 together are bounded by ONE `--await-observed-timeout`.
+fn await_rendezvous_begin(cli: &Cli, started: Instant) -> Result<(), String> {
     if cli.await_observed.is_empty() && cli.await_observed_instrument.is_empty() {
         return Ok(());
     }
@@ -151,7 +151,6 @@ fn await_rendezvous_begin(cli: &Cli) -> Result<(), String> {
          {:?} before the measured window opens (timeout {:?})",
         cli.run, cli.await_observed_timeout
     );
-    let started = Instant::now();
     let deadline = started + cli.await_observed_timeout;
     for facts in &cli.await_observed {
         await_eligible_sample(facts, deadline, is_bracket_eligible, "opened")?;
@@ -159,25 +158,74 @@ fn await_rendezvous_begin(cli: &Cli) -> Result<(), String> {
     for facts in &cli.await_observed_instrument {
         await_eligible_sample(facts, deadline, is_instrument_bracket_eligible, "opened")?;
     }
-    println!(
-        "{RENDEZVOUS_SATISFIED_PREFIX} {} ms ({total} file(s))",
-        started.elapsed().as_millis()
-    );
     Ok(())
 }
 
-/// The SYMMETRIC END rendezvous (design L3C-4 BUCKET 1): after `.sweep-end` is stamped, block until every
-/// rendezvous file carries an eligible sample taken AT OR AFTER the window closed, so the gate's POST
-/// bracket is guaranteed observable too (today it survives by teardown timing, not by construction). Same
-/// per-role split as the begin await.
+/// PHASE 2 of the begin rendezvous — VERIFY-AND-RE-STAMP (design L3C-4 the BEGIN-RENDEZVOUS BRACKET RACE fix).
 ///
-/// No-op without a rendezvous flag. **Asymmetry with the begin await, by design (NOTE-3):** this is skipped
-/// when no window was stamped (`--mark-window` absent), because the post-window instant it filters on IS the
-/// `.sweep-end` mark's host mtime — with no mark there is no window to be "after". The begin await needs no
-/// mark (it only checks that an eligible sample EXISTS), so it still runs. `run-matrix.sh` always pairs
-/// `--mark-window` with the rendezvous flags, so the asymmetry is never reached in production; it is the
-/// correct behaviour for the degenerate combination, not an oversight.
-fn await_rendezvous_end(cli: &Cli) -> Result<(), String> {
+/// Phase 1 only proved an eligible sample EXISTS. But the gate's pre-window bracket is the LAST sample at or
+/// before the `.sweep-begin` MTIME, and the eligible sample's collector `sampled_at` (CLOCK_REALTIME) can land
+/// a few µs AFTER that mtime — the kernel's coarse filesystem clock lags real time by up to a jiffy — so the
+/// gate would bracket the PREVIOUS, ineligible sample and REFUSE (proven live: 4 of 6 re-smoke cells). This
+/// closes the cross-clock race by making floor's exit condition the GATE'S OWN precondition on the GATE'S OWN
+/// reads: re-read the real begin mtime ([`window_mark_unix_ns`], the gate's helper), SELECT the exact sample
+/// the gate will bracket (last `sampled_at ≤ begin_ns`, via the shared [`fold_before_bracket`]), and proceed
+/// ONLY when THAT sample is eligible — otherwise RE-STAMP `.sweep-begin` (a later mtime) and retry. The
+/// re-stamp is essential: a fixed mtime lets an eligible sample at mtime+36µs stay ahead forever; both the
+/// samples and the re-touched mtime advance in real time, so it converges in ~1–2 collector intervals, and the
+/// shared deadline bounds pathology. Each re-touch precedes `run_probe`, so the begin mtime is the LAST
+/// pre-sweep touch (window semantics conservative). Floor can never proceed EARLY — the predicate is the
+/// gate's own; it only waits longer or fails closed.
+///
+/// No-op unless a rendezvous flag AND `--mark-window` were passed (it reads the begin mtime; mirrors the end
+/// verify's NOTE-3). The satisfied line is printed HERE, carrying `begin_ns`, each file's bracket `sampled_at`
+/// + slack `(begin_ns − sampled_at)`, and `restamps=N` (RC8: `restamps>0` is the race caught + absorbed).
+fn verify_rendezvous_begin(cli: &Cli, started: Instant) -> Result<(), String> {
+    if cli.await_observed.is_empty() && cli.await_observed_instrument.is_empty() {
+        return Ok(());
+    }
+    let Some(dir) = &cli.mark_window else {
+        return Ok(());
+    };
+    let deadline = started + cli.await_observed_timeout;
+    let mut restamps: u64 = 0;
+    loop {
+        let begin_ns = window_mark_unix_ns(dir, &cli.run, WindowMark::Begin)?;
+        let mut slack: Vec<String> = Vec::new();
+        if select_all_before_eligible(cli, begin_ns, &mut slack) {
+            println!(
+                "{RENDEZVOUS_SATISFIED_PREFIX} {} ms (begin_ns={begin_ns} restamps={restamps}; {})",
+                started.elapsed().as_millis(),
+                slack.join(", ")
+            );
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the gate's pre-window bracket — the LAST host-facts sample at or before .sweep-begin (mtime \
+                 {begin_ns} ns) — was not bracket-eligible within the --await-observed timeout, after \
+                 {restamps} re-stamp(s): the collector never wrote a sample the gate would SELECT as the \
+                 before-bracket that clears every per-sample check. Refusing to proceed — a window whose \
+                 pre-bracket is ineligible is exactly the cross-clock BEGIN-RENDEZVOUS race this removes (an \
+                 eligible sample can sit a few µs after the mark's coarse filesystem mtime)"
+            ));
+        }
+        std::thread::sleep(AWAIT_POLL_INTERVAL);
+        stamp_window(cli, WindowMark::Begin)?;
+        restamps += 1;
+    }
+}
+
+/// The SYMMETRIC END rendezvous (design L3C-4 BUCKET 1, aligned with the gate by the BEGIN-RACE fix): after
+/// `.sweep-end` is stamped, block until the gate's POST-window bracket — the FIRST sample at or after the
+/// window closed ([`fold_after_bracket`], `min_by_key`) — EXISTS and is eligible in every rendezvous file. It
+/// checks THAT specific sample, not merely "any eligible sample ≥ end", closing the one asymmetry with the
+/// gate (which brackets the first ≥ end). No re-stamp: the end mtime is fixed, and new post-end samples
+/// arrive, so it converges as the first post-window poll lands.
+///
+/// No-op without a rendezvous flag; skipped without `--mark-window` (NOTE-3: the post-window instant IS the
+/// `.sweep-end` mtime). `run-matrix.sh` always pairs them.
+fn verify_rendezvous_end(cli: &Cli) -> Result<(), String> {
     if cli.await_observed.is_empty() && cli.await_observed_instrument.is_empty() {
         return Ok(());
     }
@@ -187,32 +235,118 @@ fn await_rendezvous_end(cli: &Cli) -> Result<(), String> {
     let end_ns = window_mark_unix_ns(dir, &cli.run, WindowMark::End)?;
     let total = cli.await_observed.len() + cli.await_observed_instrument.len();
     println!(
-        "{AWAITING_RENDEZVOUS_PREFIX}-end: polling {total} rendezvous file(s) for a bracket-eligible sample \
-         at or after the window closed ({end_ns} ns)"
+        "{AWAITING_RENDEZVOUS_PREFIX}-end: polling {total} rendezvous file(s) for the gate's after-bracket \
+         (the FIRST sample at or after the window closed at {end_ns} ns) to be eligible"
     );
     let started = Instant::now();
     let deadline = started + cli.await_observed_timeout;
+    loop {
+        let mut slack: Vec<String> = Vec::new();
+        if select_all_after_eligible(cli, end_ns, &mut slack) {
+            println!(
+                "{RENDEZVOUS_SATISFIED_PREFIX}-end {} ms (end_ns={end_ns}; {})",
+                started.elapsed().as_millis(),
+                slack.join(", ")
+            );
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the gate's post-window bracket — the FIRST host-facts sample at or after .sweep-end (mtime \
+                 {end_ns} ns) — was not bracket-eligible within the --await-observed timeout: half a delta is \
+                 not a delta, and a window whose after-bracket is ineligible the gate refuses. Refusing to \
+                 exit before the post-window bracket the gate needs is observable and eligible"
+            ));
+        }
+        std::thread::sleep(AWAIT_POLL_INTERVAL);
+    }
+}
+
+/// Whether the gate's PRE-window before-bracket is eligible in EVERY rendezvous file at `begin_ns`, appending
+/// each file's selected `sampled_at` + slack to `slack` (for the satisfied transcript). Subject files use
+/// [`is_bracket_eligible`]; instrument files [`is_instrument_bracket_eligible`]. Short-circuits `false` on the
+/// first file whose selected before-bracket is missing or ineligible.
+fn select_all_before_eligible(cli: &Cli, begin_ns: u64, slack: &mut Vec<String>) -> bool {
     for facts in &cli.await_observed {
-        await_eligible_sample(
-            facts,
-            deadline,
-            |sample| sample.sampled_at_unix_ns >= end_ns && is_bracket_eligible(sample),
-            "closed",
-        )?;
+        match select_before_eligible(facts, begin_ns, is_bracket_eligible) {
+            Some(sampled_at) => slack.push(format!(
+                "{}: sampled_at={sampled_at} slack_ns={}",
+                facts.display(),
+                begin_ns - sampled_at
+            )),
+            None => return false,
+        }
     }
     for facts in &cli.await_observed_instrument {
-        await_eligible_sample(
-            facts,
-            deadline,
-            |sample| sample.sampled_at_unix_ns >= end_ns && is_instrument_bracket_eligible(sample),
-            "closed",
-        )?;
+        match select_before_eligible(facts, begin_ns, is_instrument_bracket_eligible) {
+            Some(sampled_at) => slack.push(format!(
+                "{}: sampled_at={sampled_at} slack_ns={}",
+                facts.display(),
+                begin_ns - sampled_at
+            )),
+            None => return false,
+        }
     }
-    println!(
-        "{RENDEZVOUS_SATISFIED_PREFIX}-end {} ms ({total} file(s))",
-        started.elapsed().as_millis()
-    );
-    Ok(())
+    true
+}
+
+/// The END mirror of [`select_all_before_eligible`]: the gate's POST-window after-bracket eligible in every
+/// file at `end_ns`. Slack here is `sampled_at − end_ns` (the after-bracket sits at or after the mark).
+fn select_all_after_eligible(cli: &Cli, end_ns: u64, slack: &mut Vec<String>) -> bool {
+    for facts in &cli.await_observed {
+        match select_after_eligible(facts, end_ns, is_bracket_eligible) {
+            Some(sampled_at) => slack.push(format!(
+                "{}: sampled_at={sampled_at} slack_ns={}",
+                facts.display(),
+                sampled_at - end_ns
+            )),
+            None => return false,
+        }
+    }
+    for facts in &cli.await_observed_instrument {
+        match select_after_eligible(facts, end_ns, is_instrument_bracket_eligible) {
+            Some(sampled_at) => slack.push(format!(
+                "{}: sampled_at={sampled_at} slack_ns={}",
+                facts.display(),
+                sampled_at - end_ns
+            )),
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Select the gate's PRE-window bracket (last `sampled_at ≤ begin_ns`, via the shared [`fold_before_bracket`])
+/// from `facts_path`, and return its `sampled_at` iff it EXISTS and `accept` admits it. `None` when no sample
+/// is ≤ `begin_ns` yet, or the selected one is INELIGIBLE — the two cases the re-stamp loop keeps waiting on.
+fn select_before_eligible(facts_path: &Path, begin_ns: u64, accept: impl Fn(&HostFacts) -> bool) -> Option<u64> {
+    let selected = fold_series(facts_path, |sample, best| fold_before_bracket(sample, begin_ns, best))?;
+    accept(&selected).then_some(selected.sampled_at_unix_ns)
+}
+
+/// The END mirror: the gate's POST-window after-bracket (first `sampled_at ≥ end_ns`, via [`fold_after_bracket`]).
+fn select_after_eligible(facts_path: &Path, end_ns: u64, accept: impl Fn(&HostFacts) -> bool) -> Option<u64> {
+    let selected = fold_series(facts_path, |sample, best| fold_after_bracket(sample, end_ns, best))?;
+    accept(&selected).then_some(selected.sampled_at_unix_ns)
+}
+
+/// STREAM a facts file line by line (O(1) memory), folding each parseable sample into a running best via
+/// `fold`. `--await-observed` is the collector's OWN host-facts series — the SAME `${key}.jsonl` the gate
+/// streams (up to ~297 MiB — L3C-4 BUCKET 4), and this is re-read on every poll, so materializing it into a
+/// `Vec<HostFacts>` would reintroduce the exact O(series) OOM the streaming gate removed. A missing/unreadable
+/// file, or a partial/garbled line (a sample mid-append), is skipped; the caller's poll/deadline turns a
+/// persistent absence into a decision. (Deliberately more tolerant than the gate's fail-closed-on-any-bad-line:
+/// floor polls a file being APPENDED to, where a partial trailing line is normal, not a hole in a defect.)
+fn fold_series(facts_path: &Path, fold: impl Fn(&HostFacts, &mut Option<HostFacts>)) -> Option<HostFacts> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(facts_path).ok()?;
+    let mut best: Option<HostFacts> = None;
+    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+        if let Ok(sample) = serde_json::from_str::<HostFacts>(line.trim()) {
+            fold(&sample, &mut best);
+        }
+    }
+    best
 }
 
 /// Poll one rendezvous file until it carries ≥1 sample the `accept` predicate admits, RE-READING the
@@ -272,10 +406,14 @@ fn scan_for_eligible(facts_path: &Path, accept: &impl Fn(&HostFacts) -> bool) ->
 /// its throttled periods fall OUTSIDE the window the gate authenticates. That is the whole point of D3:
 /// **pod creation is not measurement start**, and neither is probe construction.
 ///
-/// The OBSERVED RENDEZVOUS (design L3C-4 BUCKET 1) is awaited around the marks: `await_rendezvous_begin`
-/// blocks before `.sweep-begin` until the collector has observed a bracket-eligible sample, and
-/// `await_rendezvous_end` blocks after `.sweep-end` until a post-window one exists. Both are no-ops unless
-/// `--await-observed` was passed, so every non-L3.C invocation is byte-identical.
+/// The OBSERVED RENDEZVOUS (design L3C-4 BUCKET 1, with the BEGIN-RENDEZVOUS BRACKET RACE fix) brackets the
+/// marks. `await_rendezvous_begin` (phase 1) blocks before `.sweep-begin` until the collector has observed an
+/// eligible sample EXISTS; `stamp_window(Begin)` opens the window; `verify_rendezvous_begin` (phase 2) then
+/// re-reads the real mark mtime and RE-STAMPS until the sample the gate will actually BRACKET (last ≤ mtime)
+/// is eligible — closing the cross-clock race where an eligible sample lands just after the coarse filesystem
+/// mtime. After the sweep, `stamp_window(End)` closes the window and `verify_rendezvous_end` blocks until the
+/// gate's after-bracket (first ≥ mtime) is eligible too. All no-ops unless `--await-observed` was passed, so
+/// every non-L3.C invocation is byte-identical. Phases 1+2 share ONE `--await-observed-timeout` via `started`.
 fn swept_run(
     cli: &Cli,
     probe: &mut impl conclave_bench::harness::Probe,
@@ -283,11 +421,13 @@ fn swept_run(
     n: u64,
     provenance: Provenance,
 ) -> Result<(conclave_bench::drift::RunArtifact, Vec<String>), String> {
-    await_rendezvous_begin(cli)?;
+    let started = Instant::now();
+    await_rendezvous_begin(cli, started)?;
     stamp_window(cli, WindowMark::Begin)?;
+    verify_rendezvous_begin(cli, started)?;
     let swept = run_probe(probe, rates, n, cli.warmup, provenance);
     stamp_window(cli, WindowMark::End)?;
-    await_rendezvous_end(cli)?;
+    verify_rendezvous_end(cli)?;
     Ok(swept)
 }
 
@@ -658,9 +798,11 @@ fn run_cadence(cli: &Cli, pre: &env::EnvSnapshot, mut provenance: Provenance) ->
         }
     };
 
-    // The OBSERVED RENDEZVOUS (design L3C-4 BUCKET 1) — awaited BEFORE the window opens, so the container
-    // scope cgroup is host-observable by the time `.sweep-begin` is stamped. No-op without `--await-observed`.
-    if let Err(message) = await_rendezvous_begin(cli) {
+    // The OBSERVED RENDEZVOUS (design L3C-4 BUCKET 1, with the BEGIN-RENDEZVOUS BRACKET RACE fix). Phase 1
+    // waits BEFORE the window opens until an eligible sample of this cell EXISTS; no-op without
+    // `--await-observed`. Phases 1+2 share one `--await-observed-timeout` via `started`.
+    let started = Instant::now();
+    if let Err(message) = await_rendezvous_begin(cli, started) {
         eprintln!("floor: {message}");
         return ExitCode::FAILURE;
     }
@@ -668,6 +810,13 @@ fn run_cadence(cli: &Cli, pre: &env::EnvSnapshot, mut provenance: Provenance) ->
     // else. A cadence cell's window is the one DEBT-7's coefficient is divided by, so it is exactly the
     // window the host's counter delta must bracket.
     if let Err(message) = stamp_window(cli, WindowMark::Begin) {
+        eprintln!("floor: {message}");
+        return ExitCode::FAILURE;
+    }
+    // Phase 2 — re-read the real `.sweep-begin` mtime and RE-STAMP until the sample the gate will BRACKET
+    // (last ≤ mtime) is eligible, closing the cross-clock race an existence check alone cannot. Each
+    // re-touch precedes the duty loop, so the begin mtime stays the last pre-sweep touch.
+    if let Err(message) = verify_rendezvous_begin(cli, started) {
         eprintln!("floor: {message}");
         return ExitCode::FAILURE;
     }
@@ -682,9 +831,10 @@ fn run_cadence(cli: &Cli, pre: &env::EnvSnapshot, mut provenance: Provenance) ->
         eprintln!("floor: {message}");
         return ExitCode::FAILURE;
     }
-    // The SYMMETRIC END rendezvous — a post-window eligible sample guarantees the gate's POST bracket is
-    // observable too. No-op without `--await-observed`.
-    if let Err(message) = await_rendezvous_end(cli) {
+    // The SYMMETRIC END rendezvous — blocks until the gate's after-bracket (FIRST sample ≥ the `.sweep-end`
+    // mtime) is eligible, so the gate's POST bracket is observable by construction. No-op without
+    // `--await-observed`.
+    if let Err(message) = verify_rendezvous_end(cli) {
         eprintln!("floor: {message}");
         return ExitCode::FAILURE;
     }

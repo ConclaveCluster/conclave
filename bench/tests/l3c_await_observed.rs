@@ -38,11 +38,22 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use conclave_bench::hostfacts::{
     CgroupCounters, CgroupSample, Fact, HOST_FACTS_SCHEMA_VERSION, HostFacts, ProcEvidence, SANDBOX_RUNC,
     SANDBOX_RUNSC, SandboxIdentity, WindowMark, derive_sandbox, is_bracket_eligible, is_instrument_bracket_eligible,
-    window_mark_path,
+    select_after, select_before, window_mark_path, window_mark_unix_ns,
 };
 
 #[path = "common/mod.rs"]
 mod common;
+
+/// Wall-clock now, in ns since the epoch — the domain the `.sweep-begin`/`.sweep-end` mtimes (host kernel
+/// clock) and the collector's `sampled_at` share. The BEGIN-RENDEZVOUS fix exists because those two clocks
+/// differ by µs–ms, so a fixture must place its before-bracket sample safely on the correct side of the
+/// begin/end mtimes `floor` stamps at runtime.
+fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock must be after the UNIX epoch")
+        .as_nanos() as u64
+}
 
 // ─── Fixed, deterministic window for the gate biconditional (mtimes are pinned; see `stamp`) ───────────
 
@@ -441,8 +452,12 @@ fn stamp(marks: &Path, cell: &str, mark: WindowMark, unix_ns: u64) {
 /// at small `n` (`floor_ring_probe.rs::PIPELINE_RATES` derives the slack; the same anchor as every other
 /// scaffolding fixture in this crate).
 const SCAFFOLD_N: &str = "5";
-/// The offered rate the scaffolding cell pins. See [`SCAFFOLD_N`].
-const SCAFFOLD_RATE: &str = "25";
+/// The offered rate the scaffolding cell pins — the DEBT-13 ROBUST ANCHOR. At `n=5` the framed sustain slack
+/// is `(0.0204·n + 1)/R` (`floor_ring_probe.rs::PIPELINE_RATES`): rate 10 ⇒ 110 ms, which holds under the
+/// concurrent full-suite CPU load; rate 25 ⇒ only 44 ms, which goes `RUN INVALID reason=Unsustainable` under
+/// load (measured 15/16, DEBT-13). **Do NOT bump this back up** — the sweep only needs to produce a window,
+/// and rate 10 does that flake-free; no rendezvous assertion depends on the rate.
+const SCAFFOLD_RATE: &str = "10";
 /// The `--await-observed-timeout` (seconds) the fail-closed test overrides the ~60 s production bound to, so
 /// a blocked wait costs a few seconds, not a minute. NEEDS the implementer to add this seam (see the report).
 const AWAIT_TIMEOUT_SECS: &str = "3";
@@ -477,26 +492,63 @@ impl AwaitFixture {
     fn out(&self) -> PathBuf {
         self.root.join("cell.json")
     }
-    /// Write the collector's OWN output file with `samples`, at increasing timestamps based at
-    /// [`WINDOW_BEGIN_NS`], through the real type.
+    /// Write the collector's OWN output file as a TWO-SIDED SETTLED BRACKET for the verify-and-re-stamp
+    /// begin/end (L3C-4 BEGIN-RENDEZVOUS fix): the `samples` sequence at PAST timestamps (≤ the begin mtime
+    /// `floor` re-stamps to NOW, so the gate's before-bracket — the LAST sample ≤ begin — is the FINAL
+    /// sample), plus the final sample once more at a FUTURE timestamp (≥ end, so the after-bracket — the
+    /// FIRST sample ≥ end — exists too). A "proceeds" fixture ends with its eligible sample, so both brackets
+    /// are eligible and floor proceeds; an ineligible-only fixture's final past sample is ineligible, so the
+    /// begin verify fails closed exactly as before. (Adjusted for the settled-bracket requirement the fix
+    /// introduced — flagged in the report. The old existence-await only needed an eligible sample to EXIST,
+    /// which this file still provides, so the old behaviour is unchanged.)
     fn write_facts(&self, samples: &[HostFacts]) -> PathBuf {
-        self.write_facts_at(WINDOW_BEGIN_NS, samples)
+        let past_base = now_ns() - 10_000_000_000; // 10 s ago — safely ≤ the begin mtime floor stamps next.
+        let mut stamped: Vec<HostFacts> = samples
+            .iter()
+            .enumerate()
+            .map(|(i, sample)| {
+                let mut s = sample.clone();
+                s.sampled_at_unix_ns = past_base + i as u64 * 50_000_000;
+                s
+            })
+            .collect();
+        if let Some(last) = samples.last() {
+            let mut future = last.clone();
+            future.sampled_at_unix_ns = WINDOW_BEGIN_NS; // far future ⇒ ≥ any runtime .sweep-end mtime.
+            stamped.push(future);
+        }
+        self.write_raw(&stamped)
     }
-    /// The same, but timestamping the samples from `base_ns` — so a test can make them PAST-DATED relative to
-    /// the live `.sweep-end` mtime (F5: the END await's `sampled_at >= end_ns` conjunct must then decide).
+    /// The same, but timestamping the samples from `base_ns` (no future after-bracket copy) — so a test can
+    /// make them PAST-DATED relative to the live `.sweep-end` mtime (F5: the END verify then has NO sample ≥
+    /// end and must fail closed).
     fn write_facts_at(&self, base_ns: u64, samples: &[HostFacts]) -> PathBuf {
-        let path = self.root.join("facts.jsonl");
-        let text: String = samples
+        let stamped: Vec<HostFacts> = samples
             .iter()
             .enumerate()
             .map(|(i, sample)| {
                 let mut s = sample.clone();
                 s.sampled_at_unix_ns = base_ns + i as u64 * 50_000_000;
-                format!("{}\n", serde_json::to_string(&s).expect("a HostFacts must serialize"))
+                s
             })
+            .collect();
+        self.write_raw(&stamped)
+    }
+    /// Write pre-stamped samples verbatim (each already carries its own `sampled_at_unix_ns`).
+    fn write_raw(&self, samples: &[HostFacts]) -> PathBuf {
+        let path = self.root.join("facts.jsonl");
+        let text: String = samples
+            .iter()
+            .map(|s| format!("{}\n", serde_json::to_string(s).expect("a HostFacts must serialize")))
             .collect();
         std::fs::write(&path, text).expect("write the facts file");
         path
+    }
+    /// The rendezvous facts-file path (`write_raw` writes here) — for a test that STREAMS a >memory-cap file
+    /// into it directly rather than building a `Vec` in the test process (task #59).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn facts_path(&self) -> PathBuf {
+        self.root.join("facts.jsonl")
     }
     /// Where `floor --mark-window <marks>` would stamp `.sweep-begin` for this cell.
     fn begin_mark(&self, cell: &str) -> PathBuf {
@@ -553,13 +605,17 @@ fn without_await_observed_floor_stamps_the_begin_mark_and_completes() {
     let fixture = AwaitFixture::new("control");
     let (ok, printed, _elapsed) = run_floor(&fixture, CELL, &[]);
     assert!(
-        ok,
-        "a framed sweep with no rendezvous must exit zero; printed: {printed}"
-    );
-    assert!(
         fixture.begin_mark(CELL).exists(),
-        "with no --await-observed, floor must stamp <cell>.sweep-begin around the sweep as it always has; \
-         printed: {printed}"
+        "with no --await-observed, floor must stamp <cell>.sweep-begin around the sweep as it always has (the \
+         control for B1's absence-of-mark); printed: {printed}"
+    );
+    // Decoupled from sweep-sustain like the rendezvous proceed tests: this control has NO await, so its
+    // observable is the stamped mark above; a `reason=Unsustainable` scaffolding clip is tolerated, any other
+    // non-zero exit is not.
+    assert!(
+        ok || printed.contains(SWEEP_UNSUSTAINABLE),
+        "a framed sweep with no rendezvous may exit non-zero ONLY for a `{SWEEP_UNSUSTAINABLE}` scaffolding \
+         clip (orthogonal to the stamp under test); a panic or other error FAILS; printed: {printed}"
     );
 }
 
@@ -603,10 +659,18 @@ fn await_observed_fails_closed_and_does_not_stamp_begin_when_no_eligible_sample_
         !ok,
         "an ineligible-only rendezvous file must make floor REFUSE (exit non-zero); printed: {printed}"
     );
+    // ★ STRICT NEGATIVE (pairs with the proceed tests' `satisfied` assertion to catch a false-positive
+    //   satisfied bug) ★ floor must emit the REFUSAL-SPECIFIC marker and must NOT print the satisfied line.
+    //   (A bare `contains("rendezvous")` is too weak — the `awaiting-rendezvous` line always carries it.)
     assert!(
-        printed.to_lowercase().contains("rendezvous") || printed.to_lowercase().contains("eligible"),
-        "the refusal must NAME the rendezvous / eligibility so an operator knows what failed (and so this \
-         test is not satisfied by the HEAD `unexpected argument` refusal); printed: {printed}"
+        printed.contains(RENDEZVOUS_TIMEOUT_REFUSAL),
+        "the refusal must NAME the await timeout (`{RENDEZVOUS_TIMEOUT_REFUSAL}`) so an operator knows what \
+         failed, and so this test is not satisfied by the HEAD `unexpected argument` refusal; printed: {printed}"
+    );
+    assert!(
+        !printed.contains(RENDEZVOUS_SATISFIED_PREFIX),
+        "floor must NOT print the satisfied line on an ineligible-only file — a satisfied print here would be \
+         a false positive the proceed/fail-closed pairing exists to catch; printed: {printed}"
     );
     assert!(
         !fixture.begin_mark(CELL).exists(),
@@ -636,6 +700,10 @@ fn await_observed_fails_closed_and_does_not_stamp_begin_when_no_eligible_sample_
 /// (RC8: a silent wait is the probe's silence, and the smoke grep would pass against a floor that never
 /// waited). An await that requires the container to be literally PRESENT would still accept this runc shape,
 /// so B3 (gVisor AbsentByConstruction) is the companion that forbids that shortcut.
+///
+/// NEGATIVE MUTATION: B1 is this fixture MINUS its eligible sample (ineligible-only) and it fail-closes, and
+/// test #1 asserts an ineligible SELECTED before-bracket directly — so the eligible bracket here is
+/// load-bearing, not a vacuous pass (this is the mutation-proof for the two-sided straddle adjustment).
 #[test]
 fn await_observed_proceeds_and_stamps_begin_on_the_runc_race_shape() {
     const CELL: &str = "runc-cpumax-framed-race";
@@ -661,6 +729,9 @@ fn await_observed_proceeds_and_stamps_begin_on_the_runc_race_shape() {
 /// ★ THE RATIO ★ An await that naively required `container_cgroup` to be `Present` would REJECT every gVisor
 /// cell (its container has no cgroup by construction, M9) and time out — the M18-in-mirror trap. This test
 /// forbids that shortcut: the gVisor eligible shape must proceed exactly as the runc one does.
+///
+/// NEGATIVE MUTATION: as with B2, B1 (ineligible-only) is this fixture minus its eligible bracket and
+/// fail-closes; test #1 pins the ineligible-selected-bracket case — the eligible bracket is load-bearing.
 #[test]
 fn await_observed_proceeds_on_the_gvisor_absent_by_construction_shape() {
     const CELL: &str = "gvisor-cpumax-framed-race";
@@ -674,8 +745,46 @@ fn await_observed_proceeds_on_the_gvisor_absent_by_construction_shape() {
     );
 }
 
-/// Drive `floor` at a facts file whose later samples ARE eligible and assert it proceeds past the await:
-/// exit zero, `.sweep-begin` stamped, and the satisfied line printed.
+/// The fail-closed rendezvous refusal marker `floor` prints when an await/verify times out — a PROCEED test
+/// must NOT see it, a fail-closed test MUST. Refusal-specific by construction: this exact phrase is in the
+/// phase-1 existence-await refusal, the phase-2 begin-verify refusal, AND the end-verify refusal, but NOT in
+/// the `awaiting-rendezvous …(timeout …)` line or the `observed-rendezvous satisfied` line — so it cannot be
+/// matched by a false-positive satisfied/awaiting print (unlike a bare `"rendezvous"`, which those lines carry).
+const RENDEZVOUS_TIMEOUT_REFUSAL: &str = "within the --await-observed timeout";
+/// The scaffolding sweep's ONLY tolerated non-zero-exit cause: the framed sweep clipped its offered rate under
+/// concurrent CPU contention (`harness.rs` prints `RUN INVALID … reason=Unsustainable …`). The sweep is
+/// INFRASTRUCTURE — it exists only to produce a begin/end window, not to sustain a rate — so this outcome is
+/// orthogonal to the await/verify BEHAVIOUR under test (DEBT-3/DEBT-13). Any OTHER non-zero exit (a panic, a
+/// wrong-reason error) is NOT tolerated.
+const SWEEP_UNSUSTAINABLE: &str = "reason=Unsustainable";
+
+/// Assert `floor` PROCEEDED past the await — decoupled from the scaffolding sweep's rate-sustain (the
+/// team-lead-authorised fix for the sustain-coupling flake class). The true observable of "proceeded" is the
+/// `observed-rendezvous satisfied` line, printed BEFORE the sweep: (1) it is present, (2) NO fail-closed
+/// rendezvous refusal appears (a begin/end verify timed out), and (3) any non-zero exit is SPECIFICALLY the
+/// orthogonal `Unsustainable` sweep clip — a panic or any other error still FAILS. Asserting `ok` (floor's
+/// exit code) instead coupled the rendezvous claim to whether the framed sweep sustained its rate under
+/// contention, which is not what these tests prove and was itself the latent flake.
+fn assert_rendezvous_proceeded(ok: bool, printed: &str) {
+    assert!(
+        printed.contains(RENDEZVOUS_SATISFIED_PREFIX),
+        "the begin rendezvous must be SATISFIED — floor proceeded past the await (the satisfied line, printed \
+         BEFORE the scaffolding sweep, is the true observable of proceeding); printed: {printed}"
+    );
+    assert!(
+        !printed.contains(RENDEZVOUS_TIMEOUT_REFUSAL),
+        "floor must NOT fail-closed on the await (no begin/end rendezvous-timeout refusal); printed: {printed}"
+    );
+    assert!(
+        ok || printed.contains(SWEEP_UNSUSTAINABLE),
+        "floor may exit non-zero ONLY for a `{SWEEP_UNSUSTAINABLE}` scaffolding sweep (orthogonal to the await \
+         under test — DEBT-3/13 contention, not a rendezvous defect); a panic or any OTHER non-zero exit \
+         FAILS here; printed: {printed}"
+    );
+}
+
+/// Drive `floor` at a facts file whose later samples ARE eligible and assert it proceeds past the await: the
+/// rendezvous satisfied + `.sweep-begin` stamped, decoupled from the scaffolding sweep's sustain.
 fn assert_proceeds(fixture: &AwaitFixture, cell: &str, facts: &Path, shape: &str) {
     let (ok, printed, _elapsed) = run_floor(
         fixture,
@@ -687,19 +796,10 @@ fn assert_proceeds(fixture: &AwaitFixture, cell: &str, facts: &Path, shape: &str
             "30",
         ],
     );
-    assert!(
-        ok,
-        "floor must PROCEED and complete on {shape} (exit zero); printed: {printed}"
-    );
+    assert_rendezvous_proceeded(ok, &printed);
     assert!(
         fixture.begin_mark(cell).exists(),
         "floor must stamp .sweep-begin once an eligible sample is observed on {shape}; printed: {printed}"
-    );
-    assert!(
-        printed.contains(RENDEZVOUS_SATISFIED_PREFIX),
-        "floor must PRINT `{RENDEZVOUS_SATISFIED_PREFIX} …` when the rendezvous is satisfied — a silent wait \
-         is the probe's silence (RC8 positive control), and the smoke's gated verdict greps this line; \
-         printed: {printed}"
     );
 }
 
@@ -713,6 +813,9 @@ const RENDEZVOUS_SATISFIED_PREFIX: &str = "observed-rendezvous satisfied after";
 /// `observed-rendezvous satisfied after <N> ms`, where `<N>` is a real elapsed count (RC8: a hardcoded
 /// string with no number would be a wait that never measured anything). Pins the string contract only — the
 /// smoke's deploy-side verdict is not this test's business.
+///
+/// NEGATIVE MUTATION: this fixture also straddles the window; B1 (ineligible-only) is its no-eligible-bracket
+/// mutation and fail-closes, and test #1 pins the ineligible-selected-bracket case.
 #[test]
 fn the_rendezvous_satisfied_line_has_a_stable_greppable_contract() {
     const CELL: &str = "runc-cpumax-framed-contract";
@@ -728,7 +831,7 @@ fn the_rendezvous_satisfied_line_has_a_stable_greppable_contract() {
             "30",
         ],
     );
-    assert!(ok, "the contract cell must proceed; printed: {printed}");
+    assert_rendezvous_proceeded(ok, &printed);
     let line = printed
         .lines()
         .find(|l| l.contains(RENDEZVOUS_SATISFIED_PREFIX))
@@ -759,31 +862,36 @@ fn the_rendezvous_satisfied_line_has_a_stable_greppable_contract() {
 /// test). Pinned here like [`RENDEZVOUS_SATISFIED_PREFIX`], so `floor` and the smoke cannot drift.
 const AWAITING_RENDEZVOUS_PREFIX: &str = "awaiting-rendezvous";
 
-/// PROVES (the PRODUCTION timing path): `floor` picks up an eligible sample that ARRIVES in the facts file
-/// WHILE `floor` is already polling — the real race, where the collector writes the container-present sample
-/// tens of ms AFTER `floor` started. This is the one path B1/B2/B3 cover only by component (B1: `floor`
-/// re-polls to timeout; B2/B3: it detects eligibility present-from-startup); nothing else proves it picks up
-/// a sample that ARRIVES mid-wait.
-///
-/// ★ THE RATIO (the wrong impl this kills) ★ An await that scans the file ONCE at startup and commits to that
-/// snapshot PASSES B1 (still times out) and B2/B3 (the sample is already there at startup) — but MISSES EVERY
-/// REAL CELL, because in production the eligible sample does not exist when `floor` starts; it is appended
-/// ~tens of ms later. Only a RE-POLLING await that re-reads the growing file passes this test.
-///
-/// Race-free by CONSTRUCTION: we block on `floor`'s stdout until the `awaiting-rendezvous` line proves it is
-/// polling, and only THEN append the eligible sample. There is no sleep, so there is no flake — the ordering
-/// is enforced by the seam, not by hoping a timer wins a race.
-#[test]
-fn await_observed_picks_up_an_eligible_sample_that_arrives_after_floor_began_polling() {
-    use std::io::{BufRead, BufReader, Write};
+/// A `floor --probe framed --await-observed <facts>` spawned with piped I/O, blocked at the moment it PROVES
+/// it is polling (it printed `awaiting-rendezvous`) — the race-free point at which the caller appends to the
+/// facts file. [`finish`](FloorRun::finish) drains the rest and reaps it.
+struct FloorRun {
+    child: std::process::Child,
+    reader: std::io::BufReader<std::process::ChildStdout>,
+    stderr_handle: std::thread::JoinHandle<String>,
+    stdout_seen: String,
+    /// Whether the `awaiting-rendezvous` line was seen before EOF (false ⇒ floor exited without polling).
+    saw_awaiting: bool,
+    /// Held across the whole spawn→append→finish sequence (DEBT-3, reentrant-safe).
+    _serial: common::FloorGuard,
+}
+
+impl FloorRun {
+    /// Drain the rest of stdout (satisfied line + SUMMARY) and reap floor; return (success, combined output).
+    fn finish(mut self) -> (bool, String) {
+        let rest = std::io::read_to_string(self.reader).unwrap_or_default();
+        let status = self.child.wait().expect("floor must exit");
+        let stderr_text = self.stderr_handle.join().unwrap_or_default();
+        (status.success(), format!("{}{rest}{stderr_text}", self.stdout_seen))
+    }
+}
+
+/// Spawn floor against `facts` and block until it prints `awaiting-rendezvous` (proving it is polling), so the
+/// caller can append race-free — NO sleep, the ordering is enforced by the seam. Drains stderr on a thread so
+/// a full pipe cannot deadlock the stdout read; on EOF-before-awaiting, `saw_awaiting` is false.
+fn spawn_floor_awaiting(fixture: &AwaitFixture, cell: &str, facts: &Path, timeout: &str) -> FloorRun {
+    use std::io::BufRead;
     use std::process::Stdio;
-
-    const CELL: &str = "runc-cpumax-framed-live-append";
-    let fixture = AwaitFixture::new("live-append");
-    // At `floor`'s STARTUP the file holds ONLY ineligible race samples — no eligible sample exists yet.
-    let facts = fixture.write_facts(&[race_pre_container(CELL), race_pre_container(CELL)]);
-
-    // Held across the whole spawn → observe → append → wait sequence (DEBT-3).
     let _serial = common::floor_serial();
     let mut child = Command::new(env!("CARGO_BIN_EXE_floor"))
         .args([
@@ -798,37 +906,31 @@ fn await_observed_picks_up_an_eligible_sample_that_arrives_after_floor_began_pol
             "--mark-window",
             &fixture.marks().to_string_lossy(),
             "--env-note",
-            CELL,
+            cell,
             "--run",
-            CELL,
+            cell,
             "--await-observed",
             &facts.to_string_lossy(),
             "--await-observed-timeout",
-            "30",
+            timeout,
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("floor binary must be invocable");
-
-    // Drain stderr on a background thread so a full stderr pipe can NEVER deadlock our stdout read.
     let mut stderr = child.stderr.take().expect("piped stderr");
     let stderr_handle = std::thread::spawn(move || {
         let mut buf = String::new();
         let _ = std::io::Read::read_to_string(&mut stderr, &mut buf);
         buf
     });
-
-    // Block on stdout until `floor` PROVES it is polling. If `floor` exits without ever printing the line
-    // (at HEAD it refuses the unknown flag; a half-built await that never announces the wait times out), the
-    // reader hits EOF and we fail with a clear message rather than hang.
-    let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut reader = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
     let mut stdout_seen = String::new();
     let mut saw_awaiting = false;
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
-            Ok(0) => break, // EOF — floor exited
+            Ok(0) => break, // EOF — floor exited without ever announcing the wait
             Ok(_) => {
                 stdout_seen.push_str(&line);
                 if line.contains(AWAITING_RENDEZVOUS_PREFIX) {
@@ -839,49 +941,247 @@ fn await_observed_picks_up_an_eligible_sample_that_arrives_after_floor_began_pol
             Err(_) => break,
         }
     }
-    assert!(
+    FloorRun {
+        child,
+        reader,
+        stderr_handle,
+        stdout_seen,
         saw_awaiting,
-        "floor must print `{AWAITING_RENDEZVOUS_PREFIX}` to STDOUT when it BEGINS polling — without that \
-         observable this test cannot append race-free, and the smoke cannot see that floor entered the wait; \
-         stdout so far: {stdout_seen}"
-    );
+        _serial,
+    }
+}
 
-    // `floor` is PROVABLY polling now. Append ONE eligible sample — the container-present transition arriving
-    // mid-wait. A scan-once await committed to the startup snapshot will never see this.
-    let mut eligible = eligible_runc(CELL);
-    eligible.sampled_at_unix_ns = WINDOW_BEGIN_NS + 10_000_000_000;
+/// `sample` re-stamped to `ts` (a stamped fixture sample).
+fn at(mut sample: HostFacts, ts: u64) -> HostFacts {
+    sample.sampled_at_unix_ns = ts;
+    sample
+}
+
+/// Append `samples` (each carrying its own `sampled_at`) to a rendezvous file the collector is "growing".
+fn append_samples(facts: &Path, samples: &[HostFacts]) {
+    use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
         .append(true)
-        .open(&facts)
+        .open(facts)
         .expect("open the rendezvous file for append");
-    writeln!(
-        file,
-        "{}",
-        serde_json::to_string(&eligible).expect("a HostFacts must serialize")
-    )
-    .expect("append the eligible sample");
-    file.flush().expect("flush the appended sample");
-    drop(file);
+    for s in samples {
+        writeln!(
+            file,
+            "{}",
+            serde_json::to_string(s).expect("a HostFacts must serialize")
+        )
+        .expect("append a sample");
+    }
+    file.flush().expect("flush the appended samples");
+}
 
-    // Drain the rest of stdout (satisfied line + SUMMARY) and reap `floor`.
-    let rest = std::io::read_to_string(reader).unwrap_or_default();
-    let status = child.wait().expect("floor must exit");
-    let stderr_text = stderr_handle.join().unwrap_or_default();
-    let printed = format!("{stdout_seen}{rest}{stderr_text}");
+/// Parse a rendezvous file back into samples (for a postcondition that re-runs the gate's selection offline).
+fn read_facts(facts: &Path) -> Vec<HostFacts> {
+    std::fs::read_to_string(facts)
+        .expect("read the facts file")
+        .lines()
+        .filter_map(|l| serde_json::from_str::<HostFacts>(l.trim()).ok())
+        .collect()
+}
 
-    assert!(
-        status.success(),
-        "floor must PROCEED once the eligible sample is appended mid-wait (exit zero) — a re-polling await \
-         detects the growing file; printed: {printed}"
+/// ★ #1 CORE PIN (the exact re-smoke failure, pinned offline) ★ PROVES the gate's before-bracket SELECTION
+/// rejects an eligible sample whose `sampled_at` lands just AFTER the `.sweep-begin` mtime — the cross-clock
+/// race: the collector's `CLOCK_REALTIME` sample can be µs–ms ahead of the mark's coarse filesystem mtime.
+///
+/// ★ THE RATIO (fails on the OLD design) ★ The OLD begin-await checked `is_bracket_eligible` over ANY sample,
+/// so it ACCEPTS this file (the eligible sample EXISTS) and floor opens a window the gate then REFUSES,
+/// because the gate's pre-bracket — the LAST sample ≤ begin — is the PREVIOUS, ineligible one. The fix (and
+/// this test) SELECT that bracket first via the shared `select_before` — the SLICE adapter of the ONE tie-break
+/// `before_bracket_wins` that `floor`'s STREAMING verify (`fold_series`→`fold_before_bracket`→`is_bracket_eligible`,
+/// so it never materializes the ~297 MiB `${key}.jsonl`) and the gate both bracket with. `select_before` and
+/// `fold_before_bracket` are SIBLING ADAPTERS over that one predicate ⇒ byte-identical selection, so an eligible
+/// sample after the mark cannot satisfy either. Calling the shared selector (not a hand-inlined `max_by_key`) is
+/// what binds the gate's precondition rather than my own arithmetic.
+#[test]
+fn the_before_bracket_selection_rejects_an_eligible_sample_that_lands_after_the_begin_mark() {
+    const CELL: &str = "core-pin";
+    let m1: u64 = 1_800_000_000_000_000_000; // a fixed .sweep-begin mtime (ns since epoch)
+    let series = [
+        at(race_pre_container(CELL), m1 - 10_000_000), // 10 ms BEFORE the mark — ineligible
+        at(eligible_runc(CELL), m1 + 1_000_000),       // 1 ms AFTER the mark — the race, eligible
+    ];
+    let selected = select_before(&series, m1).expect("a sample at or before the mark exists (the ineligible one)");
+    assert_eq!(
+        selected.sampled_at_unix_ns,
+        m1 - 10_000_000,
+        "the before-bracket must be the LAST sample ≤ begin — the INELIGIBLE one — NOT the eligible sample \
+         that landed 1 ms after the mark's coarse mtime"
     );
     assert!(
-        fixture.begin_mark(CELL).exists(),
-        "floor must stamp .sweep-begin after picking up the mid-wait eligible sample; printed: {printed}"
+        !is_bracket_eligible(selected),
+        "ONE verification pass must return NOT-SATISFIED: the gate's pre-window bracket (last ≤ begin) is the \
+         ineligible sample, even though an eligible sample EXISTS just after the mark — this is exactly the \
+         re-smoke cell that PUBLISHED pre-rendezvous under the old existence-await"
+    );
+}
+
+/// ★ #4 END-SIDE ALIGNMENT ★ PROVES the gate's after-bracket SELECTION (FIRST sample ≥ end, via the shared
+/// [`select_after`]) picks the ineligible first-post-end sample, NOT a later eligible one — so the END verify
+/// must BLOCK, closing the one asymmetry with the gate (which brackets the FIRST ≥ end via `min_by_key`).
+///
+/// ★ THE RATIO ★ An end-await that accepts ANY eligible sample ≥ end would find the LATER eligible one and
+/// proceed — but the gate's after-bracket is the FIRST ≥ end (the ineligible one), so the gate would REFUSE.
+/// Selecting first-then-checking (the shared `select_after` + eligibility) is what keeps floor and the gate
+/// on ONE shape.
+#[test]
+fn the_after_bracket_selection_is_the_first_sample_at_or_after_end_not_a_later_eligible_one() {
+    const CELL: &str = "end-align";
+    let end_ns: u64 = 1_800_000_000_000_000_000;
+    let series = [
+        at(race_pre_container(CELL), end_ns + 1_000_000), // FIRST ≥ end — ineligible
+        at(eligible_runc(CELL), end_ns + 500_000_000),    // later, eligible
+    ];
+    let selected = select_after(&series, end_ns).expect("a sample at or after end exists");
+    assert_eq!(
+        selected.sampled_at_unix_ns,
+        end_ns + 1_000_000,
+        "the after-bracket must be the FIRST sample ≥ end — the ineligible one — NOT the later eligible sample"
     );
     assert!(
-        printed.contains(RENDEZVOUS_SATISFIED_PREFIX),
-        "floor must print `{RENDEZVOUS_SATISFIED_PREFIX} …` once the appended sample satisfied the \
-         rendezvous. A scan-once await committed to the startup snapshot never would; printed: {printed}"
+        !is_bracket_eligible(selected),
+        "the END verify must BLOCK: the gate's after-bracket (first ≥ end) is ineligible, so accepting a \
+         LATER eligible sample would open a window the gate then refuses on the post-bracket"
+    );
+}
+
+/// ★ #2 CONVERGENCE + POSTCONDITION ★ PROVES the verify-and-re-stamp loop, driven through the REAL floor,
+/// CONVERGES when the collector appends a settled bracket mid-wait, AND that when floor proceeds the file is
+/// left in a state the GATE will accept — the postcondition IS the gate's precondition.
+///
+/// Race-free: floor starts on an ineligible-only file (begin verify cannot pass), we wait for
+/// `awaiting-rendezvous`, then append a before-bracket sample ≤ begin AND an after-bracket sample ≥ end.
+/// POSTCONDITION: the SHARED `select_before` over the FINAL file at the FINAL begin mtime returns an eligible
+/// sample — exactly what the gate will select and admit, so the smoke publishes.
+#[test]
+fn verify_rendezvous_converges_on_a_mid_wait_settled_bracket_and_leaves_a_gate_acceptable_file() {
+    const CELL: &str = "converge";
+    let fixture = AwaitFixture::new("converge");
+    let base = now_ns();
+    // Ineligible-only at startup (past-dated, so once we append a valid before-bracket the LAST ≤ begin is it).
+    let facts = fixture.write_raw(&[
+        at(race_pre_container(CELL), base - 20_000_000_000),
+        at(race_pre_container(CELL), base - 19_000_000_000),
+    ]);
+
+    let run = spawn_floor_awaiting(&fixture, CELL, &facts, "30");
+    assert!(
+        run.saw_awaiting,
+        "floor must announce the wait; stdout: {}",
+        run.stdout_seen
+    );
+
+    // The collector's settled bracket arriving mid-wait: an eligible before-bracket ≤ begin (a moment in the
+    // past, so it is ≤ the begin mtime floor re-stamps to now) and an eligible after-bracket ≥ end.
+    append_samples(
+        &facts,
+        &[
+            at(eligible_runc(CELL), now_ns() - 1_000_000_000),
+            at(eligible_runc(CELL), WINDOW_BEGIN_NS),
+        ],
+    );
+
+    let (ok, printed) = run.finish();
+    assert_rendezvous_proceeded(ok, &printed);
+
+    // ★ THE POSTCONDITION = THE GATE'S PRECONDITION ★ the gate's before-bracket over the FINAL file at the
+    // FINAL begin mtime is eligible — so l3c-verify will select an eligible pre-bracket and publish.
+    let final_begin =
+        window_mark_unix_ns(&fixture.marks(), CELL, WindowMark::Begin).expect("floor stamped .sweep-begin");
+    let final_samples = read_facts(&facts);
+    let selected =
+        select_before(&final_samples, final_begin).expect("the gate's before-bracket must exist over the final file");
+    assert!(
+        is_bracket_eligible(selected),
+        "POSTCONDITION FAILED: the gate's before-bracket (last ≤ the final begin mtime {final_begin}) over the \
+         file floor left behind is INELIGIBLE — floor proceeded on a window the gate will refuse. The loop's \
+         exit condition must BE the gate's precondition; printed: {printed}"
+    );
+}
+
+/// ★ #3 EXISTENCE IS NOT SUFFICIENCY (end-to-end, through the real floor) ★ An eligible sample that EXISTS but
+/// sits at an extreme forward skew (a FIXED far-future instant, `WINDOW_BEGIN_NS` ≈ 2033) does NOT let floor
+/// proceed: it is never ≤ any begin mtime floor stamps, so floor re-stamps and BLOCKS to a short timeout,
+/// failing closed. Then a settled before-bracket appended mid-wait makes it converge.
+///
+/// ★ THE RATIO (fails on the OLD design) ★ The OLD existence-await sees the skewed eligible sample EXISTS and
+/// proceeds immediately (exit 0). The fix SELECTS the before-bracket (last ≤ begin), which the skewed sample
+/// never is, so floor blocks. The re-stamp `restamps=N` in the eventual satisfied transcript is the race being
+/// caught and absorbed (RC8).
+///
+/// ★ WHY AN ABSOLUTE FAR-FUTURE INSTANT, NOT `now+5s` (DEBT-13-adjacent, root-caused under load) ★ `floor`'s
+/// begin mtime is stamped when `floor` actually starts — which, under the concurrent suite, is delayed
+/// SECONDS past this fixture's write by the cross-binary `floor_serial` queue. A `now+5s` skew captured at
+/// fixture-write time is then eroded by that queue wait: `floor`'s begin RE-STAMPS toward wall-clock now
+/// across the 3 s timeout, and once `queue_wait + timeout ≥ 5 s` it catches the skewed sample and floor
+/// PROCEEDS — a 3/6-under-load flake (this test alone is 6/6; only the suite's contention triggers it). An
+/// ABSOLUTE instant years ahead cannot be caught by any realistic delay, so the block is truly deterministic.
+#[test]
+fn an_eligible_sample_at_extreme_forward_skew_blocks_then_converges_on_a_settled_bracket() {
+    const CELL: &str = "skew";
+
+    // ── PHASE A (deterministic): a file whose ONLY eligible sample is a fixed far-future instant. EXISTS, but
+    //    never ≤ begin ⇒ floor FAILS CLOSED. The old existence-await would proceed (exit 0) here.
+    let fixture_a = AwaitFixture::new("skew-blocks");
+    let facts_a = fixture_a.write_raw(&[at(eligible_runc(CELL), WINDOW_BEGIN_NS)]);
+    let (ok_a, printed_a, elapsed_a) = run_floor(
+        &fixture_a,
+        CELL,
+        &[
+            "--await-observed",
+            &facts_a.to_string_lossy(),
+            "--await-observed-timeout",
+            AWAIT_TIMEOUT_SECS,
+        ],
+    );
+    assert!(
+        !ok_a,
+        "a far-future eligible sample EXISTS but is never the before-bracket (never ≤ begin) — floor must \
+         FAIL CLOSED, not proceed on mere existence; printed: {printed_a}"
+    );
+    // STRICT NEGATIVE: floor must NOT print the satisfied line AND must emit the refusal-specific marker
+    // (it re-stamps and blocks because the skewed sample is never the before-bracket). Was a weak `A || B`.
+    assert!(
+        !printed_a.contains(RENDEZVOUS_SATISFIED_PREFIX),
+        "floor must NOT print the satisfied line on the forward-skewed sample; printed: {printed_a}"
+    );
+    assert!(
+        printed_a.contains(RENDEZVOUS_TIMEOUT_REFUSAL),
+        "floor must emit the await-timeout refusal (`{RENDEZVOUS_TIMEOUT_REFUSAL}`); printed: {printed_a}"
+    );
+    let timeout = Duration::from_secs(AWAIT_TIMEOUT_SECS.parse::<u64>().unwrap());
+    assert!(
+        elapsed_a >= timeout / 2,
+        "floor must BLOCK (re-stamp) on the skewed sample, not scan once and proceed; took {elapsed_a:?}"
+    );
+
+    // ── PHASE B (convergence): the same far-future skew, but a settled before-bracket appended mid-wait makes
+    //    floor proceed — and the satisfied transcript carries `restamps=` (RC8: the race caught + absorbed).
+    let fixture_b = AwaitFixture::new("skew-converges");
+    let facts_b = fixture_b.write_raw(&[at(eligible_runc(CELL), WINDOW_BEGIN_NS)]);
+    let run = spawn_floor_awaiting(&fixture_b, CELL, &facts_b, "30");
+    assert!(
+        run.saw_awaiting,
+        "floor must announce the wait; stdout: {}",
+        run.stdout_seen
+    );
+    append_samples(
+        &facts_b,
+        &[
+            at(eligible_runc(CELL), now_ns() - 1_000_000_000),
+            at(eligible_runc(CELL), WINDOW_BEGIN_NS),
+        ],
+    );
+    let (ok_b, printed_b) = run.finish();
+    assert_rendezvous_proceeded(ok_b, &printed_b);
+    assert!(
+        printed_b.contains("restamps="),
+        "the satisfied transcript must carry `restamps=` (RC8: the re-stamp count makes the race visible in \
+         every log); printed: {printed_b}"
     );
 }
 
@@ -933,9 +1233,12 @@ fn end_await_fails_closed_when_no_sample_is_dated_at_or_after_the_sweep_end_mark
         "the BEGIN await must have PASSED (past-dated samples are eligible; BEGIN has no timestamp clause), so \
          `.sweep-begin` is stamped and the refusal is unambiguously the END await; printed: {printed}"
     );
+    // REFUSAL-SPECIFIC marker, NOT a bare `contains("rendezvous")`: the BEGIN satisfied line (present here,
+    // since begin passed) ALSO carries "rendezvous", so the weak check could pass without a real END refusal.
+    // The timeout marker appears only in a refusal, so this proves the END actually failed closed.
     assert!(
-        printed.to_lowercase().contains("rendezvous") || printed.to_lowercase().contains("eligible"),
-        "the END-await refusal must NAME the rendezvous / eligibility (and not be the HEAD `unexpected \
+        printed.contains(RENDEZVOUS_TIMEOUT_REFUSAL),
+        "the END-await refusal must NAME the await timeout (`{RENDEZVOUS_TIMEOUT_REFUSAL}`) (and not be the HEAD `unexpected \
          argument`); printed: {printed}"
     );
     let timeout = Duration::from_secs(AWAIT_TIMEOUT_SECS.parse::<u64>().unwrap());
@@ -1201,6 +1504,10 @@ fn write_bracketing(path: &Path, sample: &HostFacts) {
 ///    (the static flag scanner) cannot extract it — this test is the automated proof that the flag actually
 ///    PARSES against `floor`'s real parser and routes to the instrument predicate, the coverage the static
 ///    scanner cannot give a variable-borne flag.
+///
+/// NEGATIVE MUTATION: arm 3 (a pod-slice-missing peer under `--await-observed-instrument`) is arm 1 minus its
+/// instrument-eligible bracket and fail-closes — so arm 1's eligible bracket is load-bearing, not vacuous
+/// (the instrument-role analogue of the B1/B2 pairing, self-contained in this test).
 #[test]
 fn await_observed_instrument_proceeds_on_a_peer_the_subject_predicate_would_reject() {
     const CELL: &str = "runc-cpumax-framed-peer";
@@ -1219,18 +1526,13 @@ fn await_observed_instrument_proceeds_on_a_peer_the_subject_predicate_would_reje
             "30",
         ],
     );
-    assert!(
-        ok,
-        "floor must PROCEED: the peer is INSTRUMENT-eligible (pod_cgroup Present is all check_instrument_facts \
-         needs), and --await-observed-instrument holds it to that weaker predicate; printed: {printed}"
-    );
+    // The peer is INSTRUMENT-eligible (pod_cgroup Present is all check_instrument_facts needs), and
+    // --await-observed-instrument holds it to that weaker predicate ⇒ floor PROCEEDS. Decoupled from
+    // sweep-sustain (the satisfied line is the observable of proceeding, not floor's exit code).
+    assert_rendezvous_proceeded(ok, &printed);
     assert!(
         peer.begin_mark(CELL).exists(),
         "floor must stamp .sweep-begin once the peer is observed instrument-eligible; printed: {printed}"
-    );
-    assert!(
-        printed.contains(RENDEZVOUS_SATISFIED_PREFIX),
-        "floor must print `{RENDEZVOUS_SATISFIED_PREFIX} …` for the instrument rendezvous; printed: {printed}"
     );
 
     // ARM 2 — the SAME peer file under `--await-observed` (the SUBJECT predicate): the peer does NOT meet the
@@ -1257,6 +1559,10 @@ fn await_observed_instrument_proceeds_on_a_peer_the_subject_predicate_would_reje
     assert!(
         !subject.begin_mark(CELL).exists(),
         "under the subject predicate floor must NOT stamp .sweep-begin for the ineligible peer; printed: {printed2}"
+    );
+    assert!(
+        printed2.contains(RENDEZVOUS_TIMEOUT_REFUSAL) && !printed2.contains(RENDEZVOUS_SATISFIED_PREFIX),
+        "the subject-predicate arm must emit the await-timeout refusal and NOT print satisfied; printed: {printed2}"
     );
     let timeout = Duration::from_secs(AWAIT_TIMEOUT_SECS.parse::<u64>().unwrap());
     assert!(
@@ -1297,8 +1603,186 @@ fn await_observed_instrument_proceeds_on_a_peer_the_subject_predicate_would_reje
         "an instrument-ineligible peer must not get .sweep-begin stamped; printed: {printed3}"
     );
     assert!(
+        printed3.contains(RENDEZVOUS_TIMEOUT_REFUSAL) && !printed3.contains(RENDEZVOUS_SATISFIED_PREFIX),
+        "the instrument-ineligible arm must emit the await-timeout refusal and NOT print satisfied; printed: {printed3}"
+    );
+    assert!(
         elapsed3 >= timeout / 2,
         "the instrument-ineligible arm returned in {elapsed3:?}, faster than half the {timeout:?} timeout: \
          the instrument await must BLOCK on an ineligible peer, not scan once and proceed; printed: {printed3}"
     );
+}
+
+// ─── (H) THE RLIMIT STREAMING GUARD — floor STREAMS the rendezvous series, never materializes it (#59) ──
+
+/// PROVES (Linux venue, `RLIMIT_AS`) that `floor`'s begin-rendezvous verify STREAMS the collector's
+/// `${key}.jsonl` (`fold_series` → `fold_before_bracket`, O(1) memory) rather than MATERIALIZING it — the
+/// executable guard against the materialize regression that was proposed twice this slice. Under an
+/// address-space cap SMALLER than the series' raw bytes, a streaming floor reaches phase-2, selects the
+/// before-bracket, and prints the satisfied line; a materialize (`read_to_string` / a `Vec<HostFacts>` of the
+/// whole file) aborts under the cap (SIGABRT) before it can.
+///
+/// ★ THE FIXTURE MUST CARRY AN ELIGIBLE SAMPLE (empirically proven by impl) ★ Phase-1 (`await_rendezvous_begin`
+/// → `scan_for_eligible`) is a SEPARATE streaming `.any()` scan; on an ineligible-only file it short-circuits
+/// and fails closed BEFORE phase-2 (`verify_rendezvous_begin` → `select_before_eligible` → `fold_series`, the
+/// materialized function) ever runs — so an ineligible-only fixture is FALSELY GREEN (a materialize floor
+/// survives it). So the fixture has the eligible before-bracket + after-bracket: phase-1 finds the eligible
+/// sample and passes, and phase-2's `fold_series` then runs over the big file to select the before-bracket.
+///
+/// ★ THE ASSERTION IS SIGNAL-VS-CODE (probe-flake immune) ★ `status.code().is_some()` is TRUE for exit 0
+/// (proceed) OR a benign `Unsustainable` probe exit — it goes false ONLY on a killing SIGNAL — so it does NOT
+/// inherit the scaffold-sustainability flake the decouple removed. The satisfied line proves phase-2 completed
+/// while STREAMING. MUTATION-PROOF (impl ran it in a Linux container): reintroduce a `Vec<HostFacts>`
+/// materialize in `fold_series` ⇒ floor aborts (exit 134 SIGABRT, "memory allocation … failed", NO satisfied
+/// line, `.sweep-begin` present but no `.sweep-end`) ⇒ both assertions RED.
+///
+/// LINUX-ONLY: `RLIMIT_AS` is the mechanism; macOS's `setrlimit(RLIMIT_AS)` SUCCEEDS but is a NO-OP
+/// (unenforced), so an ungated guard would pass HOLLOW on a macOS dev box (a materialize floor is never killed
+/// there — the worst outcome). Mirrors `l3c_verify_streaming`'s `RLIMIT_AS` test exactly.
+#[test]
+fn floor_streams_the_rendezvous_series_under_a_tight_address_space_cap() {
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!(
+            "l3c_await_observed: the floor-streams-under-RLIMIT_AS guard is Linux-only (macOS does not enforce \
+             RLIMIT_AS — the cap would be a no-op and the guard falsely green); skipped on this platform"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+        const CELL: &str = "runc-cpumax-framed-rlimit";
+        // Fixed instants ⇒ no clock read (valid while now ∈ ~2023..2033, like WINDOW_BEGIN_NS). begin ≈ now ≈
+        // 1.784e18: the ineligible >cap bulk (≤ begin), the eligible before-bracket (MAX ≤ begin), and the
+        // eligible after-bracket (≥ end, reusing WINDOW_BEGIN_NS ≈ 2e18).
+        const BULK_TS: u64 = 1_500_000_000_000_000_000;
+        const BEFORE_TS: u64 = 1_700_000_000_000_000_000;
+        const RLIMIT_AS_BYTES: u64 = 128 * 1024 * 1024;
+        // impl's MUTATION-PROVEN size: 228 MiB file ⇒ materialized `Vec<HostFacts>` >300 MiB ≫ the 128 MiB cap
+        // (streaming baseline measured <64 MiB) — ~2× margin both sides. (Kept at the proven value rather than
+        // shrunk, since the mutation proof cannot be re-run on this macOS box to re-validate a smaller size.)
+        const HUGE_TARGET_BYTES: u64 = 228 * 1024 * 1024;
+
+        /// Spawn `floor` with `RLIMIT_AS` set on the child before exec; return its exit status + combined output.
+        fn floor_under_rlimit(
+            fixture: &AwaitFixture,
+            cell: &str,
+            facts: &Path,
+            rlimit_bytes: u64,
+        ) -> (std::process::ExitStatus, String) {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_floor"));
+            cmd.args([
+                "--probe",
+                "framed",
+                "--out",
+                &fixture.out().to_string_lossy(),
+                "--n",
+                SCAFFOLD_N,
+                "--rates",
+                SCAFFOLD_RATE,
+                "--mark-window",
+                &fixture.marks().to_string_lossy(),
+                "--env-note",
+                cell,
+                "--run",
+                cell,
+                "--await-observed",
+                &facts.to_string_lossy(),
+                "--await-observed-timeout",
+                "30",
+            ]);
+            // SAFETY: `setrlimit` is async-signal-safe and touches only the forked child, before exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let limit = libc::rlimit {
+                        rlim_cur: rlimit_bytes as libc::rlim_t,
+                        rlim_max: rlimit_bytes as libc::rlim_t,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let output = cmd.output().expect("spawn floor under an address-space rlimit");
+            (
+                output.status,
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            )
+        }
+
+        /// Stream the fixture straight to disk (NEVER a `Vec` in the test process): the eligible before/after
+        /// brackets, then ineligible race samples until the file exceeds `target_bytes`. Returns bytes written.
+        fn write_streaming_fixture(path: &Path, cell: &str, target_bytes: u64) -> u64 {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(path).expect("create the huge series"));
+            let mut written = 0u64;
+            for sample in [
+                at(eligible_runc(cell), BEFORE_TS),
+                at(eligible_runc(cell), WINDOW_BEGIN_NS),
+            ] {
+                let mut b = serde_json::to_string(&sample).expect("serialize a bracket sample");
+                b.push('\n');
+                w.write_all(b.as_bytes()).expect("write a bracket sample");
+                written += b.len() as u64;
+            }
+            let mut race = serde_json::to_string(&at(race_pre_container(cell), BULK_TS)).expect("serialize race");
+            race.push('\n');
+            let race_bytes = race.as_bytes();
+            while written < target_bytes {
+                w.write_all(race_bytes).expect("write the >cap bulk");
+                written += race_bytes.len() as u64;
+            }
+            w.flush().expect("flush the huge series");
+            written
+        }
+
+        let _serial = common::floor_serial();
+
+        // POSITIVE CONTROL (RC8: authenticate the instrument) — a SMALL fixture under the SAME cap must PROCEED
+        // (a clean exit code + the satisfied line), proving the cap is not so tight floor cannot run at all.
+        let ctrl = AwaitFixture::new("rlimit-control");
+        let ctrl_facts = ctrl.write_raw(&[
+            at(eligible_runc(CELL), BEFORE_TS),
+            at(eligible_runc(CELL), WINDOW_BEGIN_NS),
+        ]);
+        let (cstatus, cout) = floor_under_rlimit(&ctrl, CELL, &ctrl_facts, RLIMIT_AS_BYTES);
+        assert!(
+            cstatus.code().is_some() && cout.contains(RENDEZVOUS_SATISFIED_PREFIX),
+            "POSITIVE CONTROL: a SMALL series under a {} MiB address-space cap must PROCEED (a clean exit code + \
+             the satisfied line) — if not, the cap is wrong, not the guard (RC8). status={cstatus:?}; printed:\n{cout}",
+            RLIMIT_AS_BYTES >> 20
+        );
+
+        // THE BITE: a series whose raw bytes exceed the cap. A streaming floor selects the before-bracket and
+        // prints satisfied; a materialize aborts (SIGABRT) before it can.
+        let huge = AwaitFixture::new("rlimit-huge");
+        let bytes = write_streaming_fixture(&huge.facts_path(), CELL, HUGE_TARGET_BYTES);
+        assert!(
+            bytes > RLIMIT_AS_BYTES,
+            "SIZE PRECONDITION: the huge series ({bytes} B) must exceed the {RLIMIT_AS_BYTES} B cap so a \
+             materialize cannot fit — else a streaming pass would be an accident of a too-small file"
+        );
+        let (status, out) = floor_under_rlimit(&huge, CELL, &huge.facts_path(), RLIMIT_AS_BYTES);
+        assert!(
+            status.code().is_some(),
+            "floor was SIGNAL-KILLED (code None, signal={:?}) reading a {} MiB series under a {} MiB \
+             address-space cap — a materialize (`read_to_string` / a `Vec<HostFacts>` of the whole file) aborts \
+             here; STREAMING must not. This is the executable guard against the materialize regression.\n{out}",
+            status.signal(),
+            HUGE_TARGET_BYTES >> 20,
+            RLIMIT_AS_BYTES >> 20
+        );
+        assert!(
+            out.contains(RENDEZVOUS_SATISFIED_PREFIX),
+            "floor's phase-2 verify must COMPLETE while STREAMING the >cap series — the satisfied line proves it \
+             reached phase-2 (`fold_series`) and selected the before-bracket WITHOUT materializing the file:\n{out}"
+        );
+    }
 }
