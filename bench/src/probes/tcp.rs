@@ -60,7 +60,7 @@
 //! standard.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -78,16 +78,389 @@ pub const TCP_METRIC: &str = "tcp-loopback-rt";
 /// CNI/veth hop cannot be diffed against a floor measured over loopback without publishing the hop as
 /// layer overhead. *Renaming a layer cell is not running a floor cell*, so this floor is a real `tcp`
 /// probe against a real external `tcp-echo` peer in another pod.
+///
+/// **SUPERSEDED for routable peers by [`venue_metric`] at L4.0.** The `floor --probe tcp --peer` production
+/// path no longer records this id for a routable peer — it AUTHENTICATES the venue physically via IMDS
+/// (`tcp-crossnode-rt` / `tcp-crossaz-rt`, or REFUSE), which is the RC8 fix for the single collapsed bucket
+/// this id was (design §3). It is RETAINED only because the frozen L3.C `the_metric_is_derived_from_the_
+/// physical_path` test pins [`tcp_metric_for`] as a pure function.
 pub const TCP_POD2POD_METRIC: &str = "tcp-pod2pod-rt";
 
 /// Which metric a TCP floor sweep records under, **DERIVED FROM THE PHYSICAL PATH the packets take** —
 /// never from a flag the operator could forget. A loopback peer is the loopback floor (the committed
 /// baseline's path); a routable peer is a pod-to-pod floor, one CNI/veth hop away.
+///
+/// **SUPERSEDED for routable peers by [`venue_metric`] at L4.0.** In production ([`TcpProbe::connect_to_peer`])
+/// this is now used only as the LOOPBACK CLASSIFIER (`== TCP_METRIC` ⇒ the committed loopback floor's path);
+/// a routable peer's metric is derived by [`venue_metric`] from both ends' authenticated IMDS identity, and
+/// [`TCP_POD2POD_METRIC`] is never recorded. Retained as a pure function only because the frozen L3.C
+/// `the_metric_is_derived_from_the_physical_path` test pins it.
 pub fn tcp_metric_for(peer: IpAddr) -> &'static str {
     if peer.is_loopback() {
         TCP_METRIC
     } else {
         TCP_POD2POD_METRIC
+    }
+}
+
+/// The metric id the SAME-AZ CROSS-NODE transport floor records under — the GATING L4.0 floor (SPEC §12 L4,
+/// §8 D18/D19).
+///
+/// TWO DIFFERENT physical `c7g.xlarge` boxes in the SAME availability zone (the tightest honest cross-node
+/// placement — a cluster placement group): the speed-of-light of the replication ack leg, the number the L4
+/// LAYER's overhead is diffed against. Like every S0/L3 floor it is a **PEER floor** (`NoBaseline`) — the real
+/// D4/D12 drift verdict belongs to the L4.1 LAYER above it (the L3.0 precedent), never to this floor.
+pub const TCP_CROSSNODE_METRIC: &str = "tcp-crossnode-rt";
+
+/// The metric id the CROSS-AZ transport floor records under — the DISCLOSED L4.0 arm (SPEC §8 D19).
+///
+/// Two boxes in DIFFERENT availability zones: a wider network path than same-AZ, DISCLOSED and never gated
+/// (the gating ruler must be the tightest honest floor, or software overhead could hide inside the fatter
+/// cross-AZ physics). It exists because D7/L6's durability fork is argued with the cross-AZ RTT price of
+/// dissolving correlated-host-failure risk. A DISTINCT metric from [`TCP_CROSSNODE_METRIC`] so the
+/// metric-keyed differ never diffs a cross-AZ curve against the tighter same-AZ floor.
+pub const TCP_CROSSAZ_METRIC: &str = "tcp-crossaz-rt";
+
+/// One IMDS-read venue field (an EC2 instance-id or availability zone) as a TAGGED ENUM that NAMES its
+/// states (measurement-integrity rule 5: `absent` != `null` != `0`) — NEVER an `Option<String>`.
+///
+/// [`AbsentByConstruction`](ImdsField::AbsentByConstruction) ("a same-host loopback run has NO cross-node
+/// identity BY DESIGN") and [`LookupFailed`](ImdsField::LookupFailed) ("the IMDS read FAILED — a hole") are
+/// DIFFERENT FACTS with DIFFERENT outcomes in [`venue_metric`]: the former derives the loopback floor, the
+/// latter REFUSES the run. An `Option` would collapse both into one silent `None` — the exact RC8 hazard this
+/// type exists to prevent (design §3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImdsField {
+    /// The IMDS read SUCCEEDED and returned this value.
+    Present(String),
+    /// There is NO cross-node identity by construction — a same-host loopback run (a fact, not a failure).
+    AbsentByConstruction,
+    /// The IMDS read FAILED (timeout / non-200 / empty). A hole, never a default — it REFUSES the run.
+    LookupFailed,
+}
+
+/// One probe end's physically-authenticated venue identity: the instance-id and availability zone it read
+/// FROM IMDS (design §3). The metric a cross-node sweep records under is DERIVED from BOTH ends' identities by
+/// [`venue_metric`], never from a flag an operator could set (the RC8 fix).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VenueIdentity {
+    /// This end's EC2 instance-id.
+    pub instance_id: ImdsField,
+    /// This end's EC2 availability zone.
+    pub az: ImdsField,
+}
+
+/// Why [`venue_metric`] REFUSED to derive a metric — a fail-closed venue is not a measurement.
+#[derive(Debug)]
+pub enum VenueRefusal {
+    /// Both ends are the SAME instance: a "cross-node" round-trip measured on ONE box is a phantom. This is
+    /// the venue authenticator's own POSITIVE CONTROL (design §3) — proof the instrument can say "no".
+    SameInstance,
+    /// An IMDS field FAILED to read (or the pair's identity is incoherent): the venue cannot be
+    /// authenticated, so the run is refused (rule 5 — a failed read is a hole, never a benign default).
+    LookupFailed,
+}
+
+/// One probe end's COHERENT venue classification, or the reason it cannot be authenticated.
+enum VenueEnd<'a> {
+    /// A same-host loopback venue: no cross-node identity by construction (both fields absent by design).
+    Loopback,
+    /// A real EC2 box that read both its instance-id and AZ from IMDS.
+    Cloud {
+        /// The box's instance-id.
+        instance_id: &'a str,
+        /// The box's availability zone.
+        az: &'a str,
+    },
+}
+
+/// Reduce one probe end to its coherent classification, REFUSING an unauthenticatable identity (rule 5).
+fn classify(end: &VenueIdentity) -> Result<VenueEnd<'_>, VenueRefusal> {
+    match (&end.instance_id, &end.az) {
+        // A FAILED read in EITHER field ⇒ the identity is a hole, never a default: refuse the run FIRST, so a
+        // failed read can never fall through to a benign label (rule 5).
+        (ImdsField::LookupFailed, _) | (_, ImdsField::LookupFailed) => Err(VenueRefusal::LookupFailed),
+        // Both absent BY CONSTRUCTION ⇒ the loopback venue (a legitimate fact, NOT a failure).
+        (ImdsField::AbsentByConstruction, ImdsField::AbsentByConstruction) => Ok(VenueEnd::Loopback),
+        // Both read successfully ⇒ a real cloud box.
+        (ImdsField::Present(instance_id), ImdsField::Present(az)) => Ok(VenueEnd::Cloud {
+            instance_id: instance_id.as_str(),
+            az: az.as_str(),
+        }),
+        // A MIXED end (one field present, one absent-by-construction) is INCOHERENT — a box has BOTH IMDS
+        // facts or is loopback with NEITHER, never one of each; such an identity cannot be authenticated.
+        _ => Err(VenueRefusal::LookupFailed),
+    }
+}
+
+/// Derive the metric a cross-node TCP round-trip records under, from BOTH ends' physically-authenticated IMDS
+/// identity (design §3, AC1) — the RC8 heart of the L4.0 floor: the label follows the PHYSICAL PATH, never a
+/// flag an operator could set.
+///
+/// TOTAL over the [`ImdsField`] states and ORDER-INDEPENDENT (the venue A<->B is the same fact as B<->A):
+///  * ANY [`LookupFailed`](ImdsField::LookupFailed) in any of the four fields ⇒ `Err(LookupFailed)` — a
+///    failed read never falls through to a benign label (rule 5).
+///  * both ends fully [`AbsentByConstruction`](ImdsField::AbsentByConstruction) ⇒ `Ok(TCP_METRIC)` — the
+///    loopback floor (a DIFFERENT fact from a failed read, which is why an `Option` cannot model this).
+///  * both ends [`Present`](ImdsField::Present): same instance-id ⇒ `Err(SameInstance)` (one physical box —
+///    the positive control); different instance, same AZ ⇒ `Ok(TCP_CROSSNODE_METRIC)` (the gating floor);
+///    different AZ ⇒ `Ok(TCP_CROSSAZ_METRIC)` (the disclosed arm).
+///  * any incoherent/mixed identity (including one loopback end paired with one cloud end) ⇒ REFUSE
+///    fail-closed.
+pub fn venue_metric(local: &VenueIdentity, peer: &VenueIdentity) -> Result<&'static str, VenueRefusal> {
+    match (classify(local)?, classify(peer)?) {
+        (VenueEnd::Loopback, VenueEnd::Loopback) => Ok(TCP_METRIC),
+        (
+            VenueEnd::Cloud {
+                instance_id: local_id,
+                az: local_az,
+            },
+            VenueEnd::Cloud {
+                instance_id: peer_id,
+                az: peer_az,
+            },
+        ) => {
+            if local_id == peer_id {
+                // ONE physical box: a cross-node RTT here is a phantom (the positive control).
+                Err(VenueRefusal::SameInstance)
+            } else if local_az == peer_az {
+                Ok(TCP_CROSSNODE_METRIC)
+            } else {
+                Ok(TCP_CROSSAZ_METRIC)
+            }
+        }
+        // One loopback end + one cloud end is an incoherent pairing (a cross-node floor with a loopback
+        // participant) — refuse fail-closed rather than emit a plausible metric for a mismatched venue.
+        _ => Err(VenueRefusal::LookupFailed),
+    }
+}
+
+/// The EC2 Instance Metadata Service link-local endpoint (`169.254.169.254:80`, IMDSv2). Read OFF the
+/// measured path, once at setup. On the bare-EC2 D10 venue this responds in microseconds; anywhere else the
+/// connect fails fast (no route) or times out — a failed read becomes [`ImdsField::LookupFailed`], NEVER a
+/// swallowed error (design §3, rule 8: no `2>/dev/null`, no `|| true`, no `unwrap_or_default`).
+const IMDS_ENDPOINT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80);
+
+/// Timeout on every IMDS connect/read/write. Short so a run on a box WITHOUT IMDS (a dev laptop, a CI
+/// runner) fails to [`ImdsField::LookupFailed`] promptly instead of stalling the sweep's construction.
+const IMDS_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The IMDSv2 session-token TTL, in seconds (the max IMDS allows). The token is fetched once and reused for
+/// the two metadata GETs; a short-lived measurement never needs it to outlive the setup.
+const IMDS_TOKEN_TTL_SECONDS: u32 = 21_600;
+
+/// A hard cap on the IMDS response body read (defense-in-depth). The endpoint is a hardcoded link-local
+/// address (never attacker-reachable), and a real token / instance-id / AZ response is well under a
+/// kilobyte — so this only bounds a pathological or spoofed responder, never a legitimate read.
+const MAX_IMDS_RESPONSE: u64 = 16 * 1024;
+
+/// The on-the-wire / on-stdout sentinel for [`ImdsField::LookupFailed`]. Uppercase with an underscore, so it
+/// can NEVER collide with a real EC2 instance-id (lowercase `i-` + hex) or availability zone (lowercase
+/// alphanumerics + hyphens) — the parse is unambiguous.
+const IDENTITY_LOOKUP_FAILED: &str = "LOOKUP_FAILED";
+
+/// The sentinel for [`ImdsField::AbsentByConstruction`] (a loopback run). It is never emitted by
+/// [`read_venue_identity`] (which reads IMDS and yields only `Present`/`LookupFailed`); carried only so the
+/// encode/decode pair is TOTAL over the three tagged-enum states.
+const IDENTITY_ABSENT_BY_CONSTRUCTION: &str = "ABSENT_BY_CONSTRUCTION";
+
+/// How long the driver waits for the peer's identity preamble before failing CLOSED. Generous: the peer reads
+/// its own IMDS BEFORE it accepts, then writes the preamble the instant the connection is up, so it arrives
+/// within one RTT — this bounds only a peer that never announces (a refused cell, never a hang).
+const IDENTITY_PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A hard cap on the peer identity preamble line, so a hostile or broken peer cannot make the driver read
+/// unboundedly. A real `instance=… az=…` line is well under 100 bytes.
+const MAX_IDENTITY_PREAMBLE_LEN: usize = 512;
+
+/// Read THIS box's authenticated venue identity (instance-id + availability zone) from EC2 IMDSv2, OFF the
+/// measured path (design §3). A token-first IMDSv2 exchange: `PUT /latest/api/token`, then two GETs carrying
+/// the token. ANY failure (no route, timeout, non-200, empty body) yields [`ImdsField::LookupFailed`] for the
+/// affected field — a hole surfaced as a hole, never a default (rule 5/8). There is deliberately NO env/flag
+/// override: the label must be an authenticated PHYSICAL FACT, never a value an operator can set (RC8).
+fn read_venue_identity() -> VenueIdentity {
+    let Some(token) = imds_token() else {
+        // No token ⇒ not on an IMDSv2 box (or IMDS unreachable): BOTH fields are a failed read.
+        return VenueIdentity {
+            instance_id: ImdsField::LookupFailed,
+            az: ImdsField::LookupFailed,
+        };
+    };
+    VenueIdentity {
+        instance_id: imds_field(&token, "/latest/meta-data/instance-id"),
+        az: imds_field(&token, "/latest/meta-data/placement/availability-zone"),
+    }
+}
+
+/// Fetch an IMDSv2 session token, or `None` on any failure (the caller then reports every field as
+/// `LookupFailed`). A minimal blocking HTTP/1.1 `PUT` over `std::net` — no new dependency (D9/D11: pure std).
+fn imds_token() -> Option<String> {
+    // `Content-Length: 0` declares the empty body EXPLICITLY: some HTTP servers reject a body-less PUT
+    // without it, and this hand-rolled request is never exercised against real IMDS until the paid box —
+    // so a missing header would fail silently to `LookupFailed` (a mystery refusal). The Commit-B smoke
+    // asserts the positive path returns `Present` before the campaign.
+    let extra = format!("X-aws-ec2-metadata-token-ttl-seconds: {IMDS_TOKEN_TTL_SECONDS}\r\nContent-Length: 0\r\n");
+    let body = imds_request("PUT", "/latest/api/token", &extra).ok()?;
+    let token = body.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+/// GET one IMDS metadata `path` with the session `token`, returning [`ImdsField::Present`] on a non-empty
+/// 200 body and [`ImdsField::LookupFailed`] on ANY failure (design §3, rule 5 — a failed read is a hole).
+fn imds_field(token: &str, path: &str) -> ImdsField {
+    let header = format!("X-aws-ec2-metadata-token: {token}\r\n");
+    match imds_request("GET", path, &header) {
+        Ok(body) if !body.trim().is_empty() => ImdsField::Present(body.trim().to_string()),
+        _ => ImdsField::LookupFailed,
+    }
+}
+
+/// One bounded, blocking HTTP/1.1 request to IMDS (`method` `path`, plus `extra_headers`), returning the
+/// response BODY on a `200` status and an error otherwise (non-200, unreadable, malformed). `Connection:
+/// close` so `read_to_end` terminates on the server's EOF; every socket operation is bounded by
+/// [`IMDS_TIMEOUT`] so a box without IMDS fails fast rather than hanging the sweep's construction.
+fn imds_request(method: &str, path: &str, extra_headers: &str) -> io::Result<String> {
+    let mut stream = TcpStream::connect_timeout(&IMDS_ENDPOINT, IMDS_TIMEOUT)?;
+    stream.set_read_timeout(Some(IMDS_TIMEOUT))?;
+    stream.set_write_timeout(Some(IMDS_TIMEOUT))?;
+    let request =
+        format!("{method} {path} HTTP/1.1\r\nHost: 169.254.169.254\r\nConnection: close\r\n{extra_headers}\r\n");
+    stream.write_all(request.as_bytes())?;
+    // Bound the response read (defense-in-depth): a pathological responder cannot make us buffer without
+    // limit. `Connection: close` means a legitimate IMDS reply still terminates on EOF well within the cap.
+    let mut response = Vec::new();
+    (&stream).take(MAX_IMDS_RESPONSE).read_to_end(&mut response)?;
+    let text = String::from_utf8_lossy(&response);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "IMDS response had no header/body split"))?;
+    // The status line is `HTTP/1.1 200 …`; anything but 200 is a failed read (a token endpoint that is
+    // disabled, a metadata path that does not exist, an IMDSv1-only box refusing the token PUT).
+    let status_ok = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .is_some_and(|code| code == "200");
+    if status_ok {
+        Ok(body.to_string())
+    } else {
+        Err(io::Error::other(format!(
+            "IMDS {method} {path} returned a non-200 status: {:?}",
+            head.lines().next()
+        )))
+    }
+}
+
+/// Render a [`VenueIdentity`] to the `instance=<tok> az=<tok>` fields shared by the stdout `LISTEN identity`
+/// line and the on-connection preamble. Each field encodes to its raw value ([`ImdsField::Present`]) or an
+/// unambiguous sentinel ([`ImdsField::LookupFailed`] / [`ImdsField::AbsentByConstruction`]).
+fn render_identity_fields(identity: &VenueIdentity) -> String {
+    format!(
+        "instance={} az={}",
+        encode_identity_token(&identity.instance_id),
+        encode_identity_token(&identity.az)
+    )
+}
+
+/// Encode one [`ImdsField`] to its wire/stdout token: the raw value, or a sentinel that cannot collide with a
+/// real instance-id/AZ (so the decode is unambiguous — `absent != null != 0`).
+fn encode_identity_token(field: &ImdsField) -> &str {
+    match field {
+        ImdsField::Present(value) => value.as_str(),
+        ImdsField::LookupFailed => IDENTITY_LOOKUP_FAILED,
+        ImdsField::AbsentByConstruction => IDENTITY_ABSENT_BY_CONSTRUCTION,
+    }
+}
+
+/// Decode one identity token back to its [`ImdsField`] — the inverse of [`encode_identity_token`]. A token
+/// equal to a sentinel is that tagged state; anything else is a `Present` value.
+fn decode_identity_token(token: &str) -> ImdsField {
+    match token {
+        IDENTITY_LOOKUP_FAILED => ImdsField::LookupFailed,
+        IDENTITY_ABSENT_BY_CONSTRUCTION => ImdsField::AbsentByConstruction,
+        value => ImdsField::Present(value.to_string()),
+    }
+}
+
+/// Write the peer's authenticated venue identity to the driver over the connection, BEFORE the token loop
+/// (off the measured path) — the RC8 seam by which the driver reaches the peer's IMDS-authenticated identity
+/// WITHOUT an operator-settable flag (the connection goes to the real peer; the identity is its own IMDS
+/// read). Newline-terminated so the driver reads exactly one bounded line.
+fn write_identity_preamble(stream: &mut TcpStream, identity: &VenueIdentity) -> io::Result<()> {
+    let line = format!("identity {}\n", render_identity_fields(identity));
+    stream.write_all(line.as_bytes())
+}
+
+/// Read the peer's announced venue identity preamble from the connection (design §3): one bounded,
+/// newline-terminated `identity instance=<tok> az=<tok>` line. FAIL-CLOSED — a peer that closes before
+/// announcing, an over-long line, non-UTF-8, or a line missing a field is an error, so an un-authenticatable
+/// peer refuses the run rather than measuring an unlabelled venue. Off the measured path (once, at setup), so
+/// the byte-at-a-time read never touches a per-op hot path — and it reads EXACTLY the preamble line, leaving
+/// the token stream untouched for the round-trips.
+fn read_peer_identity(mut stream: &TcpStream) -> io::Result<VenueIdentity> {
+    // A TOTAL deadline, not just a per-read one: the caller sets the socket read timeout to
+    // `IDENTITY_PREAMBLE_TIMEOUT`, which bounds each single-byte read — but a peer dripping one byte just
+    // under that timeout could take (timeout × MAX_IDENTITY_PREAMBLE_LEN) to fail closed, ~85 minutes,
+    // stalling a paid pair. Bound the WHOLE preamble to one timeout, fail-closed on overrun.
+    let deadline = Instant::now() + IDENTITY_PREAMBLE_TIMEOUT;
+    let mut raw = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the tcp-echo peer did not finish announcing its venue identity preamble within the timeout",
+            ));
+        }
+        if stream.read(&mut byte)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the tcp-echo peer closed the connection before announcing its venue identity preamble",
+            ));
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        raw.push(byte[0]);
+        if raw.len() > MAX_IDENTITY_PREAMBLE_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the peer's venue identity preamble exceeded the maximum length without a newline",
+            ));
+        }
+    }
+    let line = String::from_utf8(raw).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the peer's venue identity preamble was not UTF-8",
+        )
+    })?;
+    parse_identity_fields(&line)
+}
+
+/// Parse an `instance=<tok> az=<tok>` identity line into a [`VenueIdentity`]. A line missing either field is a
+/// malformed preamble (a non-conforming peer) and fails CLOSED — distinct from a well-formed `LOOKUP_FAILED`
+/// token, which is a legitimately-reported failed read the venue derivation then refuses.
+fn parse_identity_fields(line: &str) -> io::Result<VenueIdentity> {
+    let mut instance_id = None;
+    let mut az = None;
+    for token in line.split_whitespace() {
+        if let Some(value) = token.strip_prefix("instance=") {
+            instance_id = Some(decode_identity_token(value));
+        } else if let Some(value) = token.strip_prefix("az=") {
+            az = Some(decode_identity_token(value));
+        }
+    }
+    match (instance_id, az) {
+        (Some(instance_id), Some(az)) => Ok(VenueIdentity { instance_id, az }),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the peer's venue identity preamble is missing an instance= or az= field: {line:?}"),
+        )),
     }
 }
 
@@ -248,13 +621,25 @@ pub fn echo_listen(addr: SocketAddr, transform: fn(u64) -> u64, accept_timeout: 
         ));
     }
     let listener = TcpListener::bind(addr)?;
+    // The `LISTEN addr=<ip:port>` line stays a PURE socket address on its own line — the existing contract
+    // every parser (the pod2pod geometry test, the deploy runner) relies on, unchanged.
     println!("LISTEN addr={}", listener.local_addr()?);
+
+    // Read THIS peer's authenticated venue identity from IMDS (once, off the measured path — design §3), and
+    // announce it on a SEPARATE stdout line so the pair-launcher can record BOTH ends' identity in provenance
+    // (AC5). The label is a PHYSICAL FACT read from the kernel's metadata service, never a flag (RC8).
+    let identity = read_venue_identity();
+    println!("LISTEN identity {}", render_identity_fields(&identity));
 
     let mut stream = accept_external(&listener, accept_timeout)?;
     drop(listener);
     // Anti-Nagle on the peer's end (§ module doc): Nagle here would coalesce the reply and the floor
     // would measure the batching timer instead of the transport.
     stream.set_nodelay(true)?;
+    // Announce the identity to the DRIVER over the connection, before the token loop — the RC8 seam by which
+    // the driver reaches this peer's IMDS-authenticated identity to derive the metric via `venue_metric`. Off
+    // the measured path (one small write at setup, never per op).
+    write_identity_preamble(&mut stream, &identity)?;
 
     let mut buf = [0u8; 8];
     loop {
@@ -466,13 +851,44 @@ impl TcpProbe {
         let stream = connect_with_retry(peer, connect_timeout)?;
         stream.set_nonblocking(false)?;
         stream.set_nodelay(true)?;
+        // Read the peer's ANNOUNCED venue identity preamble FIRST (off the measured path), bounded so a peer
+        // that never announces fails CLOSED rather than hanging. The measured `read_timeout` is installed
+        // AFTER, for the round-trips.
+        stream.set_read_timeout(Some(IDENTITY_PREAMBLE_TIMEOUT))?;
+        let peer_identity = read_peer_identity(&stream)?;
         stream.set_read_timeout(Some(read_timeout))?;
+
+        // DERIVE the metric from the PHYSICAL PATH (design §3, AC1). A LOOPBACK peer IS the committed
+        // `tcp-loopback-rt` floor's path — `tcp_metric_for` classifies it, and the address is the
+        // authoritative fact (the announced preamble is consumed to keep the token stream clean, but the
+        // loopback label does not depend on it; `venue_metric` independently handles the all-absent loopback
+        // case for the pure-function tests). A ROUTABLE peer is a CROSS-NODE venue: read THIS box's own IMDS
+        // identity and combine it with the peer's authenticated announcement, REPLACING the old single
+        // `tcp-pod2pod-rt` bucket that collapsed three physical paths into one unauthenticated label (the RC8
+        // fix). A failed / incoherent / same-instance venue REFUSES the run — a cross-node floor that cannot
+        // authenticate its own venue is not a measurement.
+        let metric = if tcp_metric_for(peer.ip()) == TCP_METRIC {
+            TCP_METRIC
+        } else {
+            let local = read_venue_identity();
+            venue_metric(&local, &peer_identity).map_err(|refusal| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "REFUSING the cross-node floor: the venue could not be authenticated ({refusal:?}). \
+                         The metric a cross-node RTT records under is DERIVED from both ends' IMDS identity, \
+                         never a flag — a same-instance pair (one box), a failed IMDS read, or an incoherent \
+                         identity is not a measurable cross-node venue (design §3, RC8)"
+                    ),
+                )
+            })?
+        };
         Ok(TcpProbe {
             stream,
             recv_buf: [0u8; 8],
             next_token: 1,
             child: None,
-            metric: tcp_metric_for(peer.ip()),
+            metric,
         })
     }
 }
@@ -613,4 +1029,199 @@ fn resolve_echo_binary() -> io::Result<PathBuf> {
             exe.display()
         ),
     ))
+}
+
+#[cfg(test)]
+mod identity_wire_codec_tests {
+    //! FIND-1-1 regression guards for the RC8 identity WIRE-DECODE SEAM — the adapter that carries a peer's
+    //! IMDS-authenticated identity across the connection and feeds [`venue_metric`] in production. The L4.0
+    //! `venue_metric` tests (`bench/tests/l4_crossnode_venue.rs`) feed [`ImdsField`] values DIRECTLY, bypassing
+    //! this codec; so the render/encode/parse/decode pair had NO test, and the reviewer showed a lethal
+    //! mutation stayed green: flipping `decode_identity_token`'s `LOOKUP_FAILED => LookupFailed` arm to
+    //! `=> Present("LOOKUP_FAILED")` — the exact rule-5/RC8 disaster where a peer whose IMDS FAILED announces
+    //! `instance=LOOKUP_FAILED`, is decoded as a REAL id, and publishes crossnode/crossaz instead of REFUSING.
+    //!
+    //! These are measurement-integrity RULE 3 tests: they feed the REAL producer
+    //! ([`render_identity_fields`]/[`encode_identity_token`]) to the REAL consumer
+    //! ([`parse_identity_fields`]/[`decode_identity_token`]) — never a hand-written fixture on one side only.
+    //! They are GREEN against the current (correct) code: regression guards for an untested-but-correct seam,
+    //! not RED-then-GREEN. The socket-level cases in [`read_peer_identity`] (over-length, EOF, non-UTF-8,
+    //! preamble timeout) need a live stream and are hardened separately; covered here is everything purely
+    //! testable on a `&str`/`&VenueIdentity` — the codec bijection and the parse fail-closed.
+
+    use super::*;
+
+    /// PROVES (**FIND-1-1**, the most localized catch of the flagged mutation): `encode_identity_token` then
+    /// `decode_identity_token` maps EVERY token back to ITS OWN tagged state — in particular the `LOOKUP_FAILED`
+    /// sentinel decodes to the `LookupFailed` VARIANT, never a `Present` id that merely spells the sentinel.
+    ///
+    /// ANTI-FAKE: this drives the exact function the reviewer mutated. Under `LOOKUP_FAILED => Present(...)`
+    /// the round-trip for the `LookupFailed` state, the `IDENTITY_LOOKUP_FAILED` equality, AND the `assert_ne!`
+    /// all red — a failed read masquerading as a real id is caught at the byte boundary (`absent != null != 0`).
+    #[test]
+    fn encode_then_decode_token_round_trips_each_state_including_the_lookup_failed_sentinel() {
+        for state in [
+            ImdsField::Present("i-0abc123".to_string()),
+            ImdsField::LookupFailed,
+            ImdsField::AbsentByConstruction,
+        ] {
+            let token = encode_identity_token(&state);
+            assert_eq!(
+                decode_identity_token(token),
+                state,
+                "encode->decode must map each token back to ITS OWN state; token={token:?}"
+            );
+        }
+        assert_eq!(
+            decode_identity_token(IDENTITY_LOOKUP_FAILED),
+            ImdsField::LookupFailed,
+            "the LOOKUP_FAILED sentinel MUST decode to the LookupFailed variant (the exact FIND-1-1 mutation)"
+        );
+        assert_ne!(
+            decode_identity_token(IDENTITY_LOOKUP_FAILED),
+            ImdsField::Present(IDENTITY_LOOKUP_FAILED.to_string()),
+            "a failed read must NEVER decode to a Present id that merely spells LOOKUP_FAILED — that is the \
+             rule-5/RC8 disaster: an unauthenticated read publishing a benign-looking label"
+        );
+    }
+
+    /// PROVES (**FIND-1-1**, req. 1 — the field-level render->parse round-trip): the REAL producer
+    /// `render_identity_fields` feeding the REAL consumer `parse_identity_fields` maps each tagged state back to
+    /// ITS OWN state, for both fields independently (a `LookupFailed` in EITHER slot survives as `LookupFailed`).
+    ///
+    /// ANTI-FAKE: the `LookupFailed` cases round-trip through the mutated `decode_identity_token`; under the
+    /// mutation the parsed field is `Present("LOOKUP_FAILED")`, so `assert_eq!(parsed, original)` reds. The
+    /// heterogeneous cases also prove the two fields are decoded INDEPENDENTLY (a codec that read only one slot
+    /// would drop the other's state).
+    #[test]
+    fn render_then_parse_round_trips_each_tagged_state_to_its_own_state() {
+        let cases = [
+            VenueIdentity {
+                instance_id: ImdsField::Present("i-0abc123".to_string()),
+                az: ImdsField::Present("use1-az1".to_string()),
+            },
+            VenueIdentity {
+                instance_id: ImdsField::LookupFailed,
+                az: ImdsField::LookupFailed,
+            },
+            VenueIdentity {
+                instance_id: ImdsField::AbsentByConstruction,
+                az: ImdsField::AbsentByConstruction,
+            },
+            VenueIdentity {
+                instance_id: ImdsField::Present("i-0def456".to_string()),
+                az: ImdsField::LookupFailed,
+            },
+            VenueIdentity {
+                instance_id: ImdsField::LookupFailed,
+                az: ImdsField::Present("euw2-az3".to_string()),
+            },
+        ];
+        for original in cases {
+            let wire = render_identity_fields(&original);
+            let parsed = parse_identity_fields(&wire).expect("the producer's own output must parse (rule 3)");
+            assert_eq!(
+                parsed, original,
+                "render->parse must map each state back to ITS OWN state (a LookupFailed field must NOT come \
+                 back as Present); wire={wire:?}"
+            );
+        }
+    }
+
+    /// PROVES (**FIND-1-1**, req. 2 — the DIFFERENTIAL RC8 control at the parse boundary, and the downstream
+    /// disaster it prevents): a real-looking `Present` line and a `LOOKUP_FAILED` line decode to DIFFERENT
+    /// tagged states, and — the whole point of the seam — a peer whose announced identity is `LOOKUP_FAILED`
+    /// makes `venue_metric` REFUSE, while a genuine cross-node peer yields the gating floor.
+    ///
+    /// ANTI-FAKE: under the flagged mutation the `LOOKUP_FAILED` line decodes to `Present("LOOKUP_FAILED")`, so
+    /// (a) `matches!(failed.instance_id, LookupFailed)` reds, and (b) `venue_metric(&local, &failed)` compares
+    /// two Present ids and returns `Ok(TCP_CROSSAZ_METRIC)` instead of refusing — the exact bug: a failed-read
+    /// peer publishing a cross-AZ metric. Asserting the REFUSAL is the one-second RC8 control at the seam.
+    #[test]
+    fn a_present_line_and_a_lookup_failed_line_decode_to_different_states_and_a_failed_peer_refuses() {
+        let present = parse_identity_fields("identity instance=i-0abc123 az=use1-az1")
+            .expect("a well-formed present line parses");
+        let failed = parse_identity_fields("identity instance=LOOKUP_FAILED az=LOOKUP_FAILED")
+            .expect("the LOOKUP_FAILED SENTINEL line is well-formed (a reported failed read), not malformed");
+
+        assert_ne!(
+            present, failed,
+            "a present identity and a failed-read identity must decode to DIFFERENT states"
+        );
+        assert!(matches!(&present.instance_id, ImdsField::Present(v) if v == "i-0abc123"));
+        assert!(
+            matches!(&failed.instance_id, ImdsField::LookupFailed),
+            "instance=LOOKUP_FAILED must decode to the LookupFailed variant, never Present(\"LOOKUP_FAILED\")"
+        );
+        assert!(
+            matches!(&failed.az, ImdsField::LookupFailed),
+            "az=LOOKUP_FAILED must decode to LookupFailed"
+        );
+
+        // The downstream consequence — the reason the seam matters. `local` shares an AZ with `present` and
+        // differs in instance-id, so a real peer is the gating cross-node floor.
+        let local = VenueIdentity {
+            instance_id: ImdsField::Present("i-0local".to_string()),
+            az: ImdsField::Present("use1-az1".to_string()),
+        };
+        assert!(
+            matches!(venue_metric(&local, &failed), Err(VenueRefusal::LookupFailed)),
+            "a peer whose announced identity is LOOKUP_FAILED must REFUSE the run — never publish a metric for \
+             an unauthenticated venue (the FIND-1-1 disaster the decode mutation would cause)"
+        );
+        match venue_metric(&local, &present) {
+            Ok(metric) => assert_eq!(
+                metric, TCP_CROSSNODE_METRIC,
+                "a real diff-instance same-AZ peer is crossnode"
+            ),
+            Err(refusal) => panic!("a genuine cross-node peer must yield the gating floor, not refuse: {refusal:?}"),
+        }
+    }
+
+    /// PROVES (**FIND-1-1**, req. 3 — direct parse on literal wire input): `parse_identity_fields` reads the
+    /// real `identity instance=<tok> az=<tok>` line literally (tolerating the `identity ` prefix
+    /// `read_peer_identity` leaves on), and the `LOOKUP_FAILED` sentinel is a WELL-FORMED line that decodes to
+    /// `LookupFailed`, not `Present` — even when only ONE field failed (the mixed line).
+    #[test]
+    fn parse_identity_fields_reads_the_wire_line_literally() {
+        let ok = parse_identity_fields("identity instance=i-0abc az=use1").expect("well-formed line parses");
+        assert_eq!(
+            ok,
+            VenueIdentity {
+                instance_id: ImdsField::Present("i-0abc".to_string()),
+                az: ImdsField::Present("use1".to_string()),
+            }
+        );
+
+        // A MIXED line: az read fine, instance failed. The failed field stays LookupFailed; the good field
+        // stays Present — proving the sentinel is decoded per-field, not all-or-nothing.
+        let mixed =
+            parse_identity_fields("identity instance=LOOKUP_FAILED az=use1").expect("well-formed sentinel line");
+        assert!(matches!(&mixed.instance_id, ImdsField::LookupFailed));
+        assert!(matches!(&mixed.az, ImdsField::Present(v) if v == "use1"));
+    }
+
+    /// PROVES (**FIND-1-1**, req. 4 — fail-closed on a malformed preamble): a line missing the `instance=` or
+    /// `az=` field is a non-conforming peer and `parse_identity_fields` returns `Err` — an un-authenticatable
+    /// peer refuses the run rather than measuring an unlabelled venue.
+    ///
+    /// ANTI-FAKE: a MISSING field is distinct from a well-formed `LOOKUP_FAILED` token (a reported failed read,
+    /// which parses OK and is refused later at `venue_metric`) — so this proves the parse fails closed on
+    /// STRUCTURE, without swallowing the legitimate sentinel. (Over-length / non-UTF-8 / EOF are
+    /// `read_peer_identity` socket-level guards, hardened separately; this covers the purely-`&str`-testable set.)
+    #[test]
+    fn parse_identity_fields_fails_closed_on_a_malformed_preamble() {
+        for malformed in [
+            "identity az=use1",                // missing instance=
+            "identity instance=i-0abc",        // missing az=
+            "instance=i-0abc",                 // missing az=, no identity prefix
+            "",                                // empty line
+            "identity garbage with no fields", // neither field present
+        ] {
+            assert!(
+                parse_identity_fields(malformed).is_err(),
+                "a preamble missing a field must FAIL CLOSED (the peer is non-conforming), not parse: {malformed:?}"
+            );
+        }
+    }
 }

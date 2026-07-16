@@ -21,6 +21,12 @@
 //! weakening (SPEC §7). The measured path is identical either way; only the direction of the initial SYN
 //! moves, and that is not on the measured hot path.
 //!
+//! For the L4.0 cross-node floor (design D18/D19) `--listen` ALSO reads its own EC2 venue identity
+//! (instance-id + AZ) from IMDS, announces it on a `LISTEN identity …` stdout line, and sends it to the
+//! driver over the connection as a one-line preamble BEFORE the token loop — the RC8 seam by which the driver
+//! authenticates the venue physically (`venue_metric`) instead of trusting an operator-set label. All off the
+//! measured path (once, at setup), so the round-trip the floor times is byte-identical to `tcp-loopback-rt`.
+//!
 //! `--corrupt` echoes `token + 1` instead of `token` — the anti-phantom test seam
 //! ([`TcpProbe::with_corrupt_echo`] spawns it); absent the flag the echo is the IDENTITY that
 //! production (`floor --probe tcp`) spawns. The driver identity-verifies the reply and is
