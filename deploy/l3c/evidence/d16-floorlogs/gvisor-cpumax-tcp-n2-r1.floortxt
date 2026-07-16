@@ -1,0 +1,14 @@
+awaiting-rendezvous: polling 1 rendezvous file(s) for a bracket-eligible sample of "gvisor-cpumax-tcp-n2-r1" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 3 ms (begin_ns=1784189509992753124 restamps=0; /facts/gvisor-cpumax-tcp-n2-r1.jsonl: sampled_at=1784189509962321669 slack_ns=30431455)
+awaiting-rendezvous-end: polling 1 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784189870077464671 ns) to be eligible
+observed-rendezvous satisfied after-end 166 ms (end_ns=1784189870077464671; /facts/gvisor-cpumax-tcp-n2-r1.jsonl: sampled_at=1784189870105357475 slack_ns=27892804)
+RUN VALID metric=tcp-loopback-rt offered_ops_per_sec=5000 n=150000 min=45632 p99=264447 p99_9=1201151 p99_99=2263039 p99_999=3008511 max=3112959
+RUN VALID metric=tcp-loopback-rt offered_ops_per_sec=10000 n=300000 min=44384 p99=996351 p99_9=3749887 p99_99=9084927 p99_999=10027007 max=10117119
+RUN INVALID metric=tcp-loopback-rt offered_ops_per_sec=50000 reason=Unsustainable achieved_ops_per_sec=14966
+RUN INVALID metric=tcp-loopback-rt offered_ops_per_sec=100000 reason=Unsustainable achieved_ops_per_sec=15020
+SUMMARY metric=tcp-loopback-rt valid=true points=2 max_throughput_ops_per_sec=10000
+MEMORY peak_bytes=null max=null
+human-readable curve (display only; the machine lines above are the parsed contract):
+     offered/s           min           p99         p99.9        p99.99       p99.999           max
+          5000      45.63 µs     264.45 µs       1.20 ms       2.26 ms       3.01 ms       3.11 ms
+         10000      44.38 µs     996.35 µs       3.75 ms       9.08 ms      10.03 ms      10.12 ms

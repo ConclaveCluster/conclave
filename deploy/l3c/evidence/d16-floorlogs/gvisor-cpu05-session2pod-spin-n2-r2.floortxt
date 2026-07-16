@@ -1,0 +1,14 @@
+LISTEN addr=192.168.21.39:7777
+awaiting-rendezvous: polling 2 rendezvous file(s) for a bracket-eligible sample of "gvisor-cpu05-session2pod-spin-n2-r2" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 1 ms (begin_ns=1784196757165758620 restamps=0; /facts/gvisor-cpu05-session2pod-spin-n2-r2.jsonl: sampled_at=1784196757164806124 slack_ns=952496, /facts/gvisor-cpu05-session2pod-spin-n2-r2-peer.jsonl: sampled_at=1784196757164806124 slack_ns=952496)
+awaiting-rendezvous-end: polling 2 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784197724881464170 ns) to be eligible
+observed-rendezvous satisfied after-end 569 ms (end_ns=1784197724881464170; /facts/gvisor-cpu05-session2pod-spin-n2-r2.jsonl: sampled_at=1784197724919099495 slack_ns=37635325, /facts/gvisor-cpu05-session2pod-spin-n2-r2-peer.jsonl: sampled_at=1784197724919099495 slack_ns=37635325)
+RUN VALID metric=session-pod2pod-rt offered_ops_per_sec=100 n=50000 min=142464 p99=165150719 p99_9=235667455 p99_99=341311487 p99_999=390070271 max=390070271
+RUN VALID metric=session-pod2pod-rt offered_ops_per_sec=250 n=50000 min=136064 p99=224133119 p99_9=352845823 p99_99=439091199 p99_999=454033407 max=454033407
+RUN INVALID metric=session-pod2pod-rt offered_ops_per_sec=5000 reason=Unsustainable achieved_ops_per_sec=565
+SUMMARY metric=session-pod2pod-rt valid=true points=2 max_throughput_ops_per_sec=250
+MEMORY peak_bytes=72933376 max=1073741824
+human-readable curve (display only; the machine lines above are the parsed contract):
+     offered/s           min           p99         p99.9        p99.99       p99.999           max
+           100     142.46 µs     165.15 ms     235.67 ms     341.31 ms     390.07 ms     390.07 ms
+           250     136.06 µs     224.13 ms     352.85 ms     439.09 ms     454.03 ms     454.03 ms

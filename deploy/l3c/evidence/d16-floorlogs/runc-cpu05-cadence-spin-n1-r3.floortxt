@@ -1,0 +1,7 @@
+awaiting-rendezvous: polling 1 rendezvous file(s) for a bracket-eligible sample of "runc-cpu05-cadence-spin-n1-r3" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 50 ms (begin_ns=1784174842524459949 restamps=0; /facts/runc-cpu05-cadence-spin-n1-r3.jsonl: sampled_at=1784174842499548175 slack_ns=24911774)
+awaiting-rendezvous-end: polling 1 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784174862544839491 ns) to be eligible
+observed-rendezvous satisfied after-end 56 ms (end_ns=1784174862544839491; /facts/runc-cpu05-cadence-spin-n1-r3.jsonl: sampled_at=1784174862577157192 slack_ns=32317701)
+CADENCE metric=node-cadence-idle valid=true idle=spin wall_ns=20017374092 clock_reads=30283 clock_refresh_cycles=1024 iterations=31009792 iterations_per_sec=1549143 cycle_cost_ns=645 max_read_gap_ns=50383234 cpu_cycle_cost_ns=323
+MEMORY peak_bytes=4542464 max=1073741824
+IDENTITY-RESIDUAL metric=node-cadence-idle idle=spin wall_ns=20017374092 residual_ns=-2072908 closes=true

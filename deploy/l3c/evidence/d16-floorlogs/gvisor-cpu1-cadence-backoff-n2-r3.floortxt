@@ -1,0 +1,7 @@
+awaiting-rendezvous: polling 1 rendezvous file(s) for a bracket-eligible sample of "gvisor-cpu1-cadence-backoff-n2-r3" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 1 ms (begin_ns=1784188521497359178 restamps=0; /facts/gvisor-cpu1-cadence-backoff-n2-r3.jsonl: sampled_at=1784188521476640701 slack_ns=20718477)
+awaiting-rendezvous-end: polling 1 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784188542187048189 ns) to be eligible
+observed-rendezvous satisfied after-end 9 ms (end_ns=1784188542187048189; /facts/gvisor-cpu1-cadence-backoff-n2-r3.jsonl: sampled_at=1784188542204664064 slack_ns=17615875)
+CADENCE metric=node-cadence-idle valid=true idle=backoff wall_ns=20693553242 clock_reads=19 clock_refresh_cycles=1024 iterations=19456 iterations_per_sec=940 cycle_cost_ns=1063829 max_read_gap_ns=1099299478 cpu_cycle_cost_ns=null
+MEMORY peak_bytes=null max=null
+REGIME backoff: max_read_gap_ns=1099299478 is THE PARK LADDER, not a stall — the Backoff ladder parks up to 1 ms per idle call, so ONE 1024-cycle cadence window is ~1 SECOND. It is NOT the hypothesis-(c) detection slack (that is the SPIN cell's number), and the identity residual below is the INTENDED park, large and correct. Both are spin-cell instruments.

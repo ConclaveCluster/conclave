@@ -1,0 +1,15 @@
+awaiting-rendezvous: polling 2 rendezvous file(s) for a bracket-eligible sample of "runc-cpumax-tcp-pod2pod-n3-r3" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 0 ms (begin_ns=1784177852635435976 restamps=0; /facts/runc-cpumax-tcp-pod2pod-n3-r3.jsonl: sampled_at=1784177852627613028 slack_ns=7822948, /facts/runc-cpumax-tcp-pod2pod-n3-r3-peer.jsonl: sampled_at=1784177852627613028 slack_ns=7822948)
+awaiting-rendezvous-end: polling 2 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784177991884957240 ns) to be eligible
+observed-rendezvous satisfied after-end 114 ms (end_ns=1784177991884957240; /facts/runc-cpumax-tcp-pod2pod-n3-r3.jsonl: sampled_at=1784177991924973679 slack_ns=40016439, /facts/runc-cpumax-tcp-pod2pod-n3-r3-peer.jsonl: sampled_at=1784177991924973679 slack_ns=40016439)
+RUN VALID metric=tcp-pod2pod-rt offered_ops_per_sec=5000 n=150000 min=15816 p99=24511 p99_9=55647 p99_99=436735 p99_999=2082815 max=2240511
+RUN VALID metric=tcp-pod2pod-rt offered_ops_per_sec=10000 n=300000 min=15344 p99=22063 p99_9=53919 p99_99=406527 p99_999=848383 max=1014271
+RUN VALID metric=tcp-pod2pod-rt offered_ops_per_sec=50000 n=1500000 min=13824 p99=658943 p99_9=2484223 p99_99=3868671 p99_999=4124671 max=4153343
+RUN INVALID metric=tcp-pod2pod-rt offered_ops_per_sec=100000 reason=Unsustainable achieved_ops_per_sec=60956
+SUMMARY metric=tcp-pod2pod-rt valid=true points=3 max_throughput_ops_per_sec=50000
+MEMORY peak_bytes=4685824 max=1073741824
+human-readable curve (display only; the machine lines above are the parsed contract):
+     offered/s           min           p99         p99.9        p99.99       p99.999           max
+          5000      15.82 µs      24.51 µs      55.65 µs     436.74 µs       2.08 ms       2.24 ms
+         10000      15.34 µs      22.06 µs      53.92 µs     406.53 µs     848.38 µs       1.01 ms
+         50000      13.82 µs     658.94 µs       2.48 ms       3.87 ms       4.12 ms       4.15 ms

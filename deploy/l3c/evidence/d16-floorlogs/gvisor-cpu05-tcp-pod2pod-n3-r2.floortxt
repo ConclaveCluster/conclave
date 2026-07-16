@@ -1,0 +1,15 @@
+awaiting-rendezvous: polling 2 rendezvous file(s) for a bracket-eligible sample of "gvisor-cpu05-tcp-pod2pod-n3-r2" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 1 ms (begin_ns=1784193477511681428 restamps=0; /facts/gvisor-cpu05-tcp-pod2pod-n3-r2.jsonl: sampled_at=1784193477460221315 slack_ns=51460113, /facts/gvisor-cpu05-tcp-pod2pod-n3-r2-peer.jsonl: sampled_at=1784193477460221315 slack_ns=51460113)
+awaiting-rendezvous-end: polling 2 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784193689481003251 ns) to be eligible
+observed-rendezvous satisfied after-end 394 ms (end_ns=1784193689481003251; /facts/gvisor-cpu05-tcp-pod2pod-n3-r2.jsonl: sampled_at=1784193689508122602 slack_ns=27119351, /facts/gvisor-cpu05-tcp-pod2pod-n3-r2-peer.jsonl: sampled_at=1784193689508122602 slack_ns=27119351)
+RUN VALID metric=tcp-pod2pod-rt offered_ops_per_sec=500 n=50000 min=51744 p99=53936127 p99_9=54099967 p99_99=64880639 p99_999=73924607 max=73924607
+RUN VALID metric=tcp-pod2pod-rt offered_ops_per_sec=1000 n=50000 min=54560 p99=53477375 p99_9=55279615 p99_99=56492031 p99_999=58327039 max=58327039
+RUN VALID metric=tcp-pod2pod-rt offered_ops_per_sec=2000 n=60000 min=57632 p99=55050239 p99_9=56852479 p99_99=57933823 p99_999=58949631 max=58949631
+RUN INVALID metric=tcp-pod2pod-rt offered_ops_per_sec=5000 reason=Unsustainable achieved_ops_per_sec=4746
+SUMMARY metric=tcp-pod2pod-rt valid=true points=3 max_throughput_ops_per_sec=2000
+MEMORY peak_bytes=null max=null
+human-readable curve (display only; the machine lines above are the parsed contract):
+     offered/s           min           p99         p99.9        p99.99       p99.999           max
+           500      51.74 µs      53.94 ms      54.10 ms      64.88 ms      73.92 ms      73.92 ms
+          1000      54.56 µs      53.48 ms      55.28 ms      56.49 ms      58.33 ms      58.33 ms
+          2000      57.63 µs      55.05 ms      56.85 ms      57.93 ms      58.95 ms      58.95 ms

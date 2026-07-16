@@ -1,0 +1,15 @@
+LISTEN addr=127.0.0.1:7777
+awaiting-rendezvous: polling 1 rendezvous file(s) for a bracket-eligible sample of "runc-cpu05-session1pod-spin-n2-r3" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 0 ms (begin_ns=1784185574360737060 restamps=0; /facts/runc-cpu05-session1pod-spin-n2-r3.jsonl: sampled_at=1784185574335013378 slack_ns=25723682)
+awaiting-rendezvous-end: polling 1 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784185751218136064 ns) to be eligible
+observed-rendezvous satisfied after-end 50 ms (end_ns=1784185751218136064; /facts/runc-cpu05-session1pod-spin-n2-r3.jsonl: sampled_at=1784185751227094888 slack_ns=8958824)
+RUN VALID metric=session-tcp-rt offered_ops_per_sec=5000 n=150000 min=8712 p99=78184447 p99_9=79888383 p99_99=80084991 p99_999=80084991 max=80084991
+RUN VALID metric=session-tcp-rt offered_ops_per_sec=10000 n=300000 min=8280 p99=78249983 p99_9=79888383 p99_99=80019455 p99_999=80019455 max=80019455
+RUN INVALID metric=session-tcp-rt offered_ops_per_sec=50000 reason=Unsustainable achieved_ops_per_sec=26933
+RUN INVALID metric=session-tcp-rt offered_ops_per_sec=100000 reason=LostSample
+SUMMARY metric=session-tcp-rt valid=true points=2 max_throughput_ops_per_sec=10000
+MEMORY peak_bytes=4517888 max=536870912
+human-readable curve (display only; the machine lines above are the parsed contract):
+     offered/s           min           p99         p99.9        p99.99       p99.999           max
+          5000       8.71 µs      78.18 ms      79.89 ms      80.08 ms      80.08 ms      80.08 ms
+         10000       8.28 µs      78.25 ms      79.89 ms      80.02 ms      80.02 ms      80.02 ms

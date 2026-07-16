@@ -1,0 +1,15 @@
+awaiting-rendezvous: polling 1 rendezvous file(s) for a bracket-eligible sample of "runc-cpumax-tcp-n2-r3" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 50 ms (begin_ns=1784176268766747394 restamps=1; /facts/runc-cpumax-tcp-n2-r3.jsonl: sampled_at=1784176268726885408 slack_ns=39861986)
+awaiting-rendezvous-end: polling 1 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784176396774892648 ns) to be eligible
+observed-rendezvous satisfied after-end 96 ms (end_ns=1784176396774892648; /facts/runc-cpumax-tcp-n2-r3.jsonl: sampled_at=1784176396809213241 slack_ns=34320593)
+RUN VALID metric=tcp-loopback-rt offered_ops_per_sec=5000 n=150000 min=9912 p99=18655 p99_9=42207 p99_99=1030655 p99_999=1972223 max=2140159
+RUN VALID metric=tcp-loopback-rt offered_ops_per_sec=10000 n=300000 min=9360 p99=16431 p99_9=38559 p99_99=484607 p99_999=1606655 max=1696767
+RUN VALID metric=tcp-loopback-rt offered_ops_per_sec=50000 n=1500000 min=9048 p99=26959 p99_9=1078271 p99_99=1690623 p99_999=1932287 max=1969151
+RUN INVALID metric=tcp-loopback-rt offered_ops_per_sec=100000 reason=Unsustainable achieved_ops_per_sec=78999
+SUMMARY metric=tcp-loopback-rt valid=true points=3 max_throughput_ops_per_sec=50000
+MEMORY peak_bytes=4665344 max=1073741824
+human-readable curve (display only; the machine lines above are the parsed contract):
+     offered/s           min           p99         p99.9        p99.99       p99.999           max
+          5000       9.91 µs      18.66 µs      42.21 µs       1.03 ms       1.97 ms       2.14 ms
+         10000       9.36 µs      16.43 µs      38.56 µs     484.61 µs       1.61 ms       1.70 ms
+         50000       9.05 µs      26.96 µs       1.08 ms       1.69 ms       1.93 ms       1.97 ms

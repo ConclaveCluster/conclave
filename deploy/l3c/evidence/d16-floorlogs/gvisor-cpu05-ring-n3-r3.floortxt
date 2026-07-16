@@ -1,0 +1,18 @@
+awaiting-rendezvous: polling 1 rendezvous file(s) for a bracket-eligible sample of "gvisor-cpu05-ring-n3-r3" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 1 ms (begin_ns=1784189342435633346 restamps=0; /facts/gvisor-cpu05-ring-n3-r3.jsonl: sampled_at=1784189342405196821 slack_ns=30436525)
+awaiting-rendezvous-end: polling 1 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784189512465032411 ns) to be eligible
+observed-rendezvous satisfied after-end 404 ms (end_ns=1784189512465032411; /facts/gvisor-cpu05-ring-n3-r3.jsonl: sampled_at=1784189512467400156 slack_ns=2367745)
+RUN VALID metric=inproc-ring-rt offered_ops_per_sec=1000 n=50000 min=216 p99=79298559 p99_9=79364095 p99_99=85327871 p99_999=89391103 max=89391103
+RUN VALID metric=inproc-ring-rt offered_ops_per_sec=5000 n=150000 min=214 p99=79101951 p99_9=79888383 p99_99=79888383 p99_999=80019455 max=80150527
+RUN VALID metric=inproc-ring-rt offered_ops_per_sec=10000 n=300000 min=206 p99=79036415 p99_9=80019455 p99_99=80019455 p99_999=80084991 max=80084991
+RUN VALID metric=inproc-ring-rt offered_ops_per_sec=50000 n=1500000 min=194 p99=79101951 p99_9=79953919 p99_99=80084991 p99_999=81592319 max=81919999
+RUN VALID metric=inproc-ring-rt offered_ops_per_sec=100000 n=3000000 min=190 p99=79101951 p99_9=79953919 p99_99=80936959 p99_999=83558399 max=83820543
+SUMMARY metric=inproc-ring-rt valid=true points=5 max_throughput_ops_per_sec=100000
+MEMORY peak_bytes=null max=null
+human-readable curve (display only; the machine lines above are the parsed contract):
+     offered/s           min           p99         p99.9        p99.99       p99.999           max
+          1000        216 ns      79.30 ms      79.36 ms      85.33 ms      89.39 ms      89.39 ms
+          5000        214 ns      79.10 ms      79.89 ms      79.89 ms      80.02 ms      80.15 ms
+         10000        206 ns      79.04 ms      80.02 ms      80.02 ms      80.08 ms      80.08 ms
+         50000        194 ns      79.10 ms      79.95 ms      80.08 ms      81.59 ms      81.92 ms
+        100000        190 ns      79.10 ms      79.95 ms      80.94 ms      83.56 ms      83.82 ms

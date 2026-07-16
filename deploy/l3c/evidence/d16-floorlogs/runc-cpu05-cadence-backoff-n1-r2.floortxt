@@ -1,0 +1,9 @@
+awaiting-rendezvous: polling 1 rendezvous file(s) for a bracket-eligible sample of "runc-cpu05-cadence-backoff-n1-r2" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 50 ms (begin_ns=1784174900695556093 restamps=0; /facts/runc-cpu05-cadence-backoff-n1-r2.jsonl: sampled_at=1784174900675798434 slack_ns=19757659)
+awaiting-rendezvous-end: polling 1 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784174921155940146 ns) to be eligible
+observed-rendezvous satisfied after-end 56 ms (end_ns=1784174921155940146; /facts/runc-cpu05-cadence-backoff-n1-r2.jsonl: sampled_at=1784174921200860358 slack_ns=44920212)
+CADENCE metric=node-cadence-idle valid=true idle=backoff wall_ns=20458114521 clock_reads=19 clock_refresh_cycles=1024 iterations=19456 iterations_per_sec=951 cycle_cost_ns=1051524 max_read_gap_ns=1080946137 cpu_cycle_cost_ns=2880
+MEMORY peak_bytes=5050368 max=1073741824
+REGIME backoff: max_read_gap_ns=1080946137 is THE PARK LADDER, not a stall — the Backoff ladder parks up to 1 ms per idle call, so ONE 1024-cycle cadence window is ~1 SECOND. It is NOT the hypothesis-(c) detection slack (that is the SPIN cell's number), and the identity residual below is the INTENDED park, large and correct. Both are spin-cell instruments.
+IDENTITY-RESIDUAL metric=node-cadence-idle idle=backoff wall_ns=20458114521 residual_ns=20402080521 closes=false
+IDENTITY-RESIDUAL DOES NOT CLOSE: 20402080521 ns of the 20458114521 ns window is UNACCOUNTED (wall - cpu - throttled). For a spin cell that is time the box took and did not account for — vCPU steal, preemption, or a sandbox burning CPU on our behalf. Disclosed, never gated: `we don't know where the time went` is a finding, not a failure.

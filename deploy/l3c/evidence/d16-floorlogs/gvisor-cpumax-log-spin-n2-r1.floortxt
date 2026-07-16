@@ -1,0 +1,18 @@
+awaiting-rendezvous: polling 1 rendezvous file(s) for a bracket-eligible sample of "gvisor-cpumax-log-spin-n2-r1" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 3 ms (begin_ns=1784193886968141559 restamps=0; /facts/gvisor-cpumax-log-spin-n2-r1.jsonl: sampled_at=1784193886965017192 slack_ns=3124367)
+awaiting-rendezvous-end: polling 1 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784194012966264134 ns) to be eligible
+observed-rendezvous satisfied after-end 57 ms (end_ns=1784194012966264134; /facts/gvisor-cpumax-log-spin-n2-r1.jsonl: sampled_at=1784194012988040810 slack_ns=21776676)
+RUN VALID metric=log-apply-rt offered_ops_per_sec=5000 n=150000 min=241 p99=561 p99_9=6235 p99_99=405759 p99_999=1987583 max=2129919
+RUN VALID metric=log-apply-rt offered_ops_per_sec=10000 n=300000 min=217 p99=2189 p99_9=3657 p99_99=6531 p99_999=251007 max=548863
+RUN VALID metric=log-apply-rt offered_ops_per_sec=50000 n=1500000 min=183 p99=515 p99_9=1274 p99_99=15127 p99_999=53855 max=112703
+RUN VALID metric=log-apply-rt offered_ops_per_sec=100000 n=3000000 min=176 p99=504 p99_9=3563 p99_99=14135 p99_999=53055 max=135167
+RUN VALID metric=log-apply-rt offered_ops_per_sec=500000 n=3000000 min=177 p99=482 p99_9=2591 p99_99=23279 p99_999=57343 max=69247
+SUMMARY metric=log-apply-rt valid=true points=5 max_throughput_ops_per_sec=500000
+MEMORY peak_bytes=null max=null
+human-readable curve (display only; the machine lines above are the parsed contract):
+     offered/s           min           p99         p99.9        p99.99       p99.999           max
+          5000        241 ns        561 ns       6.24 µs     405.76 µs       1.99 ms       2.13 ms
+         10000        217 ns       2.19 µs       3.66 µs       6.53 µs     251.01 µs     548.86 µs
+         50000        183 ns        515 ns       1.27 µs      15.13 µs      53.85 µs     112.70 µs
+        100000        176 ns        504 ns       3.56 µs      14.13 µs      53.05 µs     135.17 µs
+        500000        177 ns        482 ns       2.59 µs      23.28 µs      57.34 µs      69.25 µs

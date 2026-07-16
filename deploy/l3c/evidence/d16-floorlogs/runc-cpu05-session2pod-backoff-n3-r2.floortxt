@@ -1,0 +1,19 @@
+LISTEN addr=192.168.57.38:7777
+awaiting-rendezvous: polling 2 rendezvous file(s) for a bracket-eligible sample of "runc-cpu05-session2pod-backoff-n3-r2" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 1 ms (begin_ns=1784181632972710831 restamps=0; /facts/runc-cpu05-session2pod-backoff-n3-r2.jsonl: sampled_at=1784181632949905525 slack_ns=22805306, /facts/runc-cpu05-session2pod-backoff-n3-r2-peer.jsonl: sampled_at=1784181632949905525 slack_ns=22805306)
+awaiting-rendezvous-end: polling 2 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784182080191144518 ns) to be eligible
+observed-rendezvous satisfied after-end 146 ms (end_ns=1784182080191144518; /facts/runc-cpu05-session2pod-backoff-n3-r2.jsonl: sampled_at=1784182080214319080 slack_ns=23174562, /facts/runc-cpu05-session2pod-backoff-n3-r2-peer.jsonl: sampled_at=1784182080214319080 slack_ns=23174562)
+RUN VALID metric=session-pod2pod-rt offered_ops_per_sec=250 n=50000 min=13096 p99=1056767 p99_9=1084415 p99_99=1826815 p99_999=2234367 max=2234367
+RUN VALID metric=session-pod2pod-rt offered_ops_per_sec=500 n=50000 min=12840 p99=1011199 p99_9=1060863 p99_99=2011135 p99_999=3112959 max=3112959
+RUN VALID metric=session-pod2pod-rt offered_ops_per_sec=5000 n=150000 min=12784 p99=73727 p99_9=132479 p99_99=1314815 p99_999=2046975 max=2213887
+RUN VALID metric=session-pod2pod-rt offered_ops_per_sec=10000 n=300000 min=12480 p99=67775 p99_9=109951 p99_99=1139711 p99_999=1856511 max=1909759
+RUN INVALID metric=session-pod2pod-rt offered_ops_per_sec=50000 reason=Unsustainable achieved_ops_per_sec=39301
+RUN INVALID metric=session-pod2pod-rt offered_ops_per_sec=100000 reason=LostSample
+SUMMARY metric=session-pod2pod-rt valid=true points=4 max_throughput_ops_per_sec=10000
+MEMORY peak_bytes=4677632 max=1073741824
+human-readable curve (display only; the machine lines above are the parsed contract):
+     offered/s           min           p99         p99.9        p99.99       p99.999           max
+           250      13.10 µs       1.06 ms       1.08 ms       1.83 ms       2.23 ms       2.23 ms
+           500      12.84 µs       1.01 ms       1.06 ms       2.01 ms       3.11 ms       3.11 ms
+          5000      12.78 µs      73.73 µs     132.48 µs       1.31 ms       2.05 ms       2.21 ms
+         10000      12.48 µs      67.78 µs     109.95 µs       1.14 ms       1.86 ms       1.91 ms

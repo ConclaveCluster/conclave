@@ -1,0 +1,16 @@
+LISTEN addr=192.168.15.120:7777
+awaiting-rendezvous: polling 2 rendezvous file(s) for a bracket-eligible sample of "runc-cpumax-session2pod-spin-n2-r2" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 1 ms (begin_ns=1784179589588454400 restamps=0; /facts/runc-cpumax-session2pod-spin-n2-r2.jsonl: sampled_at=1784179589577869258 slack_ns=10585142, /facts/runc-cpumax-session2pod-spin-n2-r2-peer.jsonl: sampled_at=1784179589577869258 slack_ns=10585142)
+awaiting-rendezvous-end: polling 2 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784179720506547994 ns) to be eligible
+observed-rendezvous satisfied after-end 111 ms (end_ns=1784179720506547994; /facts/runc-cpumax-session2pod-spin-n2-r2.jsonl: sampled_at=1784179720538540434 slack_ns=31992440, /facts/runc-cpumax-session2pod-spin-n2-r2-peer.jsonl: sampled_at=1784179720538540434 slack_ns=31992440)
+RUN VALID metric=session-pod2pod-rt offered_ops_per_sec=5000 n=150000 min=12280 p99=14023 p99_9=30655 p99_99=480511 p99_999=1783807 max=1938431
+RUN VALID metric=session-pod2pod-rt offered_ops_per_sec=10000 n=300000 min=12184 p99=13815 p99_9=29855 p99_99=689663 p99_999=2215935 max=2457599
+RUN VALID metric=session-pod2pod-rt offered_ops_per_sec=50000 n=1500000 min=9512 p99=15807 p99_9=290303 p99_99=2213887 p99_999=3094527 max=3186687
+RUN INVALID metric=session-pod2pod-rt offered_ops_per_sec=100000 reason=LostSample
+SUMMARY metric=session-pod2pod-rt valid=true points=3 max_throughput_ops_per_sec=50000
+MEMORY peak_bytes=4481024 max=1073741824
+human-readable curve (display only; the machine lines above are the parsed contract):
+     offered/s           min           p99         p99.9        p99.99       p99.999           max
+          5000      12.28 µs      14.02 µs      30.66 µs     480.51 µs       1.78 ms       1.94 ms
+         10000      12.18 µs      13.81 µs      29.86 µs     689.66 µs       2.22 ms       2.46 ms
+         50000       9.51 µs      15.81 µs     290.30 µs       2.21 ms       3.09 ms       3.19 ms

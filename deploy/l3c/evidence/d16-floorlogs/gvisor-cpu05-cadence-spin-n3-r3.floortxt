@@ -1,0 +1,6 @@
+awaiting-rendezvous: polling 1 rendezvous file(s) for a bracket-eligible sample of "gvisor-cpu05-cadence-spin-n3-r3" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 0 ms (begin_ns=1784188347369013638 restamps=0; /facts/gvisor-cpu05-cadence-spin-n3-r3.jsonl: sampled_at=1784188347346760961 slack_ns=22252677)
+awaiting-rendezvous-end: polling 1 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784188367458941495 ns) to be eligible
+observed-rendezvous satisfied after-end 9 ms (end_ns=1784188367458941495; /facts/gvisor-cpu05-cadence-spin-n3-r3.jsonl: sampled_at=1784188367460276883 slack_ns=1335388)
+CADENCE metric=node-cadence-idle valid=true idle=spin wall_ns=20081680353 clock_reads=1283 clock_refresh_cycles=1024 iterations=1313792 iterations_per_sec=65422 cycle_cost_ns=15285 max_read_gap_ns=94006151 cpu_cycle_cost_ns=null
+MEMORY peak_bytes=null max=null

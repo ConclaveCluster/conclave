@@ -1,0 +1,20 @@
+awaiting-rendezvous: polling 1 rendezvous file(s) for a bracket-eligible sample of "runc-cpu05-tcp-n3-r3" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 0 ms (begin_ns=1784177168857731644 restamps=0; /facts/runc-cpu05-tcp-n3-r3.jsonl: sampled_at=1784177168844206580 slack_ns=13525064)
+awaiting-rendezvous-end: polling 1 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784177533486511316 ns) to be eligible
+observed-rendezvous satisfied after-end 166 ms (end_ns=1784177533486511316; /facts/runc-cpu05-tcp-n3-r3.jsonl: sampled_at=1784177533522937357 slack_ns=36426041)
+RUN VALID metric=tcp-loopback-rt offered_ops_per_sec=500 n=50000 min=12448 p99=49315839 p99_9=51314687 p99_99=51314687 p99_999=51314687 max=51314687
+RUN VALID metric=tcp-loopback-rt offered_ops_per_sec=1000 n=50000 min=10520 p99=49741823 p99_9=50724863 p99_99=51707903 p99_999=51740671 max=51740671
+RUN VALID metric=tcp-loopback-rt offered_ops_per_sec=2000 n=60000 min=12256 p99=49348607 p99_9=50790399 p99_99=51281919 p99_999=51281919 max=51281919
+RUN VALID metric=tcp-loopback-rt offered_ops_per_sec=5000 n=150000 min=10664 p99=49807359 p99_9=51150847 p99_99=51609599 p99_999=52166655 max=52166655
+RUN VALID metric=tcp-loopback-rt offered_ops_per_sec=10000 n=300000 min=11152 p99=50462719 p99_9=51478527 p99_99=52330495 p99_999=52658175 max=52854783
+RUN INVALID metric=tcp-loopback-rt offered_ops_per_sec=50000 reason=Unsustainable achieved_ops_per_sec=36087
+RUN INVALID metric=tcp-loopback-rt offered_ops_per_sec=100000 reason=Unsustainable achieved_ops_per_sec=36136
+SUMMARY metric=tcp-loopback-rt valid=true points=5 max_throughput_ops_per_sec=10000
+MEMORY peak_bytes=4349952 max=1073741824
+human-readable curve (display only; the machine lines above are the parsed contract):
+     offered/s           min           p99         p99.9        p99.99       p99.999           max
+           500      12.45 µs      49.32 ms      51.31 ms      51.31 ms      51.31 ms      51.31 ms
+          1000      10.52 µs      49.74 ms      50.72 ms      51.71 ms      51.74 ms      51.74 ms
+          2000      12.26 µs      49.35 ms      50.79 ms      51.28 ms      51.28 ms      51.28 ms
+          5000      10.66 µs      49.81 ms      51.15 ms      51.61 ms      52.17 ms      52.17 ms
+         10000      11.15 µs      50.46 ms      51.48 ms      52.33 ms      52.66 ms      52.85 ms

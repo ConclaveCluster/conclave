@@ -206,9 +206,12 @@ matched to framed, no park contamination in the D4/D12 diff), while the *product
 container quota — the inverse tradeoff L3's containerized characterization measures). Disclosed
 evidence: `bench/baselines/log-apply-rt.L2-backoff-disclosed.json` (single D10 box, median-of-3).
 
-## 1d. The L3.C containerized characterization — RESERVED (SPEC §8 D16)
+## 1d. The L3.C containerized characterization — MEASURED (SPEC §8 D16, L3.C-4)
 
-**STUB — not yet measured.** L3.0 records TCP's floor on a dedicated pinned box; the D14 low-ops
+**★ MEASURED — L3.C-4 paid run, 2026-07-16 · 34/34 cells · N=3×M=3 on 3× c7g.xlarge EKS · image digest
+`c0da700` · DISCLOSED, NON-GATING** (the D10 pinned Graviton stays the FROZEN ruler; `just ci` gains no line; no
+committed baseline re-recorded). Results in the **MEASURED RESULTS** block below the pre-registered read-out; all
+four pre-registered signatures resolve. **STUB context (retained):** L3.0 records TCP's floor on a dedicated pinned box; the D14 low-ops
 objective and the D13 spin-vs-park trade both hinge on how a **cloud container's CFS quota** reshapes
 that floor (the throttle delta a dedicated box cannot show — see §1c's disclosed Backoff sweep). L3.C
 (SPEC §8 **D16**, RAISED at L3, run after the L3.1 layer) characterizes the `tcp-loopback-rt` transport
@@ -264,6 +267,37 @@ These land here with the L3.C run; they do NOT gate L3.1b (the D10 pinned rig st
 - **`runc-cpu1-session1pod-backoff` (single-pod) CANNOT answer D13** — the busy-spin pacer sits INSIDE the subject's quota (rule 4), so the pod `nr_throttled` attributes to the pacer, not the idle strategy. Only the TWO-pod backoff cells discriminate. Keep it for the pressure datum; EXCLUDE from D13 conclusions.
 - **The 4 cpu:max ring/log cells carry a 500 000 overlap anchor** so the delta-vs-the-frozen-ruler is computable (their campaign grid otherwise has EMPTY intersection with their committed D10 grids); the cpu=0.5 cells do NOT get it (500k under a 0.5 quota is unsustainable by construction — the M2 defect).
 - The smoke gates ONLY on SUSTAIN + two RC8 physics verdicts (`spin_throttles` positive control; `idle_axis_differential` = backoff throttle-fraction strictly < spin's, window-bracketed); everything latency-shaped is DISCLOSED (rule 6).
+
+**★ MEASURED RESULTS — the D16 differential (34/34; reduced D10 two-stage median-of-medians over N=3×M=3; every figure traced to `deploy/l3c/results/<cell>-nX-rY.floor.log`, headline numbers spot-verified against raw; 9/9 replica agreement on every sustained-rate set). ★**
+
+The matrix is TWO probe families: **25 latency cells** (a p99 curve) + **9 `cadence` cells** (metric `node-cadence-idle` — clock-read cadence + park-ladder, NO latency curve; reducing them as tails would fabricate a p99 — rule 8). The four pre-registered signatures resolve **CONFIRMED / CONFIRMED / CONFIRMED-runc (INCONCLUSIVE-gVisor by construction) / CONFIRMED**.
+
+**THE HEADLINE — three findings:**
+1. **gVisor's overhead is syscall-confined in every MEASURED path.** The two in-process floors (ring, log) show gVisor p99 ≈ **0.79–1.05× runc** — NO penalty on pure compute (the load-bearing control: gVisor is if anything faster, e.g. ring p99 @100k gv 373 ns vs runc 443 ns — median-of-medians; the 434 ns single-file value is NOT the reduction, per the recompute guard `l3c_d16_reduction.rs`). Every gVisor hit lands on the syscall paths: **TCP p99 inflated 16–67×**, cross-pod TCP throughput ceiling cut **5–10×**, clock-read cadence cost inflated **11–24×** (`iterations/s` @cpu=max: runc 3.12M vs gVisor 278k). D11 named the userspace netstack as the target; it is the dominant gVisor cost — larger than the CFS throttle for a syscall-per-op transport.
+2. **A fractional CPU quota converts tail latency into CFS-throttle stalls.** At cpu=0.5 every busy path pins p99 at **~50–89 ms** (the throttle timescale) while `min` stays sub-µs — runc ring p99 is **~178,000× higher at cpu=0.5 than cpu=max with an IDENTICAL `min`** (265 vs 280 ns). The quota does not slow the op; it periodically parks the whole process for a throttle window. Physics, not a defect.
+3. **Under a quota, Backoff bends GENTLY and spin bends HARD — NEITHER breaks (D13/D17).** At cpu=0.5 session2pod, spin's p99 is **45–726× worse than Backoff's** at matched rates — spin burns the slice into a ~48 ms throttle stall while Backoff yields and rides the true ~68 µs processing cost. But spin SUSTAINED (it did not break — it degraded its tail), so this is the STRONGER D17 result: both idle strategies BEND under the quota, spin far harder, neither breaks — the first direct D17 "bend-not-break" measurement. Backoff's `nr_throttled=0` at ~5 % CPU is the D13/D14 case for the Backoff default.
+
+**PRE-REGISTERED SIGNATURE RESOLUTION:**
+- **(a) gVisor deep-park ceiling — CONFIRMED.** `gvisor-cpu05-session2pod-backoff` pins at median **1109** ops/s (9/9 ∈ [1078…1115]; predicted 1072–1109) ≈ 1/park_max; matched runc twin `runc-cpu05-session2pod-backoff` = **40,037** (shallow). **Ceiling ratio 36.1× — the pin is gVisor-DRIVEN, NOT runtime-invariant** (the L3.C-4 headline, now at N=3×M=3, not N=1 smokes); the sentry park-wake path remains the LEADING HYPOTHESIS (unproven) for the mechanism, per the FIND-2-1 retraction. Both ceilings (1109, 40,037) are single-in-flight (concurrency-1) blocking-pacer FIXED POINTS (DEBT-15), matched across arms — so the 36.1× RATIO stands as a fair comparison, but neither ABSOLUTE is node capacity.
+- **(b) idle-axis differential — CONFIRMED.** gVisor session2pod spin ceiling **551** (CPU-bound busy-loop) vs backoff **1109** (deep-park) — spin caps at ~half the backoff ceiling; spin tails 167–224 ms vs backoff 1.2 ms.
+- **(c) deep-park p99 signature — CONFIRMED (runc); INCONCLUSIVE (gVisor, by construction).** The runc backoff twins' p99 FALLS from the anchor toward mid rates by ≲1 ms (`runc-cpu05-session2pod-backoff` 1.06 ms@250 → 67.7 µs@10k; `runc-cpu1` 1.02 ms@500 → 16.3 µs@50k) — the parked loop waits out a ~1 ms park at low rate, stays warm at high rate. The gVisor twins hit their 1109/2281 ceiling before any mid rate, so only the anchor exists.
+- **(d) gVisor userspace-netstack TCP inflation — CONFIRMED (strong).** cpu=max p99 ratio gv/runc **15.8× (tcp@5k), 67× (tcp@10k), 22.7× (tcp-pod2pod@5k)**; even `min` RTT 46 µs vs 10 µs (4.5× — the netstack floor). At cpu=0.5 the tail ratio is masked by the shared ~50 ms throttle (1.1–1.3×) and re-surfaces as a **12–25× throughput-ceiling gap**.
+
+**THE gVISOR/runc DIFFERENTIAL — the NAMED coefficients (cpu=max; DEBT-7):**
+| path | gv/runc p99 ratio | gv/runc throughput-ceiling ratio |
+|---|---|---|
+| ring (in-process control) | 0.79–0.88× | 1× (both 500k) |
+| log (in-process control) | 0.96–1.05× | 1× (both 500k) |
+| tcp (syscall/op) | 15.8× @5k, 67× @10k | 5.2× |
+| tcp-pod2pod (syscall + CNI hop) | 22.7× @5k | 7.6× |
+| clock-read cadence | 11–24× (cycle-cost 320 ns runc vs 3592–15236 ns gVisor) | iterations/s 11–24× |
+
+**INTEGRITY NOTES (rule 5/8):**
+- gVisor's per-thread CPU-time clock is **absent 9/9** in the cadence cells (`cpu_cycle_cost_ns=null`, no `IDENTITY-RESIDUAL` emitted) — the sandbox does not expose it; **kept absent, NOT coerced to 0** (runc emits it 9/9: `closes=true` on spin cpu=max, `closes=false` on backoff = the intended deep-park residual).
+- `runc-cpu1-session1pod-backoff` (single-pod) does NOT answer D13 — the busy pacer sits INSIDE the subject's 1-core quota (RC4), so its ~25–50 ms tails are shared-quota contention, not the node's intrinsic tail. Only the TWO-pod backoff cells discriminate (DEBT-15's exclusion, confirmed in the data).
+- Dispersion is confined to the deep tail (≥p99.9) AT the throughput ceiling (e.g. `runc-cpumax-session2pod-spin`@50k p99.9 spans 168 µs–1.82 ms across 9 runs — reported as a range, not smoothed); p99 is tight everywhere. The median-of-medians absorbs it; no cell required an outlier to be averaged in.
+
+**This is D16's DELIVERABLE (the L3.C containerized characterization):** the differential's coefficients are NAMED (the gVisor-vs-runc table above), the four pre-registered signatures resolve, and the D13/D14/D17 hypotheses (spin-vs-park under quota, safe-defaults, bend-not-break) are measured at N=3×M=3. **DEBT-7 (a DISTINCT obligation — the cadence-differential oracle's two ceilings, `session_liveness_clock_drift.rs`) is RESOLVED by this data:** both the STARVATION (1.8×) and COMPARABILITY (2.5×) ceilings are RATIFIED UNCHANGED — the fastest LEGITIMATE container box, the unquota'd `runc-cpumax` cadence-spin at 320 ns (the §1d differential table above; the quota-safe figure), sits 1.43× above the derived 223 ns false-FAIL line, so the deferred constants SURVIVED contact with the container data (they were never set on the dev box). Guarded forward by a sub-250 ns fast-box CANARY + an executable derivation test. See the DEBT-7 ledger row. NON-GATING — the D10 pinned rig stays the frozen ruler; no committed baseline re-recorded. The **FULL 306-execution `floor.log` dataset** (every cell × N=3 × M=3) is COMMITTED under `deploy/l3c/evidence/d16-floorlogs/` (`.floortxt` rename escapes the `*.log` ignore), so every §1d figure is reproducible from the reduction; the huge per-execution `hostfacts.jsonl` stay ephemeral (gitignored `results/`).
 
 ## 1e. The L3.1a thin-client command LAYER over TCP — gated vs the RECOMPOSED PRIOR (D5)
 

@@ -1,0 +1,18 @@
+awaiting-rendezvous: polling 1 rendezvous file(s) for a bracket-eligible sample of "runc-cpumax-ring-n1-r3" before the measured window opens (timeout 60s)
+observed-rendezvous satisfied after 0 ms (begin_ns=1784175324883533848 restamps=0; /facts/runc-cpumax-ring-n1-r3.jsonl: sampled_at=1784175324867584959 slack_ns=15948889)
+awaiting-rendezvous-end: polling 1 rendezvous file(s) for the gate's after-bracket (the FIRST sample at or after the window closed at 1784175450885900978 ns) to be eligible
+observed-rendezvous satisfied after-end 93 ms (end_ns=1784175450885900978; /facts/runc-cpumax-ring-n1-r3.jsonl: sampled_at=1784175450935756440 slack_ns=49855462)
+RUN VALID metric=inproc-ring-rt offered_ops_per_sec=5000 n=150000 min=285 p99=469 p99_9=664 p99_99=147455 p99_999=2838527 max=3039231
+RUN VALID metric=inproc-ring-rt offered_ops_per_sec=10000 n=300000 min=286 p99=468 p99_9=563 p99_99=698 p99_999=33599 max=68351
+RUN VALID metric=inproc-ring-rt offered_ops_per_sec=50000 n=1500000 min=280 p99=433 p99_9=464 p99_99=180479 p99_999=2838527 max=3133439
+RUN VALID metric=inproc-ring-rt offered_ops_per_sec=100000 n=3000000 min=283 p99=443 p99_9=2517 p99_99=7151 p99_999=44223 max=102015
+RUN VALID metric=inproc-ring-rt offered_ops_per_sec=500000 n=3000000 min=243 p99=410 p99_9=3379 p99_99=2652159 p99_999=3104767 max=3153919
+SUMMARY metric=inproc-ring-rt valid=true points=5 max_throughput_ops_per_sec=500000
+MEMORY peak_bytes=4403200 max=1073741824
+human-readable curve (display only; the machine lines above are the parsed contract):
+     offered/s           min           p99         p99.9        p99.99       p99.999           max
+          5000        285 ns        469 ns        664 ns     147.46 µs       2.84 ms       3.04 ms
+         10000        286 ns        468 ns        563 ns        698 ns      33.60 µs      68.35 µs
+         50000        280 ns        433 ns        464 ns     180.48 µs       2.84 ms       3.13 ms
+        100000        283 ns        443 ns       2.52 µs       7.15 µs      44.22 µs     102.02 µs
+        500000        243 ns        410 ns       3.38 µs       2.65 ms       3.10 ms       3.15 ms

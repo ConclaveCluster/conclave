@@ -64,6 +64,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use conclave_core::idle::IdleStrategy;
+use conclave_core::liveness::CLOCK_REFRESH_CYCLES;
 
 use wire::{
     FRAME_VERSION, REASON_OPEN, TYP_SESSION_EVENT, TYP_SESSION_RESPONSE, add_cmd, command_payload, frame,
@@ -161,7 +162,27 @@ const PINGPONG_ATTEMPTS: u32 = 3;
 /// `COMPARABILITY_NUMER`), whose residual is `skew/(cycle_cost·1024)` — so it false-FAILs whenever
 /// **`cycle_cost < ~223ns`, at ANY `ρ`.** That skew is JITTER-driven, not RTT-driven, so a fast box with a
 /// FAST RTT (i.e. a LOW ρ) is just as exposed. Post-DEBT-6 the operative corner is an absolute cycle-cost
-/// threshold (~1.6× faster per duty cycle than this box's ~363ns), not a ρ band. Tracked as DEBT-7.
+/// threshold (~1.6× faster per duty cycle than this box's ~363ns), not a ρ band.
+///
+/// DEBT-7 RESOLVED at L3.C-4 (D16 container data): the value is ratified UNCHANGED. The false-FAIL line
+/// re-derives from the three constants to **223 ns** (`the_debt7_false_fail_line_derivation_pins_the_canary_margin`),
+/// and the FASTEST legitimate box the D16 campaign measured is `runc` `cpu:max` at **320 ns/cycle** (ENVELOPE
+/// §1d / `d16-floorlogs`, N=3×M=3) — **1.43× above the line** at the worst-admitted corner, and ~3.8× in
+/// practice (the actually-observed residual ≈ +100–260 vs the N/4 = 1000 ceiling). TIGHTENING STARVATION to
+/// 8/5 (1.6×) was REJECTED on SLOW-RTT COVERAGE — the ceiling's SECOND job: a clean pair is skipped once
+/// `4000 · RTT` eats its headroom, so 1.8× admits `RTT ≤ 80 µs` (720 ms cap − ~400 ms paced ⇒ 4000·RTT ≤
+/// 320 ms) but 1.6× admits only `RTT ≤ 60 µs` (640 ms − ~400 ms ⇒ ≤ 240 ms). gVisor's userspace netstack
+/// inflates RTT — MEASURED in §1d (min TCP RTT 46 µs vs runc 10 µs, a 16–67× tail) — so a 60 µs ceiling would
+/// risk a PERMANENT skip in the gVisor container venue, repeating DEBT-5's original sin of calibrating a
+/// constant on ONE box. (NOT rejected on dev-box jitter grounds: FIND-DEBT6-R2-001 RETRACTED that argument — it
+/// rested on a contaminated `T_A ≈ 656 ms` dev-box measurement, ENVELOPE §1f, which "provably fails the D10
+/// bar" and must NOT set a constant.) A runtime fast-box canary
+/// (`CANARY_THRESHOLD_NS`) skips a box measured below the validated envelope rather than trusting a FAIL there.
+/// gVisor IDENTITY: this oracle reads WALL-clock and paces with wall-time ONLY — it never touches the
+/// per-thread CPU clock, so gVisor's 9/9-absent `cpu_cycle_cost_ns` cannot affect it; and gVisor's RTT
+/// inflation (§1d min TCP RTT 46 µs vs 10 µs) pushes each window toward the 80 µs `sustained` cap, so this arm
+/// is EXPECTED to starvation-skip under gVisor — a designed, safe-direction exclusion the deterministic
+/// sibling backstops.
 const STARVATION_WINDOW_NUMER: u32 = 9;
 const STARVATION_WINDOW_DENOM: u32 = 5;
 
@@ -222,9 +243,58 @@ const STARVATION_WINDOW_DENOM: u32 = 5;
 /// pays for it: K = 1.5 leaves only **1.03×** headroom over the 1.45 worst ratio actually observed, so
 /// representative pairs would start being excluded and the oracle would stop asserting. A guard that skips is
 /// worse than a thin-but-safe margin. The bulk of the remaining margin is the STARVATION CEILING's to give,
-/// not this multiple's — tracked as DEBT-7 and deferred to L3.C's container timing data, never guessed here.
+/// not this multiple's. DEBT-7 RESOLVED at L3.C-4 with K UNCHANGED — and the resolution DELIBERATELY does not
+/// touch K: the D16 container cells never ran THIS oracle (a synchronous BusySpin ping-pong is not a matrix
+/// cell), so K's basis stays the existing 38-sample dev-box measurement of `(T_A − T_B)/expected`. The
+/// container campaign resolved the STARVATION corner (the cycle-cost envelope, `STARVATION_WINDOW_NUMER`),
+/// which is ORTHOGONAL to K's A/B-skew ratio — borrowing container authority for K would be unfounded. See
+/// `the_debt7_false_fail_line_derivation_pins_the_canary_margin`.
 const COMPARABILITY_NUMER: u32 = 5;
 const COMPARABILITY_DENOM: u32 = 2;
+
+/// DEBT-7 RESOLVED (L3.C-4, by MEASUREMENT — not a constant change). The three guard constants above
+/// (`STARVATION_WINDOW_*`, `COMPARABILITY_*`, and the `N/4` = `DIFFERENTIAL_CLOCK_READ_CEILING` residual
+/// ceiling) jointly imply a per-duty-cycle FALSE-FAIL LINE: the `cycle_cost` below which the WORST pair the
+/// admission guard admits drives a CORRECT node's cadence residual to the `N/4` ceiling. That line is
+/// **223 ns** (re-derived from the constants by `the_debt7_false_fail_line_derivation_pins_the_canary_margin`
+/// so it can never drift out from under this margin analysis). DEBT-7 asked whether a real (faster) box could
+/// sit below it: the D16 container campaign's FASTEST legitimate box is `runc` `cpu:max`, measured at
+/// **320 ns/cycle** (ENVELOPE §1d / `d16-floorlogs`, N=3×M=3) — **1.43× above the 223 ns line** — so the
+/// deferral resolves with the constants UNCHANGED. Two mechanisms make the resolution durable rather than a
+/// note: the derivation test (rule 7 — any future edit to the three constants re-derives the line and
+/// re-checks the ordering below), and a runtime FAST-BOX CANARY that skips this arm on a box measured below
+/// the validated envelope rather than trusting a FAIL there.
+///
+/// `CANARY_THRESHOLD_NS` (250) sits ABOVE the 223 ns line (a 27 ns guard band) and BELOW the 320 ns fastest
+/// measured box, so it fires only on a box faster than anything the campaign observed. A fired canary is a
+/// fail-safe SKIP: the always-on deterministic sibling
+/// `liveness_stale_anchor::a_command_cycle_reads_no_clock_and_the_clock_cadence_stays_bounded` still binds
+/// the per-command-read invariant on EVERY run regardless.
+const CANARY_THRESHOLD_NS: u64 = 250;
+
+/// The fastest legitimate per-duty-cycle cost the D16 container campaign measured — `runc` `cpu:max`, N=3×M=3
+/// (ENVELOPE §1d / `d16-floorlogs`). 320 ns is 1.43× above the 223 ns false-FAIL line and above
+/// `CANARY_THRESHOLD_NS`, so no legitimate box the campaign characterised trips the canary; the derivation
+/// test pins `320 > 250 > 223` so a future constant change cannot silently invert that ordering.
+const MEASURED_FASTEST_LEGITIMATE_CYCLE_COST_NS: u64 = 320;
+
+/// Ordering (iii) of the DEBT-7 margin, as a COMPILE-TIME assertion (the file's `const _: () = assert!` idiom):
+/// the fastest legitimate box measured must stay above the canary, so the canary excludes only the
+/// sub-envelope regime. A pure-constant relationship, so it is checked at build time — any edit that inverts
+/// it fails to COMPILE, stronger than a runtime check. Orderings (i) line ≈ 223 ns and (ii) canary > line
+/// (both against the RUN-DERIVED line) live in `the_debt7_false_fail_line_derivation_pins_the_canary_margin`.
+const _: () = assert!(
+    MEASURED_FASTEST_LEGITIMATE_CYCLE_COST_NS > CANARY_THRESHOLD_NS,
+    "DEBT-7 ENVELOPE INVERTED: the fastest measured legitimate box is not above CANARY_THRESHOLD_NS — the \
+     canary would skip a box the D16 campaign proved legitimate. Re-derive the canary against the envelope."
+);
+
+/// The COMMAND-FREE settle over which the fast-box canary measures this box's idle duty-cycle cost. Long
+/// enough to log a stable cadence-read count on the boxes the envelope covers (~269 reads at the dev box's
+/// ~363 ns/cycle; ~305 at the 320 ns fastest-legit box; a gVisor cpu05 box at ~15 µs/cycle logs only ~6, and
+/// slower boxes may log 0 — handled by the zero-reads guard, never a skip). ~100 ms is a non-cost against the
+/// arm's multi-window run, and under `NO_TIMEOUT` the node cannot idle-timeout during it.
+const CANARY_CALIBRATION: Duration = Duration::from_millis(100);
 
 /// Read one complete frame from a raw stream, or `None` on EOF/timeout/error.
 fn read_frame(stream: &mut TcpStream) -> Option<(u8, u8, Vec<u8>)> {
@@ -365,6 +435,31 @@ fn pace(dur: Duration) {
     while Instant::now() < deadline {
         std::hint::spin_loop();
     }
+}
+
+/// This box's idle duty-cycle cost (ns), inferred from a COMMAND-FREE cadence-read settle: the node idles on
+/// BusySpin firing the cadence once per [`CLOCK_REFRESH_CYCLES`], so `calibration / (idle_reads ·
+/// CLOCK_REFRESH_CYCLES)` is the per-duty-cycle nanoseconds — the SAME idle-spin cost the DEBT-7 false-FAIL
+/// residual is denominated in (the residual accrues during the A/B skew, which is idle-spin wall-time).
+///
+/// `None` when `idle_reads == 0`: a box too slow to log even one cadence read in the settle has an UNBOUNDED
+/// (immeasurably large) cost, which must NEVER become a fast-box skip — slow is SAFE on the differential (the
+/// starvation ceiling is slowness's guard, and a slow box moves the residual AWAY from the ceiling). It is
+/// also the only guard against a divide-by-zero.
+///
+/// DEFECT-BLIND — the point of the (B) command-free form (DEBT-7): a per-COMMAND clock-read defect adds reads
+/// only while a command is in flight, so it cannot inflate this command-free settle. The canary therefore
+/// keeps the `admit_pair` timing-only discipline — a defective node cannot deflate its own cost below the
+/// threshold and self-skip, so **the ping-pong still FAILS a per-command defect** (proven by
+/// `a_per_command_read_defect_neither_trips_the_canary_nor_escapes_the_strict_differential`).
+///
+/// RESIDUE (honest scope): this is blind to a per-CYCLE (unconditional, every-duty-cycle) clock read — that
+/// class inflates the IDLE reads too and WOULD deflate this apparent cost toward a false skip. It is not a
+/// hole: the deterministic sibling `a_command_cycle_reads_no_clock_and_the_clock_cadence_stays_bounded` asserts
+/// the per-cycle cadence bound (`reads ≤ CYCLES/256`) on EVERY run, so a per-cycle read is caught there
+/// regardless of this arm.
+fn idle_cycle_cost_ns(idle_reads: u64, calibration: Duration) -> Option<u64> {
+    (idle_reads > 0).then(|| calibration.as_nanos() as u64 / (idle_reads * CLOCK_REFRESH_CYCLES))
 }
 
 /// Run ONE paced synchronous `BusySpin` ping-pong window of `commands` commands, each `gap` apart, over
@@ -660,6 +755,120 @@ fn the_admission_guard_rejects_the_debt6_asymmetric_pair() {
     );
 }
 
+/// PROVES (DEBT-7 closure, rule 7 — the ratification made durable) that the three admission-guard constants
+/// and the residual ceiling still imply the ~223 ns false-FAIL line the fast-box canary's 250 ns threshold was
+/// chosen to clear, and that the canary sits BETWEEN that line and the fastest legitimate box the D16 campaign
+/// measured. Deterministic — no node, socket, thread, or clock. It RE-DERIVES the line FROM the constants, so
+/// any future edit to `STARVATION_WINDOW_*`, `COMPARABILITY_*`, `DIFFERENTIAL_CLOCK_READ_CEILING`, or the two
+/// canary constants auto-re-checks the ordering `320 > 250 > 223`: the constants can never drift out from
+/// under their own margin analysis (the DEBT-5/DEBT-6 failure mode, one level up).
+///
+/// THE DERIVATION: the worst pair the guard admits sits at `T_A = cap = paced × STARVATION`, with `T_B` at the
+/// crossover of the two admission constraints (`T_A ≤ cap` and `skew ≤ K × expected`, `K = COMPARABILITY`), so
+/// the worst admitted skew is `cap − (cap + paced·K)/(1+K)`. A CORRECT node's cadence residual over that skew
+/// is `skew / (cycle_cost · CLOCK_REFRESH_CYCLES)` (design §5), which reaches the `N/4` ceiling exactly when
+/// `cycle_cost = skew / (CLOCK_REFRESH_CYCLES · N/4)` — the false-FAIL line. `CLOCK_REFRESH_CYCLES` is IMPORTED
+/// from `conclave_core::liveness` (never duplicated — liveness.rs pins that the two must not diverge).
+#[test]
+fn the_debt7_false_fail_line_derivation_pins_the_canary_margin() {
+    // `paced` — the intended paced wall-time BOTH windows share, from which `cap` is built (mirrors the
+    // ping-pong arm's `intended = PACING_GAP × PINGPONG_COMMANDS`, `starvation_ceiling = intended × 9/5`).
+    let paced_ns = PACING_GAP.as_nanos() as u64 * PINGPONG_COMMANDS;
+    let cap_ns = paced_ns * STARVATION_WINDOW_NUMER as u64 / STARVATION_WINDOW_DENOM as u64;
+
+    // The worst admitted skew, integer-exact: `cap − (cap + paced·K)/(1+K)`, `K = NUMER/DENOM`, so the
+    // crossover `T_B = (cap·DENOM + paced·NUMER)/(DENOM + NUMER)` (where `T_A ≤ cap` meets `skew ≤ K·expected`).
+    let k_numer = COMPARABILITY_NUMER as u64;
+    let k_denom = COMPARABILITY_DENOM as u64;
+    let crossover_t_b_ns = (cap_ns * k_denom + paced_ns * k_numer) / (k_denom + k_numer);
+    let worst_skew_ns = cap_ns - crossover_t_b_ns;
+
+    // The false-FAIL line: the cycle_cost at which that worst skew's residual reaches the N/4 ceiling.
+    // `black_box` keeps it a RUNTIME value — the whole derivation is a chain of `let`s over `const` inputs, so
+    // without this barrier the compiler could const-fold the line and clippy would flag assertions (i)/(ii) as
+    // `assertions_on_constants` (an assert on a compile-time-known value). This is deliberately a RUNTIME
+    // re-derivation that fails with the diagnostic below on any constant drift (the pure-constant ordering
+    // (iii) is the `const _: () = assert!` up by the constants).
+    let residual_ceiling = DIFFERENTIAL_CLOCK_READ_CEILING; // N/4 = 1000, the guard's own ceiling.
+    let false_fail_line_ns = std::hint::black_box(worst_skew_ns / (CLOCK_REFRESH_CYCLES * residual_ceiling));
+
+    // (i) The line pins to the guard's own math at ~223 ns (±a few ns of integer rounding).
+    assert!(
+        (220..=226).contains(&false_fail_line_ns),
+        "DEBT-7 DERIVATION DRIFT: the false-FAIL line re-derived from the admission constants is \
+         {false_fail_line_ns} ns, not ~223 ns. worst_skew = cap − (cap + paced·K)/(1+K) = {worst_skew_ns} ns \
+         (cap {cap_ns}, paced {paced_ns}, K = {COMPARABILITY_NUMER}/{COMPARABILITY_DENOM}); line = worst_skew \
+         / (CLOCK_REFRESH_CYCLES {CLOCK_REFRESH_CYCLES} × N/4 {residual_ceiling}). A constant moved and the \
+         canary's margin analysis must be redone — do NOT just widen this range."
+    );
+
+    // (ii) The canary threshold clears the line — it must SKIP before a correct node can false-FAIL.
+    assert!(
+        CANARY_THRESHOLD_NS > false_fail_line_ns,
+        "DEBT-7 CANARY UNDERCUT: CANARY_THRESHOLD_NS ({CANARY_THRESHOLD_NS}) is not above the \
+         {false_fail_line_ns} ns false-FAIL line — a box between them would false-FAIL a CORRECT node instead \
+         of skipping. Raise the canary above the re-derived line."
+    );
+
+    // (iii) — the fastest legitimate box measured stays above the canary — is the COMPILE-TIME
+    // `const _: () = assert!(MEASURED_FASTEST_LEGITIMATE_CYCLE_COST_NS > CANARY_THRESHOLD_NS)` next to the
+    // constants (a pure-constant ordering, so it fails to BUILD rather than at test time).
+}
+
+/// PROVES (DEBT-7 (B), the `:827-832` invariant made EXECUTABLE — "a skip can never hide a per-command clock
+/// read") that the fast-box canary does NOT let a per-command clock-read defect self-skip the ping-pong. Both
+/// halves of the preserved invariant, in one deterministic test (no node, socket, thread, or clock — it drives
+/// the SAME `idle_cycle_cost_ns` the arm uses and the SAME `differential < ceiling` the arm asserts, on the
+/// defect's arithmetic effect the differential docstring pins: `+N` reads to window A, `+N/2` to window B):
+///
+///   (i)  the canary is DEFECT-BLIND — its cost comes from the COMMAND-FREE settle, so the defect adds ZERO to
+///        the canary's input and a legitimate box (even the 320 ns fastest-legit corner) stays above the
+///        threshold ⇒ NO skip;
+///   (ii) the SAME defect still crosses the `N/4` ceiling in the window differential ⇒ the strict assertion
+///        FAILS it.
+///
+/// This is precisely the invariant a WINDOW-reads cost (form (A)) would have silently broken: the defect's
+/// per-command reads deflate a window-reads cost below the threshold and self-skip — hiding the defect the
+/// timing-only design exists to catch.
+#[test]
+fn a_per_command_read_defect_neither_trips_the_canary_nor_escapes_the_strict_differential() {
+    // (i) THE CANARY DOES NOT SKIP A LEGITIMATE BOX — and cannot be deflated by a defect. The calibration is
+    //     COMMAND-FREE, so a per-command defect contributes NONE of these reads: the canary's input is the same
+    //     for a correct and a defective run. Take the tightest legitimate box the envelope covers (320 ns).
+    let legit_idle_reads =
+        CANARY_CALIBRATION.as_nanos() as u64 / (MEASURED_FASTEST_LEGITIMATE_CYCLE_COST_NS * CLOCK_REFRESH_CYCLES);
+    let cost = idle_cycle_cost_ns(legit_idle_reads, CANARY_CALIBRATION)
+        .expect("a legitimate box logs a non-zero cadence-read count over the settle");
+    assert!(
+        cost >= CANARY_THRESHOLD_NS,
+        "DEBT-7 CANARY REGRESSION: the fastest LEGITIMATE box \
+         ({MEASURED_FASTEST_LEGITIMATE_CYCLE_COST_NS} ns) computes a canary cost of {cost} ns < \
+         CANARY_THRESHOLD_NS ({CANARY_THRESHOLD_NS}) — the canary would skip a legitimate box. Because the \
+         calibration is command-free this holds for a DEFECTIVE run on that box too, so the defect must be \
+         FAILED by the differential below, never skipped."
+    );
+
+    // (ii) THE SAME DEFECT STILL FAILS THE STRICT DIFFERENTIAL. A correct node's cadence reads ~cancel (a small
+    //      residual well under the ceiling); a per-command read adds N to window A and N/2 to window B, so
+    //      `reads_A − reads_B` gains +N/2 and reaches the N/4 ceiling.
+    let correct_residual: i64 = 200; // representative of the observed +100..260 clean dev-box residual
+    assert!(
+        correct_residual < DIFFERENTIAL_CLOCK_READ_CEILING as i64,
+        "premise: a CORRECT node's residual ({correct_residual}) is under the N/4 = {} ceiling ⇒ it PASSES",
+        DIFFERENTIAL_CLOCK_READ_CEILING
+    );
+    let defect_extra = PINGPONG_COMMANDS as i64 - PINGPONG_COMMANDS_B as i64; // +N − (+N/2) = +N/2
+    let defective_differential = correct_residual + defect_extra;
+    assert!(
+        defective_differential >= DIFFERENTIAL_CLOCK_READ_CEILING as i64,
+        "DEBT-7 INVARIANT BROKEN: a per-command clock-read defect adds +N/2 = {defect_extra} to the \
+         differential (⇒ {defective_differential}), which must reach the N/4 = {} ceiling and FAIL. The strict \
+         assertion must catch the defect the canary (correctly, being command-free) does not skip — this is \
+         the `:827-832` invariant that form (A) would have broken.",
+        DIFFERENTIAL_CLOCK_READ_CEILING
+    );
+}
+
 /// PROVES (SPEC §6 / L3.1b design §11, the MEASURED-regime drift oracle — no per-command clock read on the
 /// path the reused `session-tcp-rt` baseline was recorded in): a SYNCHRONOUS ping-pong under `BusySpin` with
 /// a ~100µs inter-command idle gap (the 10k open-loop rate) reads the injected real clock a number of times
@@ -754,6 +963,40 @@ fn the_measured_ping_pong_regime_incurs_no_per_command_clock_read() {
         "the node must actually READ the injected clock (seed at construction + duty-loop cadence) — a zero \
          count means the clock/liveness duty is not wired"
     );
+
+    // ── FAST-BOX CANARY (DEBT-7): measure THIS box's idle duty-cycle cost from a COMMAND-FREE settle before
+    //    any command window. The node idles on BusySpin with no ingress, so every read it accrues here is PURE
+    //    cadence (no command in flight ⇒ a per-command clock-read defect cannot inflate it — the (B) form's
+    //    defect-blindness). If the box is faster than the DEBT-7 validated envelope (< CANARY_THRESHOLD_NS,
+    //    approaching the re-derived 223 ns false-FAIL line), SKIP rather than trust a FAIL: the deterministic
+    //    sibling still binds the per-command-read invariant every run. A zero-reads box (too slow to log a
+    //    cadence read in the settle) has an unbounded cost ⇒ `idle_cycle_cost_ns` returns `None` ⇒ NO skip
+    //    (slow is safe — the starvation ceiling is its guard).
+    let reads_before_settle = clock.read_count();
+    pace(CANARY_CALIBRATION);
+    let idle_reads = clock.read_count().saturating_sub(reads_before_settle);
+    let idle_cost = idle_cycle_cost_ns(idle_reads, CANARY_CALIBRATION);
+    // DISCLOSE the measured box speed EVERY run (proceed or skip) — the D3 ethos: the fast-box decision names
+    // its source. `None` = a zero-reads (too-slow) box ⇒ unbounded cost ⇒ no skip.
+    eprintln!(
+        "session_liveness_clock_drift: FAST-BOX CANARY calibration — idle duty-cycle cost {idle_cost:?} \
+         ({idle_reads} cadence reads over the {CANARY_CALIBRATION:?} command-free settle; threshold \
+         {CANARY_THRESHOLD_NS} ns, DEBT-7 false-FAIL line 223 ns).",
+    );
+    // `.filter` keeps the zero-reads `None` (⇒ no skip) AND the above-threshold case out, so `Some` binds ONLY
+    // a genuinely fast box — one `if`, no divide-by-zero, the cost still in hand for the skip disclosure.
+    if let Some(idle_cost_ns) = idle_cost.filter(|&c| c < CANARY_THRESHOLD_NS) {
+        eprintln!(
+            "session_liveness_clock_drift: FAST-BOX CANARY skip — this box's idle duty-cycle cost \
+             {idle_cost_ns} ns ({idle_reads} cadence reads over the {CANARY_CALIBRATION:?} command-free \
+             settle) is below the DEBT-7 validated envelope (false-FAIL line 223 ns; fastest measured \
+             legitimate box {MEASURED_FASTEST_LEGITIMATE_CYCLE_COST_NS} ns, ENVELOPE §1d) — re-derive the \
+             ceilings before trusting a FAIL here. The per-command-read invariant is still proven this run by \
+             the deterministic sibling \
+             liveness_stale_anchor::a_command_cycle_reads_no_clock_and_the_clock_cadence_stays_bounded."
+        );
+        return;
+    }
 
     // The intended PACED wall-duration BOTH windows share: window A is `PINGPONG_COMMANDS` commands one
     // `PACING_GAP` apart; window B is `PINGPONG_COMMANDS_B` (= N/2) commands at DOUBLE the gap — so both pace
