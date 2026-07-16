@@ -82,6 +82,10 @@ ci: test
     cargo run --quiet -p conclave-bench --bin drift-gate -- \
         --candidate bench/baselines/tcp-loopback-rt.json
     cargo run --quiet -p conclave-bench --bin drift-gate -- \
+        --candidate bench/baselines/tcp-crossnode-rt.json
+    cargo run --quiet -p conclave-bench --bin drift-gate -- \
+        --candidate bench/baselines/tcp-crossaz-rt.json
+    cargo run --quiet -p conclave-bench --bin drift-gate -- \
         --prior-layer bench/baselines/inproc-ring-rt.json \
         --candidate bench/baselines/framed-ring-rt.json
     cargo run --quiet -p conclave-bench --bin drift-gate -- \

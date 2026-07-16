@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "metric": "tcp-crossnode-rt",
+  "unit": "ns",
+  "valid": true,
+  "provenance": {
+    "harness": "conclave-bench floor open-loop CO-corrected probe",
+    "environment": "c7g.xlarge/AL2023 A[6.1.176-221.360.amzn2023.aarch64]/B[6.1.176-221.360.amzn2023.aarch64]/taskset2,3 arm=same-az placement=cpg:conclave-pair-cpg-conclave-l4pair-1784241109-98569 A=us-east-1d B=us-east-1d / linux aarch64 / p99_9-spread[1000:65215-71871 3000:66367-69311 6000:65599-70975 10000:70463-86911] / p99_9-spread[1000:62335-78527 3000:59103-88319 6000:61055-81407 10000:63039-152191]",
+    "run": "median-of-7 / median-of-3 / l4-tcp-crossnode-rt-p1-r1"
+  },
+  "max_throughput_ops_per_sec": 10000,
+  "curve": [
+    {
+      "offered_ops_per_sec": 1000,
+      "n": 50000,
+      "min": 38208,
+      "p99": 48927,
+      "p99_9": 70335,
+      "p99_99": 123583,
+      "p99_999": 676863,
+      "max": 676863
+    },
+    {
+      "offered_ops_per_sec": 3000,
+      "n": 90000,
+      "min": 33888,
+      "p99": 50047,
+      "p99_9": 72639,
+      "p99_99": 132735,
+      "p99_999": 265215,
+      "max": 265215
+    },
+    {
+      "offered_ops_per_sec": 6000,
+      "n": 180000,
+      "min": 35296,
+      "p99": 47871,
+      "p99_9": 68415,
+      "p99_99": 134399,
+      "p99_999": 292351,
+      "max": 396031
+    },
+    {
+      "offered_ops_per_sec": 10000,
+      "n": 200000,
+      "min": 35936,
+      "p99": 53375,
+      "p99_9": 85823,
+      "p99_99": 1695743,
+      "p99_999": 1979391,
+      "max": 1987583
+    }
+  ]
+}

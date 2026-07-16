@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "metric": "tcp-crossaz-rt",
+  "unit": "ns",
+  "valid": true,
+  "provenance": {
+    "harness": "conclave-bench floor open-loop CO-corrected probe",
+    "environment": "c7g.xlarge/AL2023 A[6.1.176-221.360.amzn2023.aarch64]/B[6.1.176-221.360.amzn2023.aarch64]/taskset2,3 arm=cross-az placement=az:us-east-1a+us-east-1b A=us-east-1a B=us-east-1b / linux aarch64 / p99_9-spread[500:318975-328959 1000:315135-319743 2000:315903-323327] / p99_9-spread[500:326399-788479 1000:318719-777727]",
+    "run": "median-of-7 / median-of-3 / l4-tcp-crossaz-rt-p1-r1"
+  },
+  "max_throughput_ops_per_sec": 1000,
+  "curve": [
+    {
+      "offered_ops_per_sec": 500,
+      "n": 50000,
+      "min": 401152,
+      "p99": 417279,
+      "p99_9": 432895,
+      "p99_99": 453887,
+      "p99_999": 503295,
+      "max": 503295
+    },
+    {
+      "offered_ops_per_sec": 1000,
+      "n": 50000,
+      "min": 389376,
+      "p99": 410879,
+      "p99_9": 427263,
+      "p99_99": 836095,
+      "p99_999": 1509375,
+      "max": 1509375
+    }
+  ]
+}

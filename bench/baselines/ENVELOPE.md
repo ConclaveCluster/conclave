@@ -101,6 +101,36 @@ floor needed no recalibration). Session-1 cross-session evidence: `bench/baselin
 The extreme tails (p99.99+) are DISCLOSED, not gated — noisier across sessions (10k p99.99 14.2 → 26.4 µs;
 a lone 148 µs 10k max in session-2) exactly as expected for a kernel socket (headline H2).
 
+**Cross-node TCP RTT — the FIRST real cross-node measurement** (L4.0; **D18** inter-node TCP + **D19** the
+box→pair venue; two bare `c7g.xlarge`, N=7 **pairs** × M=3 two-stage median-of-medians; the venue
+authenticated PHYSICALLY via IMDS instance-id/AZ, same-instance ⇒ REFUSE = the positive control). A
+single-in-flight ping-pong, so the throughput ceiling is `1/min-RTT` (~28k rt/s same-AZ, ~2850 cross-AZ).
+
+`tcp-crossnode-rt` — the **GATING** floor (same-AZ **cluster placement group**, the tightest network ruler):
+
+| offered rt/s | min | p99 | p99.9 | p99.99 | p99.999 |
+|---|---|---|---|---|---|
+| 1,000 | 38 µs | 49 µs | 70 µs | 124 µs | 677 µs |
+| 3,000 | 34 µs | 50 µs | 73 µs | 133 µs | 265 µs |
+| 6,000 | 35 µs | 48 µs | 68 µs | 134 µs | 292 µs |
+| 10,000 | 36 µs | 53 µs | 86 µs | 1.70 ms | 1.98 ms |
+
+`tcp-crossaz-rt` — the **DISCLOSED** arm (cross-AZ `us-east-1a`/`1b`, no CPG; the D7/L6 correlated-failure cost):
+
+| offered rt/s | min | p99 | p99.9 | p99.99 | p99.999 |
+|---|---|---|---|---|---|
+| 500 | 401 µs | 417 µs | 433 µs | 454 µs | 503 µs |
+| 1,000 | 389 µs | 411 µs | 427 µs | 836 µs | 1.51 ms |
+
+Same-AZ min RTT ~35 µs (the CPG cross-node speed-of-light); the gated p99/p99.9 are FLAT (~48–53 / ~68–86 µs)
+across the sustained band — no saturation contamination (the 20k-rt/s **knee** at ~70% of ceiling was DROPPED
+per D10 v1.5, and the cross-AZ 2000 point likewise). Cross-AZ is ~11× same-AZ, physical-distance-dominated and
+so nearly flat (queueing is invisible against a 400 µs base). The disclosed p99.99+ ms-excursions
+(same-AZ 10k 1.70 ms, cross-AZ 1k 1.51 ms) are headline **H2** — no sub-ms p99.999 through kernel sockets.
+Both are **NoBaseline PEER floors** in `just ci` — the real D4 drift verdict belongs to the L4.1 replication
+LAYER (the L3.0 precedent). Provenance (both boxes' IMDS identity, placement, the announced-vs-ground-truth AZ
+cross-check, ENA moderation) is embedded per box in the baseline `BOX-SPREAD` / `env-note` lines.
+
 ## 1b. The L1 framing layer — first PRODUCT code, first REAL drift verdict (D4 + D12)
 
 **Framed round-trip through the commit-latch ring** (`framed-ring-rt`, the Aeron-lineage
@@ -502,11 +532,11 @@ T_client   client↔leader transport, one round trip     floor: **tcp-loopback-r
                                                           log-apply-rt ⊕ tcp-loopback-rt — the gate is BUILT (compose_prior; §1e))
 S_sw       leader software: decode → append → apply →  floor proxy: 2× inproc-ring-rt ROUND TRIPS (≈4 ring crossings —
            respond enqueue                              deliberately generous until L1/L2 measure the real path)
-R_repl     replication majority: one cross-node RTT +  floor: **TBM-L4** — no committed cross-node floor exists;
-           follower software (≈ S_sw, folded into the   a TWO-BOX RTT floor probe is REQUIRED before L4 can be gated
-           TBM term until L4 measures the whole leg;
-           the leader's own fsync runs in parallel
-           with the send)
+R_repl     replication majority: one cross-node RTT +  floor: **tcp-crossnode-rt (L4.0, MEASURED, D19 gating same-AZ CPG)**
+           follower software (≈ S_sw, folded into the   p99.9 ≈ 68–86 µs / p99 ≈ 48–53 µs / min ≈ 35 µs (2× the raw RTT,
+           TBM term until L4 measures the whole leg;     since a commit is one ack round trip); the DISCLOSED cross-AZ
+           the leader's own fsync runs in parallel       arm **tcp-crossaz-rt** p99.9 ≈ 427–433 µs (physical inter-AZ
+           with the send)                                distance; ~11× the same-AZ floor — the D7/L6 correlated-failure cost)
 F_dur      durability barrier before ack — D7 fork:    floor: fdatasync-page-write (Branch A only)
            Branch A = fsync-before-ack (+1 barrier,
            the follower's, in series after the RTT)
@@ -517,10 +547,13 @@ F_dur      durability barrier before ack — D7 fork:    floor: fdatasync-page-w
 Back-of-envelope rule: composed floor(percentile) ≈ Σ segment floors(percentile)
 — an engineering ceiling, typically conservative for stages shaped like these
 (not a theorem: quantiles are not subadditive in general). `RTT_x` = the
-R_repl leg's TBM term (the cross-node round trip, follower software folded in
-until L4 measures the whole leg), **deliberately left symbolic** until L4's
-two-box probe commits it (D3: we do not guess). *Context only, not citable by any gate: public same-AZ VPC round
-trips are typically O(100 µs); the committed value may differ.*
+R_repl leg's cross-node round trip — **MEASURED at L4.0** (was symbolic; D3 held — we did
+not guess): the committed **`tcp-crossnode-rt`** gating floor (same-AZ CPG, N=7 pairs × M=3,
+D19) is **min ≈ 35 µs / p99 ≈ 48–53 µs / p99.9 ≈ 68–86 µs** across a 1k–10k rt/s sustained
+band (single-in-flight ceiling ~28k rt/s = 1/min-RTT), well UNDER the public "O(100 µs)"
+folklore. The DISCLOSED **`tcp-crossaz-rt`** arm is min ≈ 390–400 µs / p99.9 ≈ 427–433 µs
+(flat, physical-distance-dominated; ceiling ~2850 rt/s). RTT_x below therefore takes the
+same-AZ value for a co-located quorum and the cross-AZ value for a failure-independent one.
 
 ## 3. The projection (composed floor + the ×3 envelope ceiling)
 
@@ -546,17 +579,25 @@ pair (a per-connection proxy, not a NIC/pps limit) · **fdatasync 100 barriers/s
   — and caps un-batched commits at **100/s** ⇒ under Branch A, **group commit
   is mandatory** (b commands/barrier ⇒ ~100·b cmds/s; ack latency still ≥ one
   barrier). The p99.9 fork vs Branch B is **~100× on the composed same-host
-  floor, ~13× granting an O(100 µs) RTT_x — L4's probe decides the true
-  ratio.** Branch B keeps the ack path at tens of µs + RTT_x but makes
+  floor**, and **L4.0's probe now DECIDES the true cross-node ratio**: with the
+  MEASURED `RTT_x` (same-AZ p99.9 ≈ 68–86 µs, cross-AZ ≈ 427–433 µs), Branch B's
+  composed ack p99.9 is ≈ 90–110 µs (co-located quorum) or ≈ 440–470 µs (cross-AZ),
+  so the Branch-A-vs-B fork is **≈ 14–16× same-AZ / ≈ 4× cross-AZ** (Branch A's
+  ~1.5 ms fsync barrier vs Branch B's tens-of-µs + RTT_x). Branch B keeps the ack path at tens of µs + RTT_x but makes
   durability = replication (a real safety decision for D7, informed by the D10
   escalation paths: c7gd instance-store / c7g.metal).
 - **H2 — p99.999 through kernel sockets is millisecond-scale.** The committed
   loopback floor already shows a 4.03 ms excursion at p99.999 (10k rt/s), and
   kernel-bypass is banned (D11). **No layer may promise a sub-ms p99.999**;
   consistent with SPEC §11 (never "fastest in the world").
-- **H3 — cross-node RTT is the largest unmeasured term.** Every Branch B cell
-  is dominated by `RTT_x`. The **two-box RTT floor probe is a hard prerequisite
-  for gating L4** — same-host floors cannot gate a cross-host layer.
+- **H3 — cross-node RTT: RESOLVED at L4.0 (was "the largest unmeasured term").**
+  The two-box RTT floor probe — the hard prerequisite for gating L4 — is
+  **MEASURED and committed**: `tcp-crossnode-rt` (gating, same-AZ CPG) p99.9 ≈
+  68–86 µs and `tcp-crossaz-rt` (disclosed) p99.9 ≈ 427–433 µs, each a two-stage
+  N=7-pairs × M=3 median-of-medians on a physically IMDS-authenticated venue
+  (D18 TCP + D19 box→pair). Every Branch B cell is still dominated by `RTT_x`,
+  but `RTT_x` is now a number, not a hole. The L4.1 replication LAYER is diffed
+  D4 vs `tcp-crossnode-rt` (the real drift verdict for the replication leg).
 - **H4 — the durability extreme tail is unknown.** p99.99+ at n=5,000 is the
   max sample; longer-n recording required before Branch A p99.99 claims.
 
