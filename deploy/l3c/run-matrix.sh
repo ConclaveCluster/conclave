@@ -762,23 +762,26 @@ require_preflight() {
     done < <(jq -c '.cells[]' "$MATRIX")
 
     # ★ CEILING-PREFLIGHT TOOTH (bucket 2, rule 7 — the M4 MIRROR) ★ — RATES ARE BOUND TO A MEASURED CEILING.
-    # The smoke measured each quota'd class's SUSTAINABLE throughput C (its (runtime,probe,geometry,quota)
-    # ceiling — e.g. gVisor cpu=0.5 tcp topped at 3947 ops/s, session-spin at 558). A ratified per-cell grid
-    # whose LOWEST anchor sits above ½C is a grid the class cannot sustain: every offered rate goes RUN
-    # INVALID, the curve is EMPTY, and the cell measures NOTHING (the M2 defect this bucket exists to kill).
-    # REFUSE unless `2 × min(rates) ≤ C`, integer-exact (the M4 form). Classes the smoke recorded NO ceiling
-    # for — cpu:max (unquota'd, no class here) and backoff-session (it sustained through 50000) — are SKIPPED,
-    # exactly like M4's `none`.
-    local cpu rates min ceiling qclass
+    # The smoke measured each quota'd class's SUSTAINABLE throughput C (its (runtime,probe,geometry,quota,idle)
+    # ceiling — e.g. gVisor cpu=0.5 tcp topped at 3947 ops/s, session-spin at 558, session-backoff at ~1071).
+    # A ratified per-cell grid whose LOWEST anchor sits above ½C is a grid the class cannot sustain: every
+    # offered rate goes RUN INVALID, the curve is EMPTY, and the cell measures NOTHING (the M2 defect this
+    # bucket exists to kill). REFUSE unless `2 × min(rates) ≤ C`, integer-exact (the M4 form).
+    # ★ THE KEY CARRIES THE IDLE AXIS (design § THE gVISOR DEEP-PARK CEILING, fix 1) ★ — spin and backoff get SEPARATE ceilings.
+    # Without it, the SPIN cell's CPU-bound ceiling (session-spin ~558) lumped onto the BACKOFF cell, which
+    # PARKS and has a different (deep-park ~1071) ceiling — a false refusal. Classes the smoke recorded NO
+    # ceiling for — cpu:max (unquota'd, no class here) and cadence (sweeps no rate) — are SKIPPED, like M4's `none`.
+    local cpu rates min ceiling qclass idle
     while IFS= read -r cell_json; do
         cpu=$(field "$cell_json" cpu)
         [ "$cpu" = "max" ] && continue # unquota'd — no ceiling class, and 500k is its D10-ruler overlap
         runtime=$(field "$cell_json" runtime)
         probe=$(field "$cell_json" probe)
         geometry=$(field "$cell_json" geometry)
+        idle=$(field "$cell_json" idle)
         cell_name=$(field "$cell_json" cell)
         rates=$(cell_rates "$cell_json")
-        qclass="${runtime}|${probe}|${geometry}|${cpu}"
+        qclass="${runtime}|${probe}|${geometry}|${cpu}|${idle}"
         ceiling=$(jq -r --arg c "$qclass" '.measured_ceiling[$c] // "none"' "$PREFLIGHT")
         # Only classes the smoke MEASURED a ceiling for are gated (cadence sweeps no rate ⇒ no ceiling class;
         # backoff-session sustained the grid ⇒ no ceiling). The rest have no comparand — SKIP, like M4.
@@ -908,6 +911,32 @@ main() {
     [ "$node_count" -eq "$replicas" ] || probe_die "the matrix ratifies N=$replicas replicas but the cluster
   has $node_count measured nodes. One cell per node at a time, one replica per node, in parallel — that is
   what N=$replicas MEANS. Fix the cluster; do not reduce the plan."
+
+    # ── CLAIM 10 (DISCLOSED, rule-8 LIVE read — NEVER gated). For EACH measured node: its allocatable CPU and
+    #    the SUM of already-scheduled pod CPU requests (the DaemonSets are running by now — the applies above —
+    #    and no matrix cell has launched, so this is the daemonset+system request FLOOR). Resolves claim 10 —
+    #    could a cpu=3.5 (3500m Guaranteed) gVisor cell EVER fit: allocatable − requests ≥ 3500m? The
+    #    `gvisor-cpu3-*` cell is DROPPED regardless (illegal under the ½-quota demand rule), so this NEVER gates;
+    #    it EMITS the honest covariate the last run left blind — the RC8-shaped silent obligation the ~3695mc
+    #    figure in this file had no live read for. A `set +e` WINDOW (not a swallow) so a kubectl error PRINTS
+    #    and the disclosed read continues, never aborts the matrix; an EMPTY allocatable is ANNOUNCED, not hidden
+    #    (no `2>/dev/null`/`|| true` — the RC8 positive control is that allocatable.cpu is known-present on a
+    #    Ready node, so a blank means the read, not the fact, is missing).
+    printf '\n=== CLAIM-10: measured-node allocatable CPU vs scheduled requests (DISCLOSED, rule 8 — never gated) ===\n'
+    : >"$OUT/node-allocatable.jsonl"
+    local mnode alloc req
+    for mnode in $nodes; do
+        set +e
+        alloc=$(kubectl get node "$mnode" -o jsonpath='{.status.allocatable.cpu}')
+        # `describe node`'s "Allocated resources" cpu row is the SUM of scheduled pods' cpu requests.
+        req=$(kubectl describe node "$mnode" | awk '/Allocated resources:/{f=1} f && $1=="cpu"{print $2, $3; exit}')
+        set -e
+        [ -n "$alloc" ] || printf '  !!! node=%s: allocatable.cpu read produced NOTHING — a silent obligation (rule 8)\n' "$mnode" >&2
+        printf '  node=%s  allocatable.cpu=%s  scheduled_cpu_requests=%s  (a cpu=3.5 / 3500m cell fits iff allocatable−requests≥3500m)\n' \
+            "$mnode" "${alloc:-<empty>}" "${req:-<none>}"
+        printf '{"node":"%s","allocatable_cpu":"%s","scheduled_cpu_requests":"%s"}\n' \
+            "$mnode" "$alloc" "$req" >>"$OUT/node-allocatable.jsonl"
+    done
 
     # Render EVERY planned manifest and validate it client-side. A broken template must cost five seconds,
     # not the price of the matrix (five P0s in one round were manifest defects that nobody had executed).

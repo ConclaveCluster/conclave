@@ -22,7 +22,7 @@ demand) were already this pattern; buckets 2+3 generalize it. L4/L5 reuse it del
 | 3 | gVisor cpu=0.5 session2pod-spin ceiling ≈ 558 ops/s | `world-fact` | `gvisor-cpu05-session2pod-spin-n1-r1.failed.log` achieved=558 |
 | 4 | gVisor cadence pod-slice demand ≈ 1722 mc (runc 932) | `world-fact` | `preflight-ok.json` `.findings.measured_demand_gvisor-cpumax-cadence-spin` |
 | 5 | claim13 REFUTED: gVisor 0 throttled periods at boot AND steady-state | `world-fact` | `preflight-ok.json` claim13_* (boot_tax 107301 µs, 0 throttle) |
-| 6 | B′ 500 anchor SUSTAINS under gVisor cpu=0.5 backoff (p99 1.17 ms < 2 ms) | `world-fact` | `gvisor-cpu05-session2pod-backoff-n1-r1.json` curve[500].p99=1173503 |
+| 6 | B′ 500 anchor SUSTAINS under gVisor cpu=0.5 backoff (curve-nonempty, TWICE — f3f2e98 + b821849) | `world-fact` | curve[500] valid on BOTH smokes. ★ REFRAMED (arch, ceiling-fix): the ratified param is the 500 ANCHOR; its justification is the twice-measured SUSTAIN, **not** the p99. The p99 is N=1-UNSTABLE (1.17 ms f3f2e98 → 3.08 ms b821849) — the "2 ms" was the 1/500 inter-send gap (a sustain heuristic), **never an SLA** (D2: budgets are target-emergent); gating the matrix on the p99 VALUE would gate on the hypothesis (rule 6 — a parked node's p99 under gVisor+quota IS what the matrix exists to measure). The instability is run-to-run N=1 tail variance between two DEEP-PARK draws (§ THE gVISOR DEEP-PARK CEILING below — NOT the retracted "bistable attractor mix"); the matrix's N=3×M=3 supersedes both N=1 draws. |
 | 7 | **one bracket-eligible sample ⇒ the gate's per-sample PRE-bracket refusals all pass — PER ROLE** | **`inference`** | **The biconditional is PER-ROLE, not universal (security FIND-1-1 corrected this): the gate applies the FULL per-sample checks (`check_container_cgroup` + restart/sandbox/pod-cgroup) ONLY to the SUBJECT series (`--host-facts`); the INSTRUMENT/peer series (`--instrument-facts`) gets only `check_instrument_facts` (bracket = pod_cgroup Present). So there are TWO predicates: `is_bracket_eligible` ≡ the gate's SUBJECT pre-bracket acceptance (5 conditions), proven by the A2 subject-role lockstep test; `is_instrument_bracket_eligible` ≡ the gate's INSTRUMENT bracket acceptance (pod_cgroup Present), proven by the instrument-role lockstep test. BOTH evaluated over the REAL producer's bytes through the REAL gate (rule 3). Applying the full subject predicate to the peer file (the original bug) is STRICTER than the gate ⇒ the biconditional is false for the peer ⇒ a valid two-pod cell spuriously times out (fail-closed, never a false publish). The instrument is NOT subject to the container-cgroup race (its pod slice appears early), so its weaker predicate is correct, not a shortcut. Ratio per role: waiter-eligible(sample, role) ↔ gate-accepts(sample, role) is the SAME boolean fn for that role.** |
 | 8 | **demand `measured_demand_mc` (first→last PRESENT sample) ≈ steady demand (boot immaterial)** | **`inference`** | **107301 µs boot CPU / ~20 s span ≈ +5 mc on 1722 ⇒ <0.3%; within M4's 20% band. Derivation written; not gated on.** |
 | 9 | streaming gate verdict ≡ load-all-then-verdict, on the SAME bytes | **`inference`** | **brackets are order-independent extrema (`max_by_key`/`min_by_key`, `:565-575`); a single-pass fold tracking best-before/best-after + incremental binding folds ⟹ identical `(bracket, bindings)` ⟹ identical verdict. Proven by the ~100k-line synthetic-series behavioral-equivalence test.** |
@@ -194,10 +194,11 @@ is a RUNNER change OUTSIDE this slice: record as a candidate refinement (DEBT), 
 
 ### CEILING-PREFLIGHT ORACLE (the M4 mirror, rule 7): the SMOKE records each quota'd class's measured ceiling C
 into the receipt; `require_preflight` REFUSES unless `2 × min(rates) ≤ C` (integer-exact) for every quota'd cell
-whose (runtime,probe,geometry,quota) class has a measured ceiling. Classes without one are SKIPPED (like M4) —
-incl. backoff-session (it sustained through 50000, no ceiling). Checks: tcp 1000≤3947 ✓, p2p 1000≤4642 ✓,
-session-spin 200≤558 ✓. Do NOT gate on the above-ceiling anchor's existence (that's design; optional static tooth
-in l3c_matrix_manifest: assert each gvisor-cpu05 sweep cell's max(rates) ≥ 5000).
+whose (runtime,probe,geometry,quota,IDLE) class has a measured ceiling. Classes without one are SKIPPED (like M4).
+Post-fix the session-BACKOFF classes DO carry an idle-keyed ceiling ([E:smoke-06]): the gVisor cpu05 B′ cell is
+DEEP-PARK C=1072 (gated `2×250=500 ≤ 1072` ✓), the runc backoff twins are SHALLOW C≈38–52k. Checks: tcp 1000≤3947
+✓, p2p 1000≤4642 ✓, session-spin 200≤558 ✓. Do NOT gate on the above-ceiling anchor's existence (that's design;
+optional static tooth in l3c_matrix_manifest: assert each gvisor-cpu05 sweep cell's max(rates) ≥ 5000).
 
 ### ORACLE CHANGE (rule 7): `l3c_matrix_manifest.rs` demand derivation becomes RUNTIME-AWARE —
 `("gvisor","cadence",_) ⇒ 1750`, all other classes unchanged; the gvisor-cpu3 drop recorded in the docstring
@@ -277,6 +278,112 @@ sharpened, through real floor: append eligible@now+5s (extreme skew, determinist
 eligible@now ⇒ satisfied. (4) END-side alignment (first-≥-end ineligible + later eligible ⇒ end verify blocks).
 SCOPE: floor.rs + hostfacts.rs (the shared fold) + l3c-verify.rs (pure refactor to the shared fold) — HARNESS ⇒
 image REBUILD ⇒ RE-SMOKE. No runner/template/matrix change, no new flags/artifacts/timeout.
+
+## ★ THE gVISOR DEEP-PARK CEILING (runtime-DRIVEN) + the ceiling-model fix — the matrix's ceiling-preflight caught it at $0 ★
+The re-smoke (`b821849`) matrix launch was REFUSED by the ceiling-preflight (rule-7) BEFORE any cluster spend:
+`gvisor-cpu05-session2pod-backoff`'s lowest anchor 500 exceeded ½ the (idle-blind) class ceiling 250. Investigating
+surfaced a first-class D13/D16 finding, not a mere anchor typo — but the finding's FIRST framing (a "bistable" node,
+a "45× swing across two smokes") was itself an unauthenticated **misattribution**, caught by the process-reviewer as
+FIND-2-1 and corrected here against the raw `.floor.log` records (**[E:smoke-06]**).
+
+**THE AUTHENTICATED FINDING — a RUNTIME-DRIVEN deep-park ceiling** ([E:smoke-06], the b821849 raw floor.logs, all on
+the old 500-lowest grid):
+- `gvisor-cpu05-session2pod-backoff` (B′): sustained ONLY the 500 anchor; 5000/10000/50000/100000 all
+  `Unsustainable`, achieved **1072, 1071, 1071, 1070 ops/s ⇒ C_deep-park = max = 1072 ≈ 1/park_max** (park_max = 1 ms,
+  `conclave-core/src/idle.rs`). DEEP-PARK in BOTH committed smokes (`f3f2e98` [E:smoke-05] `@5000 absent`; `b821849`
+  likewise) — **STABLE 2/2, not a swing.**
+- `runc-cpu05-session2pod-backoff` — SAME quota (0.5), SAME geometry (two-pod), SAME idle (backoff), ONLY the runtime
+  differs — sustained THREE points (to 10000), C ≈ **38,741**; `runc-cpu1-session1pod-backoff` sustained FOUR (to
+  50000), C ≈ **52,644**. SHALLOW.
+- ⇒ **the ~1072 deep-park pin is gVisor-DRIVEN** — a 36× cross-runtime split on the matched pair — **NOT
+  runtime-independent.** Write the ratio: 1/park_max = 1/1 ms = 1000/s ≈ the measured 1072. LEADING HYPOTHESIS
+  (unproven; the matrix characterizes it at N=3×M=3): the gVisor sentry's park-wake path costs ~park_max, so the
+  Backoff loop re-parks after every op and each op eats ~1 ms of wall. **D16/D13 significance:** under gVisor the
+  Backoff idle strategy pays the FULL park period per op on the wire path — a real "get out the way" violation for
+  that combination, and a live input to any future **D13/D14** sandboxed-runtime default-idle decision (D14's
+  safe-defaults objective), which the matrix's N=3×M=3 now quantifies properly.
+
+**RETRACTED (FIND-2-1, rule 8 — a retraction in a durable doc is a TRIPPED WIRE, recorded here):** the earlier "the
+SAME cell is BISTABLE, a 45× swing across two smokes" was a MISATTRIBUTION — the 4-point shallow curve was credited
+to the gVisor B′ cell but belongs to `runc-cpu1-session1pod-backoff`, a DIFFERENT cell. **Origin (named for the audit
+trail):** it entered via the architect's bistability ruling, which cited a conversation-summary attribution of that
+4-point curve to the gVisor cell and was written here WITHOUT re-reading that cell's artifact — rule 8 by the
+consulting agent, the second such this campaign. No same-cell attractor flip has ever been
+observed (runc only shallow, gVisor only deep, across all committed draws). **BISTABILITY is therefore a DISCLOSED
+OPEN HYPOTHESIS (rule 6), never an asserted finding and never gated** — the matrix may yet show a same-cell flip; it
+is a result to WATCH FOR. (The row-6 p99 @500 shift 1.17→3.08 ms across the two smokes is run-to-run N=1 tail
+variance between two DEEP-PARK draws, not an attractor mix.)
+
+**THE FOUR-PART FIX (arch-ratified; all repo scripts — NO image rebuild, digest stands; re-smoke ~$0.50):**
+1. **Ceiling-preflight key gains the IDLE axis** (`runtime|probe|geometry|cpu` → `…|idle`). The misfire was spin
+   physics applied to a parked cell: the class ceiling 250 came from the CPU-bound SPIN cell, and the idle-blind
+   key let it gate the BACKOFF cell (which parks and sustains higher). Spin & backoff now get SEPARATE ceilings.
+2. **Ceiling-record semantics → ACHIEVED-AT-INVALID (as originally ratified; the impl had drifted to
+   HIGHEST-SUSTAINED-ANCHOR).** `C = max(achieved over the cell's RUN INVALID records)`, else the highest sustained
+   point's ACHIEVED throughput (`max_throughput_ops_per_sec` — the last valid point's achieved rate, NOT its
+   offered rate; a disclosed lower bound). The sustained-anchor form is grid-quantized and cannot
+   express the ½ rule (it reported 250 where the spin's true achieved-at-invalid ceiling was ~558).
+3. **B′ escape hatch (as DESIGNED, not surrender):** `gvisor-cpu05-session2pod-backoff` grid re-ratified to
+   `250,500,5000,10000,50000,100000`. KEEP 500 (sustained on both smokes — cross-smoke continuity); ADD 250
+   (2×250=500 ≤ 1072 — real headroom vs the deep-park ceiling, since a 500-alone lowest — `2×500=1000` vs the
+   MEASURED C=1072 — is only a 7% margin, i.e. no margin); RETAIN the high anchors (they re-measure the ceiling per
+   run — doubly valuable given the OPEN bistability hypothesis). Option "≤125" was REJECTED (125 = ¼ of the
+   twice-demonstrated sustain, derived from SPIN physics).
+4. **runc backoff cells — CORRECTED SCOPING (process-reviewer FIND-1-1, architect-ratified; supersedes the
+   initial "runc UNCHANGED").** The first ruling's "runc backoff UNCHANGED — their guards passed" was a BAD
+   INFERENCE: the PRE-fix record condition `[idle!=backoff]` STRUCTURALLY EXCLUDED backoff cells from ceiling
+   recording, so those guards passed by **never being EVALUATED** — "the guard passed" is not a premise until
+   "the guard evaluated" is established. Fix 1 (removing that exclusion) NOW gates the runc SWEEP backoff cells.
+   Their AUTHENTICATED ceilings, however, are NOT the gVisor deep-park ~1072: the raw b821849 logs ([E:smoke-06])
+   show `runc-cpu05-session2pod-backoff` shallow at C ≈ 38,741 and `runc-cpu1-session1pod-backoff` at C ≈ 52,644,
+   so `2×500 = 1000` clears their gate by 38–52× — a HUGE margin, NOT the 7% the first framing assumed (the ~1072
+   is gVisor-DRIVEN, not shared physics — see the retraction above). The two PREFLIGHT-GATED runc backoff cells are
+   re-anchored to a 250-lowest nonetheless — `runc-cpu05-session2pod-backoff` and `runc-cpu1-session1pod-backoff` →
+   `250,500,5000,10000,50000,100000` — under ONE uniform, truthful rule: **every preflight-gated backoff cell carries
+   a 250-lowest — cross-runtime COMPARABILITY where a twin exists, OPEN-HYPOTHESIS INSURANCE everywhere.**
+   **Leg 1 (comparability):** the cpu05 pair now shares both low anchors (250, 500) with its gVisor twin — two shared
+   points on the headline 36× runtime split. **Leg 2 (insurance — load-bearing):** demoting bistability to a DISCLOSED
+   OPEN HYPOTHESIS means a runc deep-park draw is NOT ruled out (~3 shallow draws is not proof of impossibility); IF a
+   future matrix draw lands a runc backoff cell in deep park it records C≈1072 and a 500-lowest is back at the 7%
+   margin — the exact false-refusal Option 1 was built to prevent. Leg 2 is the SOLE justification for
+   `runc-cpu1-session1pod-backoff`, whose comparability leg is **VACUOUS** (single-pod session is runc-only per M9 — no
+   gVisor twin; its quota-matched pair `runc-cpu1-session2pod-backoff` kept 500), so without leg 2 that cell's 250
+   would be an unjustified anchor an honest doc would have to revert. NOT "identical deep-park physics" — that
+   rationale is RETRACTED. The two UNGATED `cpu1-session2pod-backoff` cells (runc + gvisor) **KEEP 500 — a DECISION, not residual
+   inconsistency:** they are NOT in `SMOKE_CELLS`, so their class carries no measured ceiling and the preflight's
+   skip-if-unmeasured never touches them; 500 sits far below every ceiling MEASURED so far (gVisor 1072, runc 38k+),
+   so their curve cannot go empty — the 250 hedge buys them nothing (they remain a matched cross-runtime pair).
+
+**ASYMMETRY (recorded, do not "fix"):** the idle axis is added to the CEILING key but NOT the M4 DEMAND map —
+demand is inert for a backoff cell (a parked node's request is its floor regardless of idle mix), so the
+idle-blind demand key stays ratified. Rule 7 oracle (`l3c_matrix_manifest.rs`) binds the new grid + the idle-keyed
+ceiling. Also folded in: the **5d cpu3 allocatable read**. (The smoke DOES emit its 1-node transcript —
+`[E:smoke-node-allocatable]` in `evidence/smoke-b821849.md`; the "silent non-emit" was a findings-vs-transcript
+false alarm, the read lands in the evidence doc, not the findings JSON.) A DECISIVE 3-node read is now added on
+the MATRIX cluster (fail-loud `set +e` window, RC8 positive control that `allocatable.cpu` is present on a Ready
+node) to resolve claim-register row 6 (cpu=3.5 gVisor schedulability) on a better sample.
+
+The guard did its job twice: it refused before a dollar was spent, AND the investigation it forced surfaced the
+runtime-driven gVisor deep-park ceiling the matrix would otherwise have measured blind — and, on re-authentication
+against the raw logs (FIND-2-1), caught a misattributed "bistability" narrative before it was committed as a finding.
+
+## RE-SMOKE (FF5) EXIT CHECKLIST — the accumulated gate before the paid matrix (in ONE place; nothing in conversation)
+The re-smoke REUSES image `c0da700` (`b821849@sha256:c0da700…`): the ceiling-fix touched only host scripts, a test,
+and docs — NOT the baked binaries / `probe.sh` — so NO rebuild (P2-8: the digest binds, the tag is frozen build
+provenance, HEAD moves freely). ALL of these are required before `run-matrix.sh --run`:
+1. **Rendezvous (GATED, rule 3):** every gVisor cell emits `observed-rendezvous satisfied` with the verify-and-
+   re-stamp fix live (`restamps ≥ 0`); no pre-rendezvous publish (§ BEGIN-RENDEZVOUS BRACKET RACE).
+2. **Idle-keyed ceilings populated (fix 1):** the receipt carries BOTH a `…|spin` AND a `…|backoff` ceiling for the
+   session two-pod class — proving the idle axis separates the arms (not the old idle-blind collapse onto 250).
+3. **250 anchors sustain (the re-anchor works):** curve NON-EMPTY at 250 for ALL THREE 250-anchored backoff cells
+   (`gvisor-cpu05-session2pod-backoff`, `runc-cpu05-session2pod-backoff`, `runc-cpu1-session1pod-backoff`) — a
+   250-lowest that itself goes empty would defeat the fix.
+4. **gVisor deep-park ceiling — DISCLOSED read, NEVER gated (rule 6):** the gVisor backoff cell's fresh ceiling
+   records against ~1072. A materially different draw (e.g. a shallow gVisor curve) is NOT a fault — it is the OPEN
+   bistability/attractor hypothesis PRODUCING DATA (§ THE gVISOR DEEP-PARK CEILING). Disclose it, never refuse.
+5. **3-node allocatable read (claim-register rows 10/16):** the matrix cluster's fail-loud `set +e` window + RC8
+   positive control resolves cpu=3.5 gVisor schedulability on a better sample (disclosed, never gated).
+Consult the architect only on a TRIPPED WIRE or a disclosed anomaly OUTSIDE reads 4/5.
 
 ## Traceability
 D16 (containerized characterization) · D13 (idle: the ceilings/anchors are the parked-vs-spin evidence) · D17 (the

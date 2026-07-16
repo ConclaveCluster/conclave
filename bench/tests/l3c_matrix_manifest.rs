@@ -704,16 +704,56 @@ const RATIFIED_RATES: &[(&str, &str)] = &[
     ("gvisor-cpu05-tcp", "500,1000,2000,5000"),
     ("gvisor-cpu05-tcp-pod2pod", "500,1000,2000,5000"),
     ("gvisor-cpu05-session2pod-spin", "100,250,5000"),
+    // ★ L3C-4 ceiling-fix RE-ANCHOR — the GATED backoff cells (in SMOKE_CELLS) carry a 250 lowest; the UNGATED
+    // ones keep 500. ★ AUTHENTICATED from the b821849 raw floor.logs ([E:smoke-06]; design § THE gVISOR DEEP-PARK
+    // CEILING): the ~1072 backoff ceiling is gVisor-DRIVEN DEEP-PARK (C ≈ 1/park_max), STABLE across both smokes
+    // — a ~36× CROSS-RUNTIME split (runc cpu05 two-pod backoff is SHALLOW C ≈ 38,741; runc cpu1 one-pod ≈ 52,644;
+    // SAME quota+geometry+idle, only the runtime differs). It is NOT bistable and NOT a ~45× same-cell swing —
+    // that was a MISATTRIBUTION (the 4-point curve belongs to a DIFFERENT cell), now a DISCLOSED OPEN HYPOTHESIS:
+    // never observed, never asserted. ★ ONE UNIFORM RE-ANCHOR RULE (PREFLIGHT MEMBERSHIP): every gated backoff
+    // cell carries a 250-lowest — cross-runtime COMPARABILITY where a twin exists, OPEN-HYPOTHESIS INSURANCE
+    // everywhere. ★
+    //  * `gvisor-cpu05-session2pod-backoff` — REAL deep-park margin: 2×500 = 1000 vs C ≈ 1072 is only ~7% (no
+    //    margin), so 250 buys real headroom above the gVisor deep-park ceiling.
+    //  * `runc-cpu05-session2pod-backoff` — LEG 1 (comparability): shares both low anchors (250,500) with its
+    //    gVisor twin, so the ~36× runtime split is measured on IDENTICAL inputs. Its own ceiling is shallow
+    //    (~38,741, clearing even the original 2×500=1000 gate by ~38×) — not deep-park margin.
+    //  * `runc-cpu1-session1pod-backoff` — LEG 2 ALONE (insurance, LOAD-BEARING, not a hedge): its comparability
+    //    leg is VACUOUS — single-pod session is runc-only (M9), no gVisor twin, and the quota-matched
+    //    `runc-cpu1-session2pod-backoff` kept 500. Since bistability is a DISCLOSED OPEN HYPOTHESIS, a runc
+    //    deep-park draw is NOT ruled out (~3 shallow draws ≠ proof of impossibility); a future deep-park draw
+    //    records C ≈ 1072 and a 500-lowest is back at ~7% — the exact false-refusal Option 1 prevents. Without
+    //    leg 2, this cell's 250 is unjustified.
+    //  * The `cpu1-session2pod` pair (`runc` + `gvisor`) is NOT in SMOKE_CELLS ⇒ no measured ceiling ⇒ the
+    //    preflight's skip-if-unmeasured never touches them ⇒ they KEEP 500 (which sustained twice — the B′
+    //    result), bound in the render/enumeration tests, not in this ceiling-anchored table.
+    // Each gated cell is gated against its OWN idle-keyed `…|backoff` slot, never the spin `…|spin`=558.
+    ("gvisor-cpu05-session2pod-backoff", "250,500,5000,10000,50000,100000"),
     ("gvisor-cpu05-ring", "1000,5000,10000,50000,100000"),
     ("runc-cpu05-ring", "1000,5000,10000,50000,100000"),
     ("runc-cpu05-tcp", "500,1000,2000,5000,10000,50000,100000"),
     ("runc-cpu05-tcp-pod2pod", "500,1000,2000,5000,10000,50000,100000"),
     ("runc-cpu05-session2pod-spin", "250,5000,10000,50000,100000"),
+    // The other two GATED backoff cells (in SMOKE_CELLS), per the UNIFORM 250-lowest rule above: `runc-cpu05` on
+    // LEG 1 (cross-runtime comparability with its gVisor twin) and `runc-cpu1-session1pod` on LEG 2 ALONE
+    // (open-hypothesis insurance — no gVisor twin, single-pod session is runc-only per M9). The ungated
+    // `runc-cpu1-session2pod-backoff` + `gvisor-cpu1-session2pod-backoff` KEEP 500 (not in SMOKE_CELLS) and are
+    // deliberately NOT here.
+    ("runc-cpu05-session2pod-backoff", "250,500,5000,10000,50000,100000"),
+    ("runc-cpu1-session1pod-backoff", "250,500,5000,10000,50000,100000"),
 ];
 
-/// The gVisor cpu=0.5 class ceilings the SMOKE MEASURED (claim 11: the three `*.failed.log` RUN INVALID
-/// achieved figures, smoke f3f2e98). The offline mirror of `require_preflight`'s ceiling tooth checks the
-/// ratified anchors against THESE.
+/// The gVisor cpu=0.5 per-(class, IDLE) ceilings the SMOKE MEASURED as STABLE achieved-at-invalid figures
+/// (`max(achieved_ops_per_sec over RUN INVALID)`, L3C-4 #70; the `*.failed.log` RUN INVALID achieved, claims
+/// 1-3, smoke f3f2e98). Keyed BY CELL NAME (which carries the idle axis), so these are the SPIN/tcp `…|spin` /
+/// `…|none` slots — DISTINCT from any `…|backoff` slot (the L3C-4 idle-key fix; the offline mirror of
+/// `require_preflight`'s now idle-keyed `runtime|probe|geometry|cpu|IDLE` ceiling tooth). ★ The BACKOFF ceiling
+/// is DELIBERATELY ABSENT here: it is RUNTIME-SPLIT (gVisor deep-park ~1072 vs runc shallow ~38-52k, a ~36×
+/// cross-runtime gap — [E:smoke-06]; design § THE gVISOR DEEP-PARK CEILING), and the gVisor deep-park value is a
+/// DISCLOSED gVisor-driven finding (not runtime-independent, and NOT the refuted "bistability" swing) — not a
+/// ratified constant, so hardcoding it would fabricate a fixed ceiling. The backoff cell's soundness is asserted
+/// STRUCTURALLY instead — see `the_backoff_session_cell_resolves_its_own_idle_keyed_ceiling_slot_not_the_spins`.
+/// This mirror checks the ratified anchors against the STABLE spin/tcp ceilings only.
 const GVISOR_CPU05_CEILINGS: &[(&str, u64)] = &[
     ("gvisor-cpu05-tcp", 3947),
     ("gvisor-cpu05-tcp-pod2pod", 4642),
@@ -885,8 +925,103 @@ fn the_ceiling_preflight_tooth_refuses_a_lowest_anchor_above_half_the_measured_c
         "the ceiling-preflight tooth proof ({}) must exit 0. It SOURCES the real `require_preflight` and \
          proves the CEILING tooth REFUSES a cell whose `2 × min(rates)` exceeds its class's smoke-measured \
          ceiling and ACCEPTS one at or below it. A non-zero exit means the tooth regressed, or the receipt \
-         schema (`measured_ceiling`, keyed `runtime|probe|geometry|cpu`) drifted so the lookup misses and a \
-         below-ceiling-unsustainable grid would sail onto the paid cluster and come back EMPTY.\n{printed}",
+         schema (`measured_ceiling`, keyed `runtime|probe|geometry|cpu|idle`) drifted so the lookup misses and \
+         a below-ceiling-unsustainable grid would sail onto the paid cluster and come back EMPTY.\n{printed}",
         script.display()
+    );
+}
+
+/// PROVES (rule 7, the L3C-4 IDLE-KEY) — INDEPENDENT of impl's `ceiling-preflight.sh`: the ceiling class key is
+/// IDLE-KEYED in BOTH the smoke RECORD (`smoke.sh`) and the run-matrix LOOKUP (`require_preflight`'s `qclass`),
+/// while the M4 DEMAND key stays 3-part `runtime|probe|geometry`. This binds the ratified KEY FORMAT to the
+/// committed harness by reading its source directly — the offline complement to the behavioral idle-axis arm in
+/// `ceiling-preflight.sh` (which the test above runs). The two together are belt-and-suspenders: a structural
+/// bind here + a behavioral revert-trap there.
+///
+/// ★ THE RATIO ★ The whole L3C-4 ceiling fix is: the gVisor BACKOFF cell's sustainable ceiling (gVisor-driven
+/// deep-park ~1072, [E:smoke-06]) is NOT its SPIN ceiling (558) — so the ceiling class MUST include the idle
+/// axis, or the spin 558 gates the backoff cell and its re-anchored grid comes back EMPTY (the M2 defect). Drop
+/// `|${idle}` from
+/// `qclass` (the revert) and clause (1) RED-s. The record key must match the lookup key or the lookup silently
+/// misses (`// "none"` ⇒ SKIP ⇒ admit, RC8) — clause (2). And idle-keying the DEMAND key (the opposite
+/// over-correction — demand is measured ONCE per class, not per idle) RED-s clause (3): the ratified asymmetry.
+#[test]
+fn the_ceiling_class_key_is_idle_keyed_in_record_and_lookup_but_the_demand_key_is_not() {
+    let run_matrix =
+        std::fs::read_to_string(deploy_dir().join("run-matrix.sh")).expect("run-matrix.sh must be committed");
+    let smoke = std::fs::read_to_string(deploy_dir().join("smoke.sh")).expect("smoke.sh must be committed");
+    // Normalize whitespace so the bind is robust to reformatting but exact on the key COMPONENTS.
+    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let run_matrix_sq = squash(&run_matrix);
+    let smoke_sq = squash(&smoke);
+
+    // (1) LOOKUP — require_preflight's `qclass` is idle-keyed (`runtime|probe|geometry|cpu|idle`).
+    assert!(
+        run_matrix_sq.contains(r#"qclass="${runtime}|${probe}|${geometry}|${cpu}|${idle}""#),
+        "run-matrix.sh's require_preflight must build the ceiling class key IDLE-KEYED \
+         (`runtime|probe|geometry|cpu|idle`), or the spin ceiling (558) gates the backoff cell (2×500 > 558) — \
+         the M2 defect the L3C-4 idle-key fix removed. Found qclass line: {:?}",
+        run_matrix.lines().map(str::trim).find(|l| l.contains("qclass="))
+    );
+
+    // (2) RECORD — smoke.sh writes the measured ceiling under the SAME idle-keyed class (`…|cpu|idle`), so the
+    //     lookup finds it. A record/lookup key mismatch ⇒ `// "none"` ⇒ SKIP ⇒ admit (RC8: an absent slot must
+    //     never read as "no ceiling to enforce").
+    assert!(
+        smoke_sq.contains(r#"|${probe}|${geometry}|${cpu}|${idle}""#),
+        "smoke.sh must RECORD the ceiling under the SAME idle-keyed class (`…|cpu|idle`) require_preflight reads \
+         — else the lookup misses and the ceiling gate silently skips."
+    );
+
+    // (3) DEMAND — the M4 demand key stays 3-part `runtime|probe|geometry` (the ratified asymmetry: demand is
+    //     measured ONCE per class, not per idle). The trailing `"` after `${geometry}` disambiguates it from the
+    //     5-part ceiling key (whose `${geometry}` is followed by `|${cpu}`).
+    assert!(
+        smoke_sq.contains(r#"class="${honest_runtime}|${probe}|${geometry}""#),
+        "smoke.sh's M4 DEMAND key must stay 3-part `runtime|probe|geometry` (NOT idle-keyed) — the ratified \
+         asymmetry. Idle-keying it fragments the demand slots so the demand lookup misses."
+    );
+}
+
+/// PROVES (rule 7, the L3C-4 IDLE-KEY consequence — the VALUE-FREE structural bind, endorsed by impl): the
+/// gVisor cpu=0.5 session2pod SPIN and BACKOFF cells resolve to DISTINCT idle-keyed ceiling classes
+/// (`runtime|probe|geometry|cpu|idle`), so `require_preflight` gates the backoff cell against its OWN
+/// `…|backoff` ceiling, NEVER the spin's `…|spin` (558) that refused its old 500 anchor.
+///
+/// ★ WHY STRUCTURE, NOT VALUE ★ The backoff ceiling is RUNTIME-SPLIT — gVisor-driven deep-park ~1072 vs runc
+/// shallow ~38-52k, a ~36× cross-runtime gap ([E:smoke-06]; design § THE gVISOR DEEP-PARK CEILING) — and the
+/// gVisor deep-park value is a DISCLOSED finding (not the refuted "bistability" swing, not a runtime-independent
+/// constant), so it is NOT a ratified value to hardcode. The SOUND, smoke- and load-invariant thing to bind is
+/// that the two cells key to DIFFERENT slots. Drop the idle axis from the class key and both collapse to
+/// `…|0.5` ⇒ the spin ceiling gates the backoff cell again (the M2 defect) — which
+/// `the_ceiling_class_key_is_idle_keyed_…` above independently RED-s.
+#[test]
+fn the_backoff_session_cell_resolves_its_own_idle_keyed_ceiling_slot_not_the_spins() {
+    let m = manifest();
+    let by_name = cells_by_name(&m);
+    // The idle-keyed ceiling class key EXACTLY as require_preflight builds `qclass` (runtime|probe|geometry|cpu|idle).
+    let qclass = |c: &Cell| format!("{}|{}|{}|{}|{}", c.runtime, c.probe, c.geometry, c.cpu, c.idle);
+    let spin = by_name
+        .get("gvisor-cpu05-session2pod-spin")
+        .expect("the gVisor cpu=0.5 session2pod SPIN cell must exist in matrix.json");
+    let backoff = by_name
+        .get("gvisor-cpu05-session2pod-backoff")
+        .expect("the gVisor cpu=0.5 session2pod BACKOFF cell must exist in matrix.json");
+    let spin_key = qclass(spin);
+    let backoff_key = qclass(backoff);
+    assert!(
+        spin_key.ends_with("|spin"),
+        "the spin cell's idle-keyed ceiling class must end `|spin`: {spin_key}"
+    );
+    assert!(
+        backoff_key.ends_with("|backoff"),
+        "the backoff cell's idle-keyed ceiling class must end `|backoff`: {backoff_key}"
+    );
+    assert_ne!(
+        spin_key, backoff_key,
+        "the SPIN and BACKOFF session cells of the same (runtime,probe,geometry,cpu) MUST resolve to DISTINCT \
+         idle-keyed ceiling classes — else the spin ceiling (558) gates the backoff cell (2×500 > 558), the M2 \
+         defect the L3C-4 idle-key fix removed. They share everything but idle, so ONLY the idle axis in the \
+         class key keeps them apart."
     );
 }

@@ -28,9 +28,12 @@ export PREFLIGHT="${work}/preflight.json"
 export MATRIX="${work}/matrix.json"
 
 # A receipt valid enough to REACH the ceiling tooth: preflight OK, image match, all verdicts PASS, an EMPTY
-# measured_demand (so the M4 demand tooth skips every cell), and ONE measured ceiling for the gVisor cpu=0.5
-# tcp class — keyed EXACTLY as require_preflight builds `qclass`: runtime|probe|geometry|cpu. $1 is the raw
-# JSON fragment for that ceiling value (`3947` for a healthy receipt; a malformed shape for the NOTE-1 arm).
+# measured_demand (so the M4 demand tooth skips every cell), and measured ceilings keyed EXACTLY as
+# require_preflight builds `qclass`: runtime|probe|geometry|cpu|IDLE (the idle axis, design § THE gVISOR DEEP-PARK CEILING fix 1).
+# Carries THREE: the gVisor cpu=0.5 tcp class ($1, the raw JSON fragment — `3947` healthy, a malformed shape for
+# the NOTE-1 arm), plus a session-two-pod SPIN ceiling (250, CPU-bound) and BACKOFF ceiling (1071, deep-park) —
+# DELIBERATELY different, so the idle-axis arm below can prove a backoff cell is gated against ITS OWN ceiling,
+# not the spin's (the exact lumping bug the idle axis fixes).
 write_preflight() {
     cat >"${PREFLIGHT}" <<JSON
 { "preflight":"OK",
@@ -39,18 +42,36 @@ write_preflight() {
   "image_digest":"sha256:test",
   "verdicts":["PASS"],
   "measured_demand":{},
-  "measured_ceiling":{ "gvisor|tcp|single-pod|0.5": $1 } }
+  "measured_ceiling":{ "gvisor|tcp|single-pod|0.5|none": $1,
+                       "gvisor|session|two-pod|0.5|spin": 250,
+                       "gvisor|session|two-pod|0.5|backoff": 1071,
+                       "gvisor|session|two-pod|0.5": 250 } }
 JSON
 }
+# ★ THE LAST ENTRY IS A REVERT-TRAP ★ — a STALE non-idle-keyed spin ceiling (250) under the OLD `…|cpu` key. The
+# fixed idle-keyed lookup NEVER reads it (the backoff cell reads `…|0.5|backoff` = 1071). But if the idle axis
+# were REVERTED (qclass drops `|idle`), the backoff cell's lookup would fall back to this 250 and the idle-axis
+# arm below would REFUSE 2×250=500 > 250 ⇒ RED. A real fixed-smoke receipt carries no such entry; it is here
+# ONLY so a revert of the idle axis reddens this test instead of silently re-introducing the false refusal.
 write_preflight 3947
 
-# One quota'd gVisor cpu=0.5 tcp cell whose rates are $1.
+# One quota'd gVisor cpu=0.5 tcp cell (idle=none) whose rates are $1.
 write_matrix() {
     cat >"${MATRIX}" <<JSON
 { "replicas":1, "runs":1, "driver_cpu":"2000m", "cells":[
   { "cell":"gvisor-cpu05-tcp", "runtime":"gvisor", "cpu":"0.5", "probe":"tcp",
     "metric":"tcp-rt", "idle":"none", "expect_throttle":"no",
     "demand_millicores":1000, "geometry":"single-pod", "rates":"$1" } ] }
+JSON
+}
+
+# One quota'd gVisor cpu=0.5 session two-pod BACKOFF cell whose rates are $1 (for the idle-axis arm).
+write_backoff_matrix() {
+    cat >"${MATRIX}" <<JSON
+{ "replicas":1, "runs":1, "driver_cpu":"2000m", "cells":[
+  { "cell":"gvisor-cpu05-session2pod-backoff", "runtime":"gvisor", "cpu":"0.5", "probe":"session",
+    "metric":"session-pod2pod-rt", "idle":"backoff", "expect_throttle":"open",
+    "demand_millicores":1000, "geometry":"two-pod", "rates":"$1" } ] }
 JSON
 }
 
@@ -101,4 +122,21 @@ for bad in '"null"' '3.5' '"3947x"'; do
     fi
 done
 
-echo "OK: the ceiling tooth ACCEPTS 2×min≤C, REFUSES 2×min>C (naming the ceiling), and FAILS CLOSED on a malformed ceiling (naming it not a positive integer)"
+# ── IDLE-AXIS arm (design § THE gVISOR DEEP-PARK CEILING fix 1): a session two-pod BACKOFF cell must be gated against its OWN
+#    class ceiling (`…|backoff` = 1071), NOT the CPU-bound SPIN ceiling (250) the old idle-blind key lumped onto
+#    it. The re-ratified grid `250,500,…` has 2×min = 500 ≤ 1071 ⇒ ADMIT. With the idle axis REVERTED, the
+#    lookup would fall to the stale `…|0.5` = 250 revert-trap ⇒ 500 > 250 ⇒ REFUSE. So this arm ADMITS iff the
+#    idle axis holds — the regression guard for the false refusal the fix removed.
+write_preflight 3947 # reset from the malformed arm's last iteration back to the healthy receipt
+write_backoff_matrix "250,500,5000,10000,50000,100000"
+if ( require_preflight ) >/dev/null 2>"${work}/idle-axis.stderr"; then
+    :
+else
+    echo "FAIL: require_preflight REFUSED the re-ratified backoff cell whose 2×min(rates)=500 <= its OWN backoff" >&2
+    echo "      class ceiling (1071) — the idle axis is not separating spin (250) from backoff (1071); it gated" >&2
+    echo "      the parked cell against the CPU-bound spin ceiling (the lumping bug fix 1 removes). Got:" >&2
+    cat "${work}/idle-axis.stderr" >&2
+    exit 1
+fi
+
+echo "OK: the ceiling tooth ACCEPTS 2×min≤C, REFUSES 2×min>C (naming the ceiling), FAILS CLOSED on a malformed ceiling (naming it not a positive integer), and — via the idle axis — gates a backoff cell against its OWN backoff ceiling, not the spin's"

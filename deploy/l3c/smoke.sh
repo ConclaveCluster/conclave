@@ -79,7 +79,9 @@ EVIDENCE="$HERE/evidence/smoke-$(git -C "$HERE" rev-parse --short HEAD).md"
 VERDICTS="$OUT/verdicts.jsonl"   # one {"name":…,"verdict":"PASS"|"FAIL"} per gated check
 FINDINGS="$OUT/findings.jsonl"   # DISCLOSED, NEVER GATED (claim 13, claim 14) — see the warning below
 MEASURED="$OUT/measured-demands.jsonl"  # M4: one {"class":…,"demand_mc":N} per cpu:max cadence class measured
-CEILINGS="$OUT/measured-ceilings.jsonl" # bucket 2: one {"class":…,"ceiling":N} per quota'd SPIN/NONE sweep class
+CEILINGS="$OUT/measured-ceilings.jsonl" # bucket 2: one {"class":…,"ceiling":N} per quota'd sweep class, keyed by
+                                        # IDLE (spin & backoff separate); ceiling = ACHIEVED-AT-INVALID (max
+                                        # achieved over RUN INVALID), else highest-sustained as a disclosed lower bound
 : >"$VERDICTS"
 : >"$FINDINGS"
 : >"$MEASURED"
@@ -437,33 +439,45 @@ for cell in $SMOKE_CELLS; do
         finding "measured_demand_${cell}" "${dmc} mc (class ${class}) — declared $(printf '%s' "$exec_json" | jq -r '.demand_millicores') mc"
     fi
 
-    # ★ BUCKET 2: RECORD THE MEASURED CEILING ★ — for a quota'd SPIN/NONE SWEEP cell, its class's sustainable
-    # throughput C, keyed (runtime|probe|geometry|cpu). `run-matrix.sh`'s ceiling tooth REFUSES a ratified grid
-    # whose LOWEST anchor exceeds ½C (the M2 empty-curve defect). SOURCE: the highest SUSTAINED offered rate
-    # (`max_throughput_ops_per_sec`) when the cell PUBLISHED; else the achieved rate on the first `Unsustainable`
-    # line (that IS the ceiling — e.g. tcp topped at 3947 in the calibration smoke). BACKOFF cells are EXCLUDED
-    # ON PURPOSE: a parked node's sustainable throughput is D13's DISCLOSED question, and recording+gating it
-    # would gate the hypothesis (rule 6); its low anchor is instead checked by the generalized verdict below.
-    if [ "$cpu" != "max" ] && [ "$probe" != "cadence" ] && [ "$idle" != "backoff" ]; then
-        class="${honest_runtime}|${probe}|${geometry}|${cpu}"
+    # ★ BUCKET 2: RECORD THE MEASURED CEILING ★ — for a quota'd SWEEP cell, its class's throughput ceiling C,
+    # keyed (runtime|probe|geometry|cpu|IDLE). `run-matrix.sh`'s ceiling tooth REFUSES a ratified grid whose
+    # LOWEST anchor exceeds ½C (the M2 empty-curve defect).
+    # ★ SEMANTICS = ACHIEVED-AT-INVALID (design § THE gVISOR DEEP-PARK CEILING, fix 2 — the impl had drifted to
+    #   highest-SUSTAINED-anchor, which is GRID-QUANTIZED and cannot express the ½ rule: it reported 250 where
+    #   the spin's true achieved-at-invalid ceiling was ~558). C = MAX(`achieved_ops_per_sec` over the cell's
+    #   RUN INVALID records — the highest rate the class actually pushed before shedding); ELSE (nothing went
+    #   invalid ⇒ the class sustained its WHOLE grid) the highest SUSTAINED offered rate as an honest DISCLOSED
+    #   LOWER BOUND. `achieved_ops_per_sec=` appears ONLY on `Unsustainable` lines (RUN VALID carries
+    #   offered/percentiles, never achieved).
+    # ★ THE IDLE AXIS (fix 1): spin and backoff record SEPARATE ceilings — a parked node's deep-park serial
+    #   ceiling (~1/park_max ≈ 1071) is a DIFFERENT physical quantity from a spin cell's CPU-bound ceiling, and
+    #   lumping them (the old idle-blind key + the backoff exclusion) made the spin ceiling falsely gate the
+    #   backoff cell. Backoff is NO LONGER excluded — the tooth gates `2×min ≤ C` (a MECHANISM: does the LOW
+    #   anchor produce a point?), NEVER the higher rates (how much a parked node sheds at higher offered rate is
+    #   D13's DISCLOSED question — the high anchors are still swept and disclosed, rule 6).
+    if [ "$cpu" != "max" ] && [ "$probe" != "cadence" ]; then
+        class="${honest_runtime}|${probe}|${geometry}|${cpu}|${idle}"
         # ★ NON-ABORTING extraction (NOTE-2) ★ — every read runs INSIDE an `if`/`&&` condition, where `set -e`
-        # (and a `grep` no-match, and a `jq` parse error) does NOT fire. A cell whose `failed.log` has no
-        # `achieved_ops_per_sec=` line, or whose artifact is unreadable, simply records NO ceiling (the empty
-        # string skips the write below); the cell's own `publish_<cell>` verdict already carries the failure.
-        # A top-level `ceiling=$(grep … | head | cut)` would instead trip pipefail and ABORT the whole smoke.
+        # (a `grep` no-match, a `jq` parse error) does NOT fire. A cell with no `achieved_ops_per_sec=` line AND
+        # no readable artifact simply records NO ceiling (the empty string skips the write below); the cell's own
+        # `publish_<cell>` verdict already carries the failure. A top-level `$( … )` would trip pipefail + ABORT.
         ceiling=""
-        if [ "$published" -eq 1 ] && [ -s "$OUT/${key}.json" ]; then
-            # PUBLISHED ⇒ the highest SUSTAINED offered rate; `// empty` ⇒ "" if the field is absent. jq in the
-            # `if` condition, so a corrupted artifact leaves the ceiling empty rather than aborting.
-            if mt=$(jq -r '.max_throughput_ops_per_sec // empty' "$OUT/${key}.json"); then
-                ceiling="$mt"
-            fi
-        elif [ -f "$OUT/${key}.failed.log" ] &&
-            cl=$(grep -m1 -oE 'achieved_ops_per_sec=[0-9]+' "$OUT/${key}.failed.log"); then
-            # EMPTY curve ⇒ the achieved rate on the FIRST `Unsustainable` line (the ONLY place
-            # `achieved_ops_per_sec=` appears — RUN VALID carries offered/percentiles, never achieved). grep in
-            # the `&&` condition ⇒ a no-match (grep exit 1) does NOT trip `set -e`; the ceiling stays empty.
-            ceiling="${cl#*=}"
+        # The cell's floor STDOUT: `.floor.log` (PUBLISHED — RUN VALID + RUN INVALID) or `.failed.log`
+        # (empty-curve — all RUN INVALID). ACHIEVED-AT-INVALID = the MAX `achieved_ops_per_sec` over its
+        # `Unsustainable` lines.
+        clog=""
+        [ -f "$OUT/${key}.floor.log" ] && clog="$OUT/${key}.floor.log"
+        [ -z "$clog" ] && [ -f "$OUT/${key}.failed.log" ] && clog="$OUT/${key}.failed.log"
+        if [ -n "$clog" ] &&
+            ai=$(grep -oE 'achieved_ops_per_sec=[0-9]+' "$clog" | sed 's/.*=//' | sort -n | tail -1) &&
+            [ -n "$ai" ]; then
+            ceiling="$ai"
+        fi
+        # FALLBACK (no RUN INVALID ⇒ the whole grid sustained): the highest SUSTAINED offered rate as a
+        # DISCLOSED lower bound. `// empty` ⇒ "" if the field is absent; jq in the `&&` condition cannot abort.
+        if [ -z "$ceiling" ] && [ "$published" -eq 1 ] && [ -s "$OUT/${key}.json" ] &&
+            mt=$(jq -r '.max_throughput_ops_per_sec // empty' "$OUT/${key}.json"); then
+            ceiling="$mt"
         fi
         if printf '%s' "$ceiling" | grep -qE '^[1-9][0-9]*$'; then
             printf '{"class":"%s","ceiling":%s}\n' "$class" "$ceiling" >>"$CEILINGS"

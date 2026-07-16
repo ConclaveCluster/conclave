@@ -173,7 +173,7 @@
       "expect_throttle": "open",
       "demand_millicores": 1000,
       "geometry": "two-pod",
-      "rates": "500,5000,10000,50000,100000"
+      "rates": "250,500,5000,10000,50000,100000"
     },
     {
       "cell": "runc-cpu1-session2pod-backoff",
@@ -219,7 +219,7 @@
       "expect_throttle": "open",
       "demand_millicores": 2000,
       "geometry": "single-pod",
-      "rates": "500,5000,10000,50000,100000"
+      "rates": "250,500,5000,10000,50000,100000"
     },
     {
       "cell": "gvisor-cpumax-cadence-spin",
@@ -380,7 +380,7 @@
       "expect_throttle": "open",
       "demand_millicores": 1000,
       "geometry": "two-pod",
-      "rates": "500,5000,10000,50000,100000"
+      "rates": "250,500,5000,10000,50000,100000"
     },
     {
       "cell": "gvisor-cpu1-session2pod-backoff",
