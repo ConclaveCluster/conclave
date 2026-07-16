@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Self-checking proof of require_preflight's CEILING tooth (L3C-4 BUCKET 2, the M4 mirror / rule 7).
+# Self-checking proof of require_preflight's CEILING and WALL-TIME teeth (L3C-4 BUCKET 2 + § THE B′ MATRIX
+# TIMEOUT, the M4 mirror / rule 7).
 #
-# The tooth REFUSES a quota'd cell whose `2 × min(rates)` exceeds its (runtime|probe|geometry|cpu) class's
-# SMOKE-MEASURED ceiling C, and ACCEPTS one where `2 × min(rates) <= C`. This drives the REAL require_preflight
-# (SOURCED from run-matrix.sh — rule 3: the real function on real bytes, never a re-implemented mirror) with a
-# synthetic PREFLIGHT receipt + a synthetic single-cell MATRIX, toggling only the cell's `rates`.
+# The CEILING tooth REFUSES a quota'd cell whose `2 × min(rates)` exceeds its (runtime|probe|geometry|cpu|idle)
+# class's SMOKE-MEASURED ceiling C, and ACCEPTS one where `2 × min(rates) <= C`. The WALL-TIME tooth
+# (split-variance) additionally REFUSES a ceiling-CLEARING grid whose above-ceiling anchors cannot sweep within
+# the pod deadline. This drives the REAL require_preflight (SOURCED from run-matrix.sh — rule 3: the real
+# function on real bytes, never a re-implemented mirror) with a synthetic PREFLIGHT receipt + a synthetic
+# single-cell MATRIX, toggling only the cell's `rates`.
 #
 # ★ STDERR IS EVIDENCE — never hidden. ★ require_preflight prints its REFUSAL REASON to stderr, so this test
 # BRANCHES on the exit code (never swallowing the failure) and never silences stderr — the evidence-shell guard
@@ -124,11 +127,12 @@ done
 
 # ── IDLE-AXIS arm (design § THE gVISOR DEEP-PARK CEILING fix 1): a session two-pod BACKOFF cell must be gated against its OWN
 #    class ceiling (`…|backoff` = 1071), NOT the CPU-bound SPIN ceiling (250) the old idle-blind key lumped onto
-#    it. The re-ratified grid `250,500,…` has 2×min = 500 ≤ 1071 ⇒ ADMIT. With the idle axis REVERTED, the
-#    lookup would fall to the stale `…|0.5` = 250 revert-trap ⇒ 500 > 250 ⇒ REFUSE. So this arm ADMITS iff the
-#    idle axis holds — the regression guard for the false refusal the fix removed.
+#    it. The trimmed B′ grid `250,500,5000` has 2×min = 500 ≤ 1071 ⇒ the ceiling tooth ADMITS. With the idle axis
+#    REVERTED, the lookup would fall to the stale `…|0.5` = 250 revert-trap ⇒ 500 > 250 ⇒ REFUSE. So this arm
+#    ADMITS iff the idle axis holds — the regression guard for the false refusal the fix removed. (The grid is
+#    the trimmed B′ shape, so it ALSO clears the wall-time tooth — this arm isolates the CEILING-KEY logic.)
 write_preflight 3947 # reset from the malformed arm's last iteration back to the healthy receipt
-write_backoff_matrix "250,500,5000,10000,50000,100000"
+write_backoff_matrix "250,500,5000"
 if ( require_preflight ) >/dev/null 2>"${work}/idle-axis.stderr"; then
     :
 else
@@ -139,4 +143,34 @@ else
     exit 1
 fi
 
-echo "OK: the ceiling tooth ACCEPTS 2×min≤C, REFUSES 2×min>C (naming the ceiling), FAILS CLOSED on a malformed ceiling (naming it not a positive integer), and — via the idle axis — gates a backoff cell against its OWN backoff ceiling, not the spin's"
+# ── WALL-TIME arm (design § THE B′ MATRIX TIMEOUT item 2): the split-variance tooth is INDEPENDENT of the
+#    ceiling tooth — a grid can clear `2×min ≤ C` and still be refused because its ABOVE-ceiling anchors cannot
+#    sweep within the pod deadline. The PRE-TRIM B′ grid (250,500,5000,10000,50000,100000) against the deep-park
+#    backoff ceiling (C=1071) has 2×min=500 ≤ 1071 (ceiling tooth would ADMIT) but projects ~9542s ≫ the 1400s
+#    budget (1500s deadline − 100s overhead) ⇒ the WALL-TIME tooth FIRES (this is FACT B: that grid timed out all
+#    9 matrix runs). The message must NAME the wall-time/deadline (an unreadable refusal is no refusal — RC8).
+write_backoff_matrix "250,500,5000,10000,50000,100000"
+walltime_stderr="${work}/walltime.stderr"
+if ( require_preflight ) >/dev/null 2>"${walltime_stderr}"; then
+    echo "FAIL: require_preflight ADMITTED the pre-trim B′ grid (250,500,5000,10000,50000,100000, ~9542s projected)" >&2
+    echo "      whose 2×min=500 clears the ceiling (1071) but whose above-ceiling anchors CANNOT sweep within the" >&2
+    echo "      pod deadline — the split-variance WALL-TIME tooth did NOT fire (FACT B: this grid timed out 9/9)." >&2
+    exit 1
+fi
+if ! grep -qiE 'wall|deadline' "${walltime_stderr}"; then
+    echo "FAIL: require_preflight refused the pre-trim B′ grid but its message does not NAME the wall-time/deadline. Got:" >&2
+    cat "${walltime_stderr}" >&2
+    exit 1
+fi
+# The TRIMMED grid must ADMIT — BOTH teeth pass: 2×250=500 ≤ 1071 AND ~580s ≤ 1400s.
+write_backoff_matrix "250,500,5000"
+if ( require_preflight ) >/dev/null 2>"${work}/walltime-admit.stderr"; then
+    :
+else
+    echo "FAIL: require_preflight REFUSED the trimmed B′ grid (250,500,5000: ~580s ≤ 1400s, 2×min=500 ≤ 1071) —" >&2
+    echo "      the wall-time tooth is too strict on a grid that fits the deadline. Got:" >&2
+    cat "${work}/walltime-admit.stderr" >&2
+    exit 1
+fi
+
+echo "OK: the ceiling tooth ACCEPTS 2×min≤C, REFUSES 2×min>C (naming the ceiling), FAILS CLOSED on a malformed ceiling (naming it not a positive integer), gates a backoff cell against its OWN backoff ceiling (not the spin's, via the idle axis), and — via the split-variance WALL-TIME tooth — REFUSES a ceiling-clearing grid whose above-ceiling anchors overrun the pod deadline (naming it) while ADMITTING the trimmed grid that fits"

@@ -75,6 +75,11 @@ RATES="${RATES:-5000,10000,50000,100000}"
 SAMPLES="${SAMPLES:-3000000}"
 CADENCE_SECS="${CADENCE_SECS:-20}"
 
+# The per-pod sweep deadline: `wait_pod_phase … Succeeded` caps a floor pod at this many seconds. It is BOTH
+# the real cap enforced in `run_replica` AND the budget the wall-time preflight tooth projects against, so the
+# two cannot drift (a hard-coded 750 beside a hard-coded 1500 is exactly the kind of coupling that rots).
+POD_DEADLINE_SECONDS="${POD_DEADLINE_SECONDS:-1500}"
+
 # The hostPath directories every pod on the node shares (and where the gate runs).
 OUT_DIR_IN_POD="/out"
 FACTS_DIR_IN_POD="/facts"
@@ -90,15 +95,23 @@ DRIVER_CPU="${DRIVER_CPU:-$(jq -r '.driver_cpu' "$MATRIX")}"
 # The port every two-pod cell rendezvouses on.
 PEER_PORT=7777
 
+# A targeted re-run restricts THE ONE ENUMERATION to a single ratified cell (empty ⇒ the whole matrix). Set
+# by `--only-cell <name>` in `main`, read ONLY by `enumerate_executions` so the list-cells / render / run
+# paths cannot diverge on which cells they touch (the RC7 one-enumeration rule).
+ONLY_CELL=""
+
 usage() {
     cat >&2 <<'USAGE'
-usage: run-matrix.sh [--list-cells | --render-manifests <dir> | --run]
+usage: run-matrix.sh [--list-cells | --render-manifests <dir> | --run] [--only-cell <name>]
 
   --list-cells            ONE JSON object per PLANNED EXECUTION (cell × replica × run) on stdout, exit 0.
                           No cluster, no $IMAGE, no kubectl — a pure enumeration cannot need any of them,
                           and if it did, the plan could not be checked BEFORE the money is spent.
   --render-manifests DIR  render every planned execution's manifests into DIR. No cluster, no kubectl.
   --run                   run the matrix (needs $IMAGE, a cluster, and the smoke's PREFLIGHT-OK receipt).
+  --only-cell <name>      restrict the enumeration to the ONE ratified cell <name> (a targeted re-run — still
+                          N replicas × M runs of THAT cell). Composes with any mode; REFUSES a name that
+                          matches no cell in the matrix. Default (absent): the whole matrix.
 USAGE
 }
 
@@ -109,14 +122,31 @@ enumerate_executions() {
     require_tool jq
     [ -f "$MATRIX" ] || probe_die "the RATIFIED matrix $MATRIX is missing — there is nothing to run, and a
   runner that invents its own cell list is precisely the defect (RC7) this file exists to make impossible."
-    jq -c '
+    # `--only-cell` (a targeted re-run) restricts the enumeration to ONE ratified cell; an empty `$ONLY_CELL`
+    # selects EVERY cell — byte-identical to the unfiltered enumeration (`$only == ""` short-circuits the
+    # select). The N-replica × M-run fan-out is UNCHANGED: a single-cell re-run still emits nine executions.
+    local emitted
+    emitted=$(jq -c --arg only "$ONLY_CELL" '
         .replicas as $replicas
         | .runs as $runs
         | .cells[] as $cell
+        | select($only == "" or $cell.cell == $only)
         | range(1; $replicas + 1) as $replica
         | range(1; $runs + 1) as $run
         | $cell + {replica: $replica, run: $run}
-    ' "$MATRIX"
+    ' "$MATRIX")
+    # A `--only-cell` name that matches NOTHING would enumerate zero executions and measure nothing — the M2
+    # empty-run defect one level up. REFUSE it (a typo, never a silent no-op). An empty filter that legitimately
+    # produced no rows would mean an empty matrix, which every other path already treats as nothing to do.
+    if [ -n "$ONLY_CELL" ] && [ -z "$emitted" ]; then
+        probe_die "--only-cell \`$ONLY_CELL\` matches no cell in the ratified matrix $MATRIX. A targeted re-run
+  against a name that is not in the matrix would enumerate ZERO executions and measure nothing. The ratified
+  cells are:
+$(jq -r '.cells[].cell' "$MATRIX" | sed 's/^/    /')
+  Fix the name — do not invent a cell."
+    fi
+    [ -n "$emitted" ] && printf '%s\n' "$emitted"
+    return 0
 }
 
 field() { # <exec-json> <field>
@@ -568,7 +598,7 @@ execute_one() { # <exec-json> <node>
     # ── WAIT on the pod that runs the SWEEP: it is the one that finishes when the MEASUREMENT is over. Poll
     #    (P2-9/12), so a cell that FAILS mid-sweep aborts in ~2 s instead of holding the node for 25 minutes.
     local sweep_phase
-    sweep_phase=$(wait_pod_phase "$floor_pod" 1500 Succeeded)
+    sweep_phase=$(wait_pod_phase "$floor_pod" "$POD_DEADLINE_SECONDS" Succeeded)
     if [ "$sweep_phase" != "Succeeded" ]; then
         printf '  !!! %s: %s did not Succeed (phase=%s) — NOT published.\n' \
             "$key" "$floor_pod" "$sweep_phase" >&2
@@ -771,7 +801,10 @@ require_preflight() {
     # Without it, the SPIN cell's CPU-bound ceiling (session-spin ~558) lumped onto the BACKOFF cell, which
     # PARKS and has a different (deep-park ~1071) ceiling — a false refusal. Classes the smoke recorded NO
     # ceiling for — cpu:max (unquota'd, no class here) and cadence (sweeps no rate) — are SKIPPED, like M4's `none`.
-    local cpu rates min ceiling qclass idle
+    local cpu rates min ceiling qclass idle wall r n_r
+    # The wall-time budget (split-variance tooth below): the pod deadline LESS the disclosed non-sweep overhead
+    # (rendezvous ≤60 s + warmups + artifact write + end-rendezvous ≈ 100 s). Computed once, shared per cell.
+    local wall_budget=$((POD_DEADLINE_SECONDS - 100))
     while IFS= read -r cell_json; do
         cpu=$(field "$cell_json" cpu)
         [ "$cpu" = "max" ] && continue # unquota'd — no ceiling class, and 500k is its D10-ruler overlap
@@ -802,6 +835,51 @@ require_preflight() {
   rate goes RUN INVALID, the curve is EMPTY, and the cell measures nothing (the M2 defect). Re-anchor
   \`rates\` for this class at or below ½ the MEASURED ceiling in $PREFLIGHT and re-ratify — do NOT route
   around it."
+        fi
+
+        # ★ WALL-TIME PREFLIGHT TOOTH — SPLIT-VARIANCE (design § THE B′ MATRIX TIMEOUT, item 2) ★ — THE SWEEP
+        # MUST FIT THE POD DEADLINE. A cell's per-anchor cost splits on where the anchor sits vs its class
+        # ceiling C, because the two regimes carry DIFFERENT box-variance:
+        #   * RATE-BOUND anchors (2r ≤ C): the pacer clocks the sends at exactly r/s, so the cost is n(r)/r with
+        #     NO margin — a DETERMINISTIC, box-INDEPENDENT quantity (proven: the 963 s projection for
+        #     session2pod-spin matched that cell's own smoke HOST-WINDOW observed_ns to 0.2 %). Cheap to keep.
+        #   * CEILING-BOUND anchors (2r > C): the class pins at ≈C REGARDLESS of the offered rate, so the cost is
+        #     n(r)/C — and THIS is where a slower box bites, so budget for C HALVING: 2 × n(r)/C.
+        # REFUSE unless `Σ_{2r≤C} n(r)/r + 2·Σ_{2r>C} n(r)/C ≤ pod_deadline − 100`. The pre-trim B′ grid projects
+        # ~9224 s against C≈1109 (and TIMED OUT all 9 runs); the trimmed grid projects ~570 s; session2pod-spin's
+        # 100,250,5000 projects ~1226 s and STAYS (its low anchors are rate-bound valid data — NOT B′'s redundant
+        # above-ceiling points). samples_for_rate(r,N) = min(N, max(SAMPLE_FLOOR, r × MAX_MEASURE_SECONDS)) —
+        # harness.rs:224 is the authority (SAMPLE_FLOOR :65 = 50000, MAX_MEASURE_SECONDS :58 = 30); the Rust
+        # computes the real per-rate n at run time, this is the offline projection. Integer-exact; each rate
+        # fail-closed as a positive integer; C already validated above; the offline mirror is
+        # `bench/tests/l3c_matrix_manifest.rs` (rule 7).
+        local sample_floor=50000 max_measure_seconds=30
+        wall=0
+        for r in $(printf '%s' "$rates" | tr ',' ' '); do
+            printf '%s' "$r" | grep -qE '^[1-9][0-9]*$' || probe_die "WALL-TIME / B′: cell \`$cell_name\` has a
+  non-integer offered rate \`$r\` in grid \`$rates\` — a rate we cannot read as a positive integer cannot be
+  projected against the pod deadline. Fail CLOSED; re-ratify."
+            n_r=$((r * max_measure_seconds))
+            [ "$n_r" -lt "$sample_floor" ] && n_r=$sample_floor
+            [ "$n_r" -gt "$SAMPLES" ] && n_r=$SAMPLES
+            if [ "$((r * 2))" -le "$ceiling" ]; then
+                # RATE-BOUND (2r ≤ C): deterministic pacing, no margin.
+                wall=$((wall + n_r / r))
+            else
+                # CEILING-BOUND (2r > C): pinned at ≈C; budget for C halving on a slower box (2 × n(r)/C).
+                wall=$((wall + 2 * (n_r / ceiling)))
+            fi
+        done
+        printf '  WALL-TIME (split-variance): %s sweeps %s against C=%s ⇒ ~%ss (must be ≤ %ss = %ss deadline − 100s overhead)\n' \
+            "$cell_name" "$rates" "$ceiling" "$wall" "$wall_budget" "$POD_DEADLINE_SECONDS"
+        if [ "$wall" -gt "$wall_budget" ]; then
+            probe_die "WALL-TIME / B′ (design § THE B′ MATRIX TIMEOUT): cell \`$cell_name\` sweeps grid \`$rates\`
+  against its class \`$qclass\` ceiling of ${ceiling} ops/s ⇒ a split-variance projected sweep of ~${wall}s, MORE
+  than the ${wall_budget}s budget (${POD_DEADLINE_SECONDS}s pod deadline − 100s non-sweep overhead). Each anchor
+  above ½C pins at ≈${ceiling} ops/s and costs 2×n(r)/${ceiling}s, so the sweep OVERRUNS the deadline and TIMES
+  OUT (FACT B: the pre-trim B′ grid projected ~9224s and timed out all 9 runs). Trim the grid so its
+  above-ceiling anchors fit the budget, and re-ratify — do NOT raise the pod deadline to route around a class
+  that cannot sweep the grid in time."
         fi
     done < <(jq -c '.cells[]' "$MATRIX")
 
@@ -840,6 +918,28 @@ EOF
 }
 
 main() {
+    # Lift the optional `--only-cell <name>` filter out of the args from ANY position, leaving the MODE ($1)
+    # and its operand (`--render-manifests`'s DIR at $2) exactly where the case below expects them. `set -u` is
+    # on, so re-set the positionals through a guarded empty-array expansion (bash 3.2-safe).
+    local -a rest=()
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+        --only-cell)
+            ONLY_CELL="${2:?--only-cell requires a cell name}"
+            shift 2
+            ;;
+        *)
+            rest+=("$1")
+            shift
+            ;;
+        esac
+    done
+    if [ "${#rest[@]}" -gt 0 ]; then
+        set -- "${rest[@]}"
+    else
+        set --
+    fi
+
     case "${1:---run}" in
     --list-cells)
         enumerate_executions

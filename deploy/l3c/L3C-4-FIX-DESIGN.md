@@ -385,6 +385,117 @@ provenance, HEAD moves freely). ALL of these are required before `run-matrix.sh 
    positive control resolves cpu=3.5 gVisor schedulability on a better sample (disclosed, never gated).
 Consult the architect only on a TRIPPED WIRE or a disclosed anomaly OUTSIDE reads 4/5.
 
+## ★ THE B′ MATRIX TIMEOUT — two stacked defects (FACT B proven, OPEN A pre-registered) + the wall-time tooth ★
+The first D16 matrix run (`d786928` tree, digest `c0da700`) completed **33/34 cells at N=3×M=3 (297 executions),
+cluster torn down clean**. ONE cell — `gvisor-cpu05-session2pod-backoff`, the headline gVisor deep-park B′ — FAILED
+all 9 runs (`phase=Timeout`, floor pod hit the 1500 s `wait_pod_phase … Succeeded` cap, run-matrix.sh:571). The
+`.failed.log`s carry rendezvous (restamps=0) then ZERO RUN lines. Root cause = TWO STACKED DEFECTS; fixing one alone
+cannot make the cell pass (architect advisory, arch-smoke):
+
+**FACT B (PROVEN by arithmetic — the MASKED defect): a ceiling-pinned cell's full matrix sweep cannot fit the
+1500 s cap, BY CONSTRUCTION.** The smoke exports `SAMPLES=200000` (smoke.sh:59-60, "proves the pipeline, not the
+tail"); the matrix runs `SAMPLES=3000000` (run-matrix.sh:75). DEBT-4's per-rate budget `n = min(SAMPLES,
+max(50k, offered×30))` ASSUMES `achieved ≈ offered` — but a deep-park cell pins at `achieved ≈ C ≈ 1109` REGARDLESS
+of offered, so wall-per-point = `n / C`. For the B′ grid:
+- SMOKE (n capped at 200k): 250→200s, 500→100s, 5000→140s, 10000/50000/100000→~187s each = **≈1001 s ≈ 16.7 min —
+  matches the observed 16.3-min window, authenticating the model.**
+- MATRIX (n up to 3M): 250→200s, 500→100s, 5000→140s, 10000→280s, **50000→n=1.5M→1400s**, **100000→n=3M→2799s** =
+  **≈4919 s ≈ 82 min ≫ 1500 s.** The 50000-point ALONE nearly consumes the cap. **A perfectly healthy cell fails
+  9/9, and FF5 structurally could not have caught it** (it validated a 200k-sample wall-profile the matrix does not
+  run). This is a real scope-limit of the calibration phase — the wall-time tooth below mechanizes it away.
+
+**OPEN A — RETRACTED (a PHANTOM; there is no second defect; FACT B is the COMPLETE explanation).** An initial reading
+noted FACT B predicts three RUN lines (250/500/5000) before the cap, yet the `.failed.log`s carry ZERO — and both the
+lead and the consultant hypothesised a second defect (the subject crawling <33/s at the 250 anchor; the third
+rule-8-adjacent inference error this campaign). **Wrong.** The mechanism, authenticated from source: floor's RUN lines
+are **DEFERRED NOTES** — `run_probe` builds a ready-to-print machine line per rate (`harness.rs:230`, :321-337) and
+floor prints the WHOLE BATCH only AFTER the sweep returns (`floor.rs:676`; stdout is a LineWriter, `floor.rs:125`, so
+this is NOT a SIGKILL buffer-loss). A floor killed mid-sweep prints ZERO RUN lines no matter how many points
+completed. With achieved ≈1109, points 250/500/5000/10000 completed SILENTLY by t≈705 s and the pod died ~795 s into
+the @50000 point — EXACTLY FACT B's arithmetic. **The subject was HEALTHY throughout.** Consequence: the re-run needs
+NO attended "discriminator" (there is nothing to discriminate) — a glance at the hostfacts on the first execution is
+near-free confirmation, optional not load-bearing. The real thing this exposed is **floor's ZERO mid-sweep
+observability** — the deferred printing that MANUFACTURED both phantom theories — addressed by the streaming slice in
+item 5.
+
+**THE FIX SET (measurement-integrity-correct; all host-side — NO image rebuild, digest c0da700 stands):**
+1. **Trim the B′ grid to `250,500,5000`.** NOT a concession — it applies the ALREADY-RATIFIED bucket-2 rule ("exactly
+   ONE above-ceiling anchor; rates ≫ C all achieve ≈C ⇒ redundant, expensive records") to the one cell that was
+   grandfathered with FOUR above-ceiling anchors. Its spin sibling already has this shape (`100,250,5000`). Post-trim
+   sweep ≈440 s ≪ 1500 s. Ratify + oracle rows. The runc backoff twins STAY (shallow C≈38.7k/52.6k, full sweeps fit
+   ~480 s, published 9/9).
+2. **★ SPLIT-VARIANCE WALL-TIME PREFLIGHT TOOTH (the mechanization — kills this defect class).** For every cell whose
+   class has a receipt ceiling `C`, require
+   **`Σ_{r ≤ C/2} n(r)/r  +  2 × Σ_{r > C/2} n(r)/C  ≤  pod_cap − 100`** (integer arithmetic; DEBT-4 `n(r)` + the
+   receipt's measured `C`). **THE MODEL (write the ratio):** the ½-cap margin exists to absorb CEILING VARIANCE (a
+   slower box stretches ceiling-bound points ∝ 1/C), but a SUSTAINED anchor's wall is `n/R`, set by the open-loop
+   PACING CLOCK and box-INDEPENDENT — **structural to D3** (the CO-corrected probe emits at the scheduled rate `R`
+   regardless of box speed, as long as the box keeps up — which a sustained anchor does), and CORROBORATED by impl's
+   cross-check: projected `gvisor-cpu05-session2pod-spin` 963 s vs the smoke's observed `HOST-WINDOW` ~965.6 s
+   (**~0.2%** — that precision is only possible because most of the wall is deterministic pacing; a corroborating
+   cross-check of impl's read, NOT a gated `[E:…]` world-fact). A flat margin on the
+   DETERMINISTIC part manufactures a FALSE POSITIVE (@750 it refused session2pod-spin's 700 s of pure clock, a cell
+   that PUBLISHED 9/9 at ~963 s). The split gives the 2× (assume-`C`-halves) margin ONLY to ceiling-bound rates
+   (`r > C/2` — where the box can hurt you) and NONE to the rate-bound anchors (`r ≤ C/2`, which stay rate-bound even
+   if `C` halves — the SAME variance envelope the ceiling-anchor rule already uses to ratify sustained anchors ≤ C/2,
+   so the two teeth now share ONE model, not two constants). The `−100 s` covers non-sweep overhead (rendezvous wait
+   ≤60 s, 512-op warmups, artifact write, end-rendezvous — disclosed, not tuned). **Verdicts:** session2pod-spin
+   700+528 = **1228 ≤ 1400 ⇒ ADMIT** (healthy, on principle not a bent constant); B′ pre-trim 300+8924 = **9224 ⇒
+   REFUSE**; B′ trimmed 300+270 = **570 ⇒ ADMIT**; runc twins ≈592 ⇒ ADMIT (published 9/9, consistent). Lives in
+   `require_preflight` (reads the live receipt); the offline oracle mirrors it. **REJECTED (A) trimming
+   session2pod-spin** (discarding a unique VALID low point to satisfy a margin the mechanism MISAPPLIED — the
+   guard's error is not the cell's, the ≤125-vs-spin-ceiling shape rejected before). **REJECTED (B) a flat 80%
+   threshold** (no variance model — admits the healthy cell by COINCIDENCE of where 963 falls, and would false-
+   NEGATIVE a hypothetical 1200 s pure-ceiling grid that DOUBLES to 2400 s when `C` halves). **COVERAGE (disclosed):**
+   the tooth guards ONLY classes with a smoke-MEASURED ceiling (`skip-if-unmeasured`, the M4 pattern the ceiling
+   tooth already uses) — so a hypothetical deep-park timeout in a NON-`SMOKE_CELLS` class (e.g.
+   `gvisor-cpu1-session2pod-backoff`, which keeps the 100000 anchor) is NOT caught OFFLINE; it is backstopped only by
+   the live 1500 s pod cap (fail-fast). Empirically benign — that cell published 9/9 in run 1 (cpu=1 does not
+   deep-park) — and consistent with the ceiling tooth's identical coverage + DEBT-19's disclosed-guard-gap spirit.
+3. **VERIFY log capacity** — the trimmed total ops vs `LOG_CAPACITY=64 MiB` (`session_log_capacity_for_sweep`); the
+   runc twins' 9/9 pass is evidence 64 MiB suffices, but compute it; if the PRE-trim sweep exceeded it that is a third
+   latent defect the trim also removes — one line either way.
+   **COMPUTED (impl-rendezvous, `session_log_capacity_for_sweep` = `Σ_rates (WARMUP=512 + samples_for_rate(r,3M))×24 B + 64 KiB slack`):**
+   - **Trimmed B′ `250,500,5000`** = (50512+50512+150512)×24 + 65536 = **6,102,400 B ≈ 5.82 MiB ≪ 64 MiB (11× headroom)** —
+     fits clean, NO overflow at any anchor. This is the co-equal evidence with the runc twins' 9/9.
+   - **PRE-trim B′ `250,500,5000,10000,50000,100000`** = 5,053,072 rt ×24 + 65536 = **121,339,264 B ≈ 115.7 MiB > 64 MiB** —
+     the predicted THIRD latent defect. The two-pod B′ node log is the FLAT `--log-capacity 64 MiB` (`run-matrix.sh:271`),
+     NOT the single-pod path's workload-exact `session_log_capacity_for_sweep`, so the 100000 anchor (3 M appends = 72 MB
+     alone) would `LogFull` mid-point. It was MASKED because FACT-B's timeout killed the pod at the 50000 anchor — cumulative
+     through 50000 is only 2,052,560 rt = **46.98 MiB < 64 MiB**, so the pod died BEFORE reaching the overflowing 100000
+     point. The trim removes BOTH the timeout and the latent `LogFull`; the trimmed sweep never approaches 64 MiB.
+4. **REJECTED: raising the pod cap to ~90 min** — ~12 node-hours across 9 runs collecting queue-growth at 46–93× above
+   the cell's ceiling (NOT tail evidence) for four redundant measurements of the same `C`.
+5. **DEFERRED to a future floor slice (`DEBT-20` — demand-gated, full loop): the LOSSLESS bail + streaming
+   observability.** The full-n unsustainable run is NOT pure waste — its achieved IS the long-window ceiling
+   measurement. The real waste is (i) measuring the same `C` at 2–4 redundant offered rates (KILLED NOW by the
+   one-anchor trim) and (ii) 22–45 min where ~3 min gives the same `C` within noise (a LATER fix). A heuristic bail
+   (achieved < offered/2 after X%) could MISCLASSIFY a marginally-sustainable run that recovers — worse than wasted
+   time. The PROVABLY LOSSLESS form: stop when `elapsed > 1.0204×(n/R) + 1/R` (the maximum legal completion time — past
+   it, even infinite catch-up leaves total > max, so the verdict is ALREADY Unsustainable). It changes NOTHING on any
+   sustainable run or any committed baseline's valid curve; `@100000` it bails at ~31 s vs 45 min. PAIRED with the
+   observability fix the OPEN-A phantom exposed: **print each RUN line AS its rate completes** (streaming, not deferred
+   to `floor.rs:676`), so a mid-sweep death never again erases the progress record and manufactures phantom stalls.
+   Both touch the MEASURED binary (floor = the D10 recorder) ⇒ rebuild + re-smoke + a no-behavior-change-on-valid
+   proof — all UNNECESSARY for this re-run, which the trim already unblocks.
+
+**RE-RUN MECHANICS + INSTRUMENTATION (to authenticate/discriminate OPEN A):**
+- Re-run ONLY this cell via a new `--only-cell` filter on `enumerate_executions`; fresh 3-node cluster (the
+  `node_count==replicas` assert forces N=3×M=3), digest `c0da700` REUSED (host-side changes only). The 33 published
+  cells' evidence is untouched.
+- **No new smoke is required by FF5's letter**: the receipt is digest-valid, the trimmed grid is a strict SUBSET of
+  smoke-validated behavior on this exact cell (250/500 sustained, 5000-goes-invalid — all three smokes), and the new
+  tooth is OFFLINE (run it against the EXISTING receipt before the cluster goes up). If the board is uneasy, the
+  $0.50 smoke is cheap insurance — operator's call.
+- **Confirmation only (OPEN A retracted — nothing to discriminate):** the trim makes the healthy cell fit; the re-run
+  should PASS 34/34. A near-free glance at the collector's 20 Hz hostfacts on the first execution confirms the healthy
+  profile (usage tracking the ~1109/s deep-park serve; `throttled` present as expected for a quota'd cell). Optional,
+  not load-bearing.
+- **PRE-REGISTERED (FACT B ⇒ healthy cell ⇒ expect PASS):** post-trim the sweep is ≈435 s ≪ 1500 s ⇒ **34/34**
+  expected, and the new wall-time tooth ADMITS the trimmed grid while it would have REFUSED the pre-trim one (so the
+  tooth is exercised live, not only offline). A post-trim STALL would be a genuine SURPRISE against FACT B — it would
+  fail FAST (≤1500 s), and ONLY then would attended `cpu.stat` evidence become load-bearing. Not expected.
+
 ## Traceability
 D16 (containerized characterization) · D13 (idle: the ceilings/anchors are the parked-vs-spin evidence) · D17 (the
 above-ceiling shed record) · D9 (runtime-aware demand) · D11 (unprivileged; readOnly hostPath) · D14 (self-sizing request

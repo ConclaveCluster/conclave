@@ -44,6 +44,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use conclave_bench::env::label_millicpu;
+use conclave_bench::harness::samples_for_rate;
 use serde::Deserialize;
 
 /// The RATIFIED matrix — the PLAN, in a form an oracle can read.
@@ -150,15 +151,39 @@ fn manifest() -> Manifest {
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{} must parse as the ratified matrix: {e}", path.display()))
 }
 
+/// Runs `run-matrix.sh --list-cells` offline (no cluster, no image, no kubectl), optionally under an
+/// `--only-cell <name>` filter, returning the RAW process result — so a caller can assert BOTH the success
+/// path (parsed executions) and the fail-closed path (a name that matches no cell must exit non-zero, never
+/// silently enumerate nothing). `--only-cell` composes with `--list-cells` at any position.
+fn list_cells_raw(only_cell: Option<&str>) -> std::process::Output {
+    let script = deploy_dir().join("run-matrix.sh");
+    let mut cmd = Command::new("bash");
+    cmd.arg(&script).arg("--list-cells").env_remove("IMAGE");
+    if let Some(name) = only_cell {
+        cmd.arg("--only-cell").arg(name);
+    }
+    cmd.output().expect("bash must be invocable")
+}
+
+/// Parse `--list-cells` stdout — one planned execution as JSON per non-empty line.
+fn parse_executions(stdout: &[u8]) -> Vec<Execution> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|e| {
+                panic!(
+                    "every line of `--list-cells` must be ONE planned execution as JSON, carrying the same \
+                     fields as the ratified manifest plus `replica` and `run`: {e}\nline: {line}"
+                )
+            })
+        })
+        .collect()
+}
+
 /// The runner's OWN enumeration of what it will execute. Pure: no cluster, no image, no kubectl.
 fn enumerated() -> Vec<Execution> {
-    let script = deploy_dir().join("run-matrix.sh");
-    let output = Command::new("bash")
-        .arg(&script)
-        .arg("--list-cells")
-        .env_remove("IMAGE")
-        .output()
-        .expect("bash must be invocable");
+    let output = list_cells_raw(None);
     let printed = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -171,18 +196,7 @@ fn enumerated() -> Vec<Execution> {
          will you run?` cannot be checked against the plan before the money is spent, which is precisely when \
          checking it is worth anything;\nprinted: {printed}"
     );
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            serde_json::from_str(line).unwrap_or_else(|e| {
-                panic!(
-                    "every line of `--list-cells` must be ONE planned execution as JSON, carrying the same \
-                     fields as the ratified manifest plus `replica` and `run`: {e}\nline: {line}"
-                )
-            })
-        })
-        .collect()
+    parse_executions(&output.stdout)
 }
 
 /// PROVES (**★ CLAUDE.md rule 7 ★**): the runner's ENUMERATED CELL LIST equals the RATIFIED list, exactly —
@@ -240,6 +254,87 @@ fn the_runners_enumerated_cell_list_equals_the_ratified_matrix_manifest() {
     assert!(
         !ratified.is_empty(),
         "an empty matrix trivially equals an empty enumeration — the manifest must ratify some cells"
+    );
+}
+
+/// PROVES (FIND-1): the `--only-cell <name>` targeted-re-run filter (task #76) selects EXACTLY that cell's
+/// planned executions and FAILS CLOSED on an unknown name — offline, over the SAME `enumerate_executions` a
+/// `--run` uses, so a broken filter is caught before a paid DEBT-7 re-run mis-targets or silently measures
+/// nothing. Nothing else tested this path.
+///
+/// ANTI-FAKE — a stub or a regressed filter cannot pass:
+///  * (a) A filter that IGNORED the name (no-op) emits the whole 306-row matrix ⇒ the `== per_cell` check
+///    reds; one that COLLAPSED the N×M fan-out emits `< 9` ⇒ also reds.
+///  * (b) A filter that silently NO-OPPED on an unknown name (enumerated zero, exit 0) is the M2 empty-run
+///    defect ⇒ the non-zero-exit + `matches no cell` check reds it. A typo must be a STOP, not a no-op.
+///  * (c) The union of every single-cell filter must RECONSTRUCT the unfiltered enumeration byte-for-byte
+///    (multiset of FULL execution keys) ⇒ the filter PARTITIONS the matrix: no cell dropped, duplicated, or
+///    mutated. A filter that pinned one cell, or leaked a neighbour, breaks the reconstruction.
+#[test]
+fn the_only_cell_filter_selects_exactly_that_cells_executions_and_fails_closed_on_an_unknown_name() {
+    let manifest = manifest();
+    let per_cell = (manifest.replicas * manifest.runs) as usize;
+
+    // (a) + (c): every ratified cell, filtered, yields EXACTLY its own N×M executions, and the union across
+    // all cells reconstructs the unfiltered enumeration.
+    let mut reconstructed: Vec<String> = Vec::new();
+    for cell in &manifest.cells {
+        let out = list_cells_raw(Some(&cell.cell));
+        assert!(
+            out.status.success(),
+            "`--list-cells --only-cell {}` must exit ZERO for a RATIFIED cell (offline, no cluster):\n{}{}",
+            cell.cell,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let execs = parse_executions(&out.stdout);
+        assert_eq!(
+            execs.len(),
+            per_cell,
+            "`--only-cell {}` must enumerate EXACTLY replicas×runs = {per_cell} executions — a filter that \
+             emitted the whole matrix (ignored the name) or fewer than N×M (collapsed the fan-out) is the \
+             defect this guards; got {}",
+            cell.cell,
+            execs.len()
+        );
+        for e in &execs {
+            assert_eq!(
+                e.cell.cell, cell.cell,
+                "`--only-cell {}` emitted an execution for a DIFFERENT cell `{}` — the filter selected the \
+                 wrong rows",
+                cell.cell, e.cell.cell
+            );
+        }
+        reconstructed.extend(execs.iter().map(Execution::key));
+    }
+    reconstructed.sort();
+    let mut unfiltered: Vec<String> = enumerated().iter().map(Execution::key).collect();
+    unfiltered.sort();
+    assert_eq!(
+        reconstructed, unfiltered,
+        "the union of every single-cell `--only-cell` enumeration must be BYTE-IDENTICAL (multiset of full \
+         execution keys) to the unfiltered `--list-cells` — the filter must PARTITION the matrix, never drop, \
+         duplicate, or mutate an execution"
+    );
+
+    // (b) FAIL-CLOSED: a name in NO cell must ABORT non-zero and NAME the miss — never enumerate zero
+    // executions and silently measure nothing on a paid re-run (the M2 empty-run defect; a typo is a stop).
+    let bogus = "no-such-cell-xyz";
+    assert!(
+        !manifest.cells.iter().any(|c| c.cell == bogus),
+        "test bug: the bogus name accidentally matches a real cell"
+    );
+    let out = list_cells_raw(Some(bogus));
+    assert!(
+        !out.status.success(),
+        "`--only-cell {bogus}` (a name in NO cell) must EXIT NON-ZERO — a targeted re-run against a typo that \
+         enumerated zero executions would measure nothing while looking like success (M2 empty-run)"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("matches no cell"),
+        "the refusal must NAME the failure (`… matches no cell …`) so the operator sees a typo, not a silent \
+         empty run; stderr: {stderr}"
     );
 }
 
@@ -713,11 +808,16 @@ const RATIFIED_RATES: &[(&str, &str)] = &[
     // never observed, never asserted. ★ ONE UNIFORM RE-ANCHOR RULE (PREFLIGHT MEMBERSHIP): every gated backoff
     // cell carries a 250-lowest — cross-runtime COMPARABILITY where a twin exists, OPEN-HYPOTHESIS INSURANCE
     // everywhere. ★
-    //  * `gvisor-cpu05-session2pod-backoff` — REAL deep-park margin: 2×500 = 1000 vs C ≈ 1072 is only ~7% (no
-    //    margin), so 250 buys real headroom above the gVisor deep-park ceiling.
-    //  * `runc-cpu05-session2pod-backoff` — LEG 1 (comparability): shares both low anchors (250,500) with its
-    //    gVisor twin, so the ~36× runtime split is measured on IDENTICAL inputs. Its own ceiling is shallow
-    //    (~38,741, clearing even the original 2×500=1000 gate by ~38×) — not deep-park margin.
+    //  * `gvisor-cpu05-session2pod-backoff` — the 250 LOWEST is REAL deep-park margin (2×500 = 1000 vs C ≈ 1072
+    //    is only ~7%, no margin), AND the grid is TRIMMED to `250,500,5000` — ONE above-ceiling anchor, the
+    //    bucket-2 rule its spin sibling `100,250,5000` already followed. The pre-trim FOUR above-ceiling anchors
+    //    (10000/50000/100000) are CEILING-BOUND at the deep-park C, so the sweep ran ~82 min and TIMED OUT the
+    //    1500 s pod (the B′ MATRIX TIMEOUT, FACT B — 9/9 died); post-trim ≈ 570 s ≪ 1500. See the split-variance
+    //    oracle (`the_split_variance_tooth_admits_the_trimmed_b_prime_grid_but_refuses_the_pre_trim`) below.
+    //  * `runc-cpu05-session2pod-backoff` — LEG 1 (comparability): shares its low anchors `250,500,5000` with the
+    //    (now-trimmed) gVisor twin, so the ~36× runtime split is measured on IDENTICAL inputs. Its own ceiling is
+    //    shallow (~38,741) so its high anchors are cheap (fit in time) — it keeps the full grid; not deep-park
+    //    margin.
     //  * `runc-cpu1-session1pod-backoff` — LEG 2 ALONE (insurance, LOAD-BEARING, not a hedge): its comparability
     //    leg is VACUOUS — single-pod session is runc-only (M9), no gVisor twin, and the quota-matched
     //    `runc-cpu1-session2pod-backoff` kept 500. Since bistability is a DISCLOSED OPEN HYPOTHESIS, a runc
@@ -728,7 +828,8 @@ const RATIFIED_RATES: &[(&str, &str)] = &[
     //    preflight's skip-if-unmeasured never touches them ⇒ they KEEP 500 (which sustained twice — the B′
     //    result), bound in the render/enumeration tests, not in this ceiling-anchored table.
     // Each gated cell is gated against its OWN idle-keyed `…|backoff` slot, never the spin `…|spin`=558.
-    ("gvisor-cpu05-session2pod-backoff", "250,500,5000,10000,50000,100000"),
+    // (gVisor B′ is TRIMMED to 250,500,5000 — the B′ MATRIX TIMEOUT fix; the runc twins keep the full grid.)
+    ("gvisor-cpu05-session2pod-backoff", "250,500,5000"),
     ("gvisor-cpu05-ring", "1000,5000,10000,50000,100000"),
     ("runc-cpu05-ring", "1000,5000,10000,50000,100000"),
     ("runc-cpu05-tcp", "500,1000,2000,5000,10000,50000,100000"),
@@ -763,6 +864,58 @@ const GVISOR_CPU05_CEILINGS: &[(&str, u64)] = &[
 /// The campaign's offered-rate floor (below it a rate is a below-ceiling sustainability anchor or B′ parked
 /// insurance, never a mainline point). Mirrors the `5000` the render guard uses.
 const CAMPAIGN_FLOOR: u64 = 5000;
+
+/// The matrix's per-cell sample ceiling (`--n`) — `run-matrix.sh:75` `SAMPLES="${SAMPLES:-3000000}"`.
+const MATRIX_SAMPLES: u64 = 3_000_000;
+
+/// The floor-sweep pod's wall-clock cap — `run-matrix.sh:601` `wait_pod_phase … "$POD_DEADLINE_SECONDS"
+/// Succeeded`, whose value flows from the shared `POD_DEADLINE_SECONDS` (`:81`, default 1500 — the literal is
+/// no longer beside the tooth, so the cap and the budget it feeds cannot drift). A cell whose sweep exceeds
+/// this TIMES OUT (the B′ FACT B: all 9 runs died).
+const POD_SWEEP_CAP_SECS: u64 = 1500;
+
+/// The gVisor cpu=0.5 session2pod BACKOFF deep-park ceiling C (design § THE B′ MATRIX TIMEOUT / FACT B,
+/// [E:smoke-06]): the parked node cannot answer faster than ~1109 ops/s, so a high OFFERED rate's ACHIEVED rate
+/// is capped at C — the CEILING-BOUND regime the split model charges at `2×n(r)/C`. (The exact draw varies
+/// ~1071-1109 between N=1 smokes; the verdicts below hold across that whole range by wide margins — C is a
+/// comparand for a TIME budget, not a gated tail, so its N=1 wobble is immaterial.)
+const GVISOR_DEEP_PARK_CEILING: u64 = 1109;
+
+/// The sweep-time tooth's BUDGET: the pod cap minus a ~100 s fixed overhead (pod schedule + image start +
+/// connect), per the architect's split-variance model. `run-matrix.sh`'s tooth REFUSES a cell whose modelled
+/// sweep exceeds this.
+const SWEEP_BUDGET_SECS: f64 = POD_SWEEP_CAP_SECS as f64 - 100.0;
+
+/// The SPLIT-VARIANCE modelled sweep seconds for `grid` at ceiling `c` (design § THE B′ MATRIX TIMEOUT, the
+/// architect's model that replaced the mis-modelled flat ½ tooth):
+///  * a RATE-BOUND anchor (`r ≤ c/2`) paces DETERMINISTICALLY at `n(r)/r` — NO margin (the pacer sets the rate).
+///  * a CEILING-BOUND anchor (`r > c/2`) is charged `2 × n(r)/c` — the 2× is the variance margin (the deep-park
+///    ceiling can HALVE between N=1 runs, so budget for the worse draw).
+///
+/// `n(r)` is the DEBT-4 per-rate budget `samples_for_rate(r, MATRIX_SAMPLES)`. This is the arithmetic
+/// `run-matrix.sh`'s sweep-time preflight tooth enforces (`run-matrix.sh:867` `wall += n_r / r`,
+/// `:870` `wall += 2 * (n_r / ceiling)`); the tests below are its OFFLINE mirror.
+///
+/// INT-vs-FLOAT (verdict-level, not bit-exact): the runtime tooth is bash INTEGER — each term is FLOORED
+/// (`:853` self-describes as "Integer-exact") — while this mirror is `f64`. Per anchor the float is an
+/// UPPER BOUND on the integer (`n/r ≥ ⌊n/r⌋`; `2·n/c ≥ 2·⌊n/c⌋` since `⌊n/c⌋ ≤ n/c`), so their per-anchor
+/// gap is `< 2 s` and the mirror's TOTAL is `≥` the tooth's. Hence a float ADMIT (`≤ budget`) is
+/// CONSERVATIVE — the smaller integer projection admits too, never the reverse — and every REFUSE asserted
+/// below clears the budget by thousands of seconds (pre-trim B′ ≈ 9227 s float / 9224 s int vs the 1400 s
+/// budget), far past that sub-2 s/anchor gap. So the verdict is identical on every ratified cell; the
+/// integer projection was reconciled anchor-for-anchor with the tooth's author (rule 8).
+fn sweep_wall_secs_split(grid: &[u64], c: u64) -> f64 {
+    grid.iter()
+        .map(|&r| {
+            let n = samples_for_rate(r, MATRIX_SAMPLES) as f64;
+            if r <= c / 2 {
+                n / r as f64 // rate-bound: deterministic pacing, no margin.
+            } else {
+                2.0 * n / c as f64 // ceiling-bound: 2× variance margin (C may halve).
+            }
+        })
+        .sum()
+}
 
 /// Parse a `rates` CSV into ascending `u64`s (panics on a malformed grid — a ratified grid must be numbers).
 fn parse_rates(name: &str, csv: &str) -> Vec<u64> {
@@ -1023,5 +1176,143 @@ fn the_backoff_session_cell_resolves_its_own_idle_keyed_ceiling_slot_not_the_spi
          idle-keyed ceiling classes — else the spin ceiling (558) gates the backoff cell (2×500 > 558), the M2 \
          defect the L3C-4 idle-key fix removed. They share everything but idle, so ONLY the idle axis in the \
          class key keeps them apart."
+    );
+}
+
+/// PROVES (rule 7, the L3C-4 B′ MATRIX TIMEOUT fix — the OFFLINE MIRROR of run-matrix.sh's SPLIT-VARIANCE
+/// sweep-time preflight tooth): under the gVisor deep-park ceiling, the TRIMMED gVisor backoff grid
+/// `[250,500,5000]` sweeps within the budget, while the PRE-TRIM 6-anchor grid blows ~6× past it — so the tooth
+/// that refuses the pre-trim grid is arithmetically REAL, and the trim is arithmetically NECESSARY.
+///
+/// ★ THE RATIO ★ In the split model a CEILING-BOUND anchor (`r > C/2`, here every rate ≥ 5000 at C≈1109) is
+/// charged `2×n(r)/C` — the pre-trim grid's 100000 anchor ALONE is `2×samples_for_rate(100000,3M)/1109 =
+/// 2×3_000_000/1109 ≈ 5410 s`, already ~4× the 1400 s budget (the B′ 82-minute timeout, FACT B — 9/9 runs died).
+/// The trim to the ratified `[250,500,5000]` (one above-ceiling anchor — the bucket-2 rule its spin sibling
+/// `100,250,5000` already followed) brings it to ≈ 570 s ≤ 1400. The exact-match `RATIFIED_RATES` test binds the
+/// CELL to the trimmed grid; THIS binds the ARITHMETIC that makes the trim mandatory.
+#[test]
+fn the_split_variance_tooth_admits_the_trimmed_b_prime_grid_but_refuses_the_pre_trim() {
+    let trimmed: &[u64] = &[250, 500, 5000];
+    let trimmed_secs = sweep_wall_secs_split(trimmed, GVISOR_DEEP_PARK_CEILING);
+    assert!(
+        trimmed_secs <= SWEEP_BUDGET_SECS,
+        "the TRIMMED gVisor backoff grid {trimmed:?} must ADMIT (split-model sweep ≤ {SWEEP_BUDGET_SECS} s) at \
+         the deep-park ceiling {GVISOR_DEEP_PARK_CEILING}: {trimmed_secs:.0} s. If this reds, the trim no longer \
+         fits and the B′ cell times out on the paid cluster again."
+    );
+
+    let pre_trim: &[u64] = &[250, 500, 5000, 10000, 50000, 100000];
+    let pre_trim_secs = sweep_wall_secs_split(pre_trim, GVISOR_DEEP_PARK_CEILING);
+    assert!(
+        pre_trim_secs > SWEEP_BUDGET_SECS,
+        "the PRE-TRIM 6-anchor grid {pre_trim:?} must be REFUSED (split-model sweep > {SWEEP_BUDGET_SECS} s) at \
+         the deep-park ceiling — else the trim is not load-bearing. {pre_trim_secs:.0} s (the 100000 anchor's \
+         ceiling-bound charge 2×n/C ≈ 5410 s alone exceeds the budget — the B′ 82-minute timeout, FACT B)."
+    );
+}
+
+/// PROVES (mutation-proof 2, architect-specified): a DETERMINISTIC-HEAVY grid ADMITS even when its total is
+/// ABOVE ½×cap — pinning the split model against a regression to a FLAT ½ threshold (the false positive the
+/// split fixes: a flat ½ tooth would wrongly refuse a fast, rate-bound-dominated cell that needs no trim).
+///
+/// ★ THE RATIO ★ The spin sibling `100,250,5000` at its own ceiling C≈569: `100` and `250` are RATE-BOUND
+/// (`≤ C/2`), charged deterministically at `n(r)/r` with NO margin (500 s + 200 s); only `5000` is ceiling-bound
+/// (`2×n/C ≈ 527 s`). Total ≈ 1228 s — comfortably ADMITTED (≤ 1400) yet ABOVE ½×cap (750). A flat-½ tooth would
+/// REFUSE it; the split does not. (C≈569 is the ~558-569 spin ceiling; the verdict holds across that range.)
+#[test]
+fn a_deterministic_heavy_grid_admits_above_half_the_cap_pinning_the_split_against_a_flat_threshold() {
+    const SPIN_CEILING: u64 = 569;
+    let grid: &[u64] = &[100, 250, 5000];
+    let secs = sweep_wall_secs_split(grid, SPIN_CEILING);
+    let half_cap = POD_SWEEP_CAP_SECS as f64 / 2.0;
+    assert!(
+        secs > half_cap,
+        "the deterministic-heavy fixture {grid:?}@C={SPIN_CEILING} must exceed ½×cap ({half_cap} s) to pin the \
+         split — else it does not exercise the case a flat-½ threshold gets WRONG: {secs:.0} s"
+    );
+    assert!(
+        secs <= SWEEP_BUDGET_SECS,
+        "a DETERMINISTIC-HEAVY grid {grid:?}@C={SPIN_CEILING} must ADMIT (≤ {SWEEP_BUDGET_SECS} s) even though it \
+         is above ½×cap: {secs:.0} s. A regression to a flat ½×cap threshold would WRONGLY REFUSE it — the false \
+         positive the split-variance tooth fixes (session2pod-spin needs NO trim)."
+    );
+}
+
+/// PROVES (mutation-proof 3, architect-specified): a CEILING-HEAVY grid whose VARIANCE-CHARGED (`2×n(r)/C`) sum
+/// alone exceeds the budget is REFUSED — pinning the ceiling-bound leg's 2× variance margin. A regression that
+/// dropped the 2× (charged `n(r)/C`) would halve this sum and WRONGLY ADMIT.
+///
+/// ★ THE RATIO ★ `[10000,20000]` at C≈1109: both are ceiling-bound (`> C/2`), charged `2×n/C` = 2×300000/1109 +
+/// 2×600000/1109 ≈ 541 + 1082 = 1623 s > 1400 — REFUSE. Without the 2× it is ≈ 811 s ≤ 1400 — a false ADMIT. So
+/// this fixture is the pin for the variance factor the deep-park regime requires.
+#[test]
+fn a_ceiling_heavy_grid_whose_variance_charged_sum_exceeds_the_budget_is_refused() {
+    let grid: &[u64] = &[10000, 20000];
+    let secs = sweep_wall_secs_split(grid, GVISOR_DEEP_PARK_CEILING);
+    assert!(
+        secs > SWEEP_BUDGET_SECS,
+        "a CEILING-HEAVY grid {grid:?}@C={GVISOR_DEEP_PARK_CEILING} whose 2×n(r)/C variance charge alone exceeds \
+         the budget must be REFUSED (> {SWEEP_BUDGET_SECS} s): {secs:.0} s. If the 2× variance factor were dropped \
+         (n/C), this would be ~811 s and WRONGLY ADMIT — so this pins the ceiling-bound leg."
+    );
+}
+
+/// Extracts the integer of a bash `name=<digits>` assignment from `src`. A `$name` REFERENCE has no `=`
+/// after the name so it is never matched; a `name=$var` form has no digit after `=` so it is skipped. Panics
+/// unless EXACTLY one numeric assignment exists (a second would be an ambiguity we refuse rather than guess).
+fn parse_shell_uint_assign(src: &str, name: &str) -> u64 {
+    let needle = format!("{name}=");
+    let mut found: Vec<u64> = Vec::new();
+    let mut rest = src;
+    while let Some(pos) = rest.find(&needle) {
+        let after = &rest[pos + needle.len()..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            found.push(digits.parse().expect("a run of ASCII digits parses as u64"));
+        }
+        rest = after;
+    }
+    assert_eq!(
+        found.len(),
+        1,
+        "expected EXACTLY one numeric `{name}=<digits>` assignment in run-matrix.sh, found {found:?}"
+    );
+    found[0]
+}
+
+/// PROVES (FIND-2, DEBT-4 anti-drift): the wall-time tooth in `run-matrix.sh` recomputes `n(r)` INLINE (bash
+/// cannot call Rust), hard-coding `sample_floor=50000` and `max_measure_seconds=30` at `:856` as copies of
+/// the harness `SAMPLE_FLOOR` / `MAX_MEASURE_SECONDS`. If either DRIFTS, the fail-closed B′ budget mis-sizes
+/// every `n(r)` — wrong but still green. This binds the shell literals to the ACTUAL function the runtime
+/// uses.
+///
+/// The harness consts are PRIVATE, so we derive them BEHAVIORALLY from the pub `samples_for_rate` (rule 3 —
+/// bind the real producer, not a source literal that could itself drift from the formula):
+///  * `samples_for_rate(1, u64::MAX)` = `max(SAMPLE_FLOOR, 1×MMS)` = `SAMPLE_FLOOR` (`1×MMS ≪ floor`).
+///  * `samples_for_rate(R, u64::MAX)/R` = `MAX_MEASURE_SECONDS` for an `R` whose `R×MMS` clears the floor
+///    (`100000×30 = 3_000_000 ≫ 50_000`) and is uncapped (ceiling `u64::MAX`).
+///
+/// ANTI-FAKE: change EITHER shell literal and this reds NAMING the drifted constant; because the RHS reads
+/// the live `samples_for_rate`, a change to the Rust formula the shell did not mirror also reds.
+#[test]
+fn the_shell_wall_time_tooth_debt4_literals_equal_the_harness_sample_constants() {
+    let sample_floor = samples_for_rate(1, u64::MAX);
+    let per_rate = 100_000u64;
+    let max_measure_seconds = samples_for_rate(per_rate, u64::MAX) / per_rate;
+
+    let script = std::fs::read_to_string(deploy_dir().join("run-matrix.sh")).expect("run-matrix.sh must be committed");
+    let shell_floor = parse_shell_uint_assign(&script, "sample_floor");
+    let shell_mms = parse_shell_uint_assign(&script, "max_measure_seconds");
+
+    assert_eq!(
+        shell_floor, sample_floor,
+        "run-matrix.sh's inline `sample_floor` ({shell_floor}) must EQUAL the harness SAMPLE_FLOOR \
+         ({sample_floor}) it copies — a DEBT-4 drift here mis-sizes every n(r) and the whole B′ wall-time \
+         budget, fail-closed but WRONG, while looking green"
+    );
+    assert_eq!(
+        shell_mms, max_measure_seconds,
+        "run-matrix.sh's inline `max_measure_seconds` ({shell_mms}) must EQUAL the harness MAX_MEASURE_SECONDS \
+         ({max_measure_seconds}) it copies — the same DEBT-4 mis-calibration hazard"
     );
 }

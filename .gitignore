@@ -77,3 +77,4 @@ infra/terraform.tfstate.backup
 # never trusted from git). Evidence transcripts live in deploy/l3c/evidence/ and ARE committed.
 deploy/l3c/smoke-results/
 deploy/l3c/matrix-results/
+deploy/l3c/results/
