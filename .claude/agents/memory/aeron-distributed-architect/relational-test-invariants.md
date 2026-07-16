@@ -37,3 +37,34 @@ The general split: the ROUNDTRIP test owns the SEAM (parse/compare/format/exit o
 suffices); the FIXTURE tests own the THRESHOLD logic (non-trivial ratios breaching budgets — load-invariant
 committed artifacts). Requiring a sustained run in a seam test is incidental coupling, the same genus as
 bare `status.success()`.
+
+## The executable-derivation guard (DEBT-7 closure, 2026-07-16)
+
+A guard constant deferred "until the data arrives" closes in one of two shapes: a new value, or a
+RATIFIED-UNCHANGED with the measured derivation written down. DEBT-7 was the second: the D16 container data
+showed the fastest legitimate box (320 ns cycle_cost) sits 1.43× above the guard's derived false-FAIL line
+(223 ns), and tightening to 1.6× was rejected on SLOW-RTT COVERAGE (1.8× admits RTT ≤ 80 µs vs 60 µs at 1.6×;
+the D16 data measures gVisor min TCP RTT at 46 µs vs runc 10 µs, so the tighter cap risks permanent
+skip in the container venue). CORRECTED: my original rejection cited the loaded-T_A 562-656 ms range —
+dev-box jitter data the ledger's own FIND-DEBT6-R2-001 had RETRACTED as failing the D10 bar; I quoted
+it from a TRUNCATED read of the ledger row whose cut-off continuation contained the retraction. Lesson:
+never cite a figure from a truncated read of its own source row — the part you did not read may retract
+the part you did. The durable mechanism: a unit test that RECOMPUTES the hazard line FROM the guard's own
+constants (worst_skew = cap − (cap + paced·K)/(1+K); line = worst_skew/(1024×ceiling)) and asserts the
+canary threshold and the measured-fastest-box sit above it in order — so no constant can ever drift out
+from under its own margin analysis. Plus a runtime canary: if the box under test measures below the
+validated envelope, SKIP with a named reason (fail-safe; a deterministic sibling still binds the
+invariant). "We deferred, measured, and ratified" beats both "we guessed" and "we deferred and forgot."
+
+## Skip conditions must be computed from quantities the guarded defect cannot move (DEBT-7 canary fork)
+
+A canary that derived the box's cycle_cost from WINDOW reads would self-skip under the very per-command
+clock-read defect the oracle screens for (the defect inflates reads ⇒ deflates apparent cost ⇒ 94 ns <
+the 250 ns threshold ⇒ skip) — a guard hiding its own quarry, and the guard file's own ":do not re-derive
+this from reads" warning named the anti-pattern. The fix: calibrate over a COMMAND-FREE idle settle,
+where the defect class generates nothing — and that calibration is also MORE ACCURATE, because the
+false-FAIL residual accrues at the idle cadence rate (skew time is idle-spin time). General rule: any
+skip/eligibility condition added to an oracle must be derived from quantities that are invariant under
+every defect the oracle exists to catch; and the preserved invariant becomes a mutation-proof (inject the
+defect, assert no-skip AND still-fails). Each guard's calibration blindness residue gets one honest
+docstring line naming which sibling covers it.
