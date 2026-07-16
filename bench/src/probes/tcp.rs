@@ -416,11 +416,24 @@ fn read_peer_identity(mut stream: &TcpStream) -> io::Result<VenueIdentity> {
                 "the tcp-echo peer did not finish announcing its venue identity preamble within the timeout",
             ));
         }
-        if stream.read(&mut byte)? == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "the tcp-echo peer closed the connection before announcing its venue identity preamble",
-            ));
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the tcp-echo peer closed the connection before announcing its venue identity preamble",
+                ));
+            }
+            Ok(_) => {}
+            // A spurious `WouldBlock`/`Interrupted` is NOT a peer that failed to announce: a not-yet-settled
+            // socket can surface EAGAIN on the first read (observed on macOS cold-start), and a signal can
+            // interrupt a blocking read. Retry until the REAL total deadline (enforced at the loop top) rather
+            // than refusing a peer that would have spoken — a false negative in a fail-closed seam. On the
+            // Linux/EC2 venue a blocking socket + `SO_RCVTIMEO` only yields `WouldBlock` at the true timeout,
+            // by which point the deadline check above already refuses.
+            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                continue;
+            }
+            Err(error) => return Err(error),
         }
         if byte[0] == b'\n' {
             break;
