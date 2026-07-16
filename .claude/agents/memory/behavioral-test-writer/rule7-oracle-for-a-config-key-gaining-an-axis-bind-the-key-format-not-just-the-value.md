@@ -57,6 +57,19 @@ BETWEEN the spin and backoff ceilings — which the re-anchored grid deliberatel
   which your existing `the_ceiling_preflight_tooth_…` runner test already covers. Belt-and-suspenders:
   structural (yours) + behavioral (theirs); the drop reddens BOTH.
 
+**★ NEVER MUTATION-PROVE A SHARED CONFIG FILE WITH A WHOLE-FILE REWRITE (python `json.dump`, `sed -i`, `jq
+> file`) — USE `Edit` (single line) AND WATCH FOR CONCURRENT EDITS. ★** For the B′ timeout slice I mutated the
+B′ grid in `matrix.json` with a python `json.dump` one-liner. Two hazards fired at once: (1) `json.dump`
+REWRITES THE WHOLE FILE (would reformat every line if the style differed — here it happened to match, but that
+is luck); (2) the implementer was editing the SAME file live (applying the trim), so my rewrite RACED them and
+momentarily clobbered their uncommitted trim back to the HEAD value — a `git diff` briefly showed CLEAN (i.e.
+their work looked gone). It was recoverable only because impl re-applied the trim seconds later. A single-line
+`Edit` touches one line, can't reformat, and is far less likely to collide. And after ANY mutation-revert on a
+shared file, `git diff -- <file>` must show EXACTLY the expected lines (here: the one `"rates"` line = impl's
+trim) — a surprising diff (empty, or whole-file) means you raced someone or reformatted. Also: the wall-time
+oracle's mutation (drop the budget const) is SELF-CONTAINED in the test file — prefer mutating YOUR OWN file's
+constant over the shared artifact when the assertion allows it.
+
 **Mutation-prove by editing the REAL artifact, then revert exactly + git-verify.** (a) revert the grid in
 `matrix.json` → the exact-match `RATIFIED_RATES` test reddens; (b) drop `|${idle}` from `qclass` in
 `run-matrix.sh` → the key-format test reddens. Revert each via Edit (round-trip to net-zero), then
