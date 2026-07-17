@@ -93,7 +93,7 @@ fn a_retained_log_replays_byte_identically_through_the_same_apply_code() {
     let mut live = State::default();
     let (mut live_w, mut live_r) = FrameRing::with_capacity(8192);
     for _ in 0..(commands.len() * 2) {
-        log.poll_apply(&mut live, &mut live_w);
+        log.poll_apply(&mut live, &mut live_w, log.append_position());
     }
     let live_responses = drain_responses(&mut live_r, commands.len() * 2);
     let live_state = live.serialize();

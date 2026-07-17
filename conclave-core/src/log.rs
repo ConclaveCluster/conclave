@@ -35,6 +35,8 @@
 //! [`decode_apply_one`] helper — so "the same apply code" (hence byte-identical replay) holds by
 //! construction. No clock/RNG/`HashMap`/float touches the apply path.
 
+use std::io::{self, Read};
+
 use crate::command::{Command, RESPONSE_LEN, State};
 use crate::frame::{self, FRAME_ALIGNMENT, FRAME_HEADER_LEN, FRAME_VERSION, TYP_DATA, align_up};
 use crate::framing::FrameWriter;
@@ -67,7 +69,11 @@ impl std::error::Error for LogFull {}
 /// uses [`work_count`](ApplyPoll::work_count) to drive the idle strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyPoll {
-    /// Nothing committed ahead of the apply cursor: a no-op (no response, no state mutation).
+    /// Nothing to apply within the frontier: a no-op (no response, no state mutation). Either the cursor
+    /// is at `limit` (nothing committed ahead), OR the next frame is not WHOLLY within `limit` yet — the
+    /// L4 follower's partial-frame WAIT (its length word or payload has not all been received). A WAIT is
+    /// [`Idle`](ApplyPoll::Idle), NOT a [`DecodeError`](ApplyPoll::DecodeError): the frame applies once the
+    /// rest arrives (design §D21, the partial-frame apply trap).
     Idle,
     /// Exactly one committed DATA frame was decoded, applied, and responded; the cursor advanced.
     Applied,
@@ -97,6 +103,11 @@ enum Step {
         /// The aligned length of the applied frame (how far to advance).
         aligned_len: usize,
     },
+    /// The frame at the cursor is not WHOLLY within `limit` (its header or payload has not all been
+    /// received): a no-op WAIT — nothing applied, do not advance; it applies once the rest arrives. This
+    /// is the L4 follower's partial-frame protection (design §D21); for a leader (`limit ==
+    /// append_position`, a frame boundary) it never arises, since frames tile the log to that boundary.
+    Incomplete,
     /// The response ring back-pressured: nothing applied, do not advance (ABORT).
     Backpressured,
     /// The frame is malformed: fail-closed, do not advance.
@@ -188,27 +199,134 @@ impl Log {
         Ok(position)
     }
 
-    /// Apply AT MOST ONE committed frame at the live apply cursor (controlledPoll-shaped, §5): decode
-    /// the command, claim the 8-byte response frame FIRST (ABORT on back-pressure — nothing mutated,
-    /// cursor NOT advanced, so the frame redelivers), apply to `state`, encode + commit the response,
-    /// then advance the cursor by the aligned frame length. A malformed frame is fail-closed
-    /// ([`ApplyPoll::DecodeError`], no advance). Nothing committed ⇒ [`ApplyPoll::Idle`].
-    pub fn poll_apply(&mut self, state: &mut State, response_writer: &mut FrameWriter) -> ApplyPoll {
-        // Frontier check (single-thread program order gives commit visibility at L2): the committed
-        // frames are exactly `[applied_position, append_position)`, so nothing to apply here means
-        // the length word ahead is 0 (empty). This also keeps the header read below in bounds.
-        if self.applied_position >= self.append_position {
+    /// Apply AT MOST ONE committed frame at the live apply cursor (controlledPoll-shaped, §5), bounded by
+    /// an explicit `limit` [`Position`] — the frame is applied ONLY when it is WHOLLY within
+    /// `[applied_position, limit)`. Decode the command, claim the 8-byte response frame FIRST (ABORT on
+    /// back-pressure — nothing mutated, cursor NOT advanced, so the frame redelivers), apply to `state`,
+    /// encode + commit the response, then advance the cursor by the aligned frame length. A malformed
+    /// frame is fail-closed ([`ApplyPoll::DecodeError`], no advance). Nothing within `limit` — the cursor
+    /// is at `limit`, OR the next frame is only PARTIALLY within it — is a no-op WAIT ([`ApplyPoll::Idle`],
+    /// design §D21).
+    ///
+    /// `limit` is the apply frontier: the LEADER passes its own [`append_position`](Log::append_position)
+    /// (leader-local commit — unchanged L2 behavior, since frames tile the log to that boundary so no
+    /// frame is ever partial); the L4 FOLLOWER passes its received frontier ([`append_position`](
+    /// Log::append_position) after [`receive`](Log::receive)), so a frame whose payload has not all
+    /// arrived is a WAIT rather than a trap-applied zero-payload command (design §D21, claim 2 — the
+    /// partial-frame apply trap). At L5 the commit-position dissemination changes the VALUE of `limit`,
+    /// not the code shape.
+    pub fn poll_apply(&mut self, state: &mut State, response_writer: &mut FrameWriter, limit: Position) -> ApplyPoll {
+        // Bounded frontier check: apply only within `[applied_position, limit)`. At `>= limit` there is
+        // nothing to apply here (the cursor reached the frontier).
+        if self.applied_position >= limit {
             return ApplyPoll::Idle;
         }
         let offset = self.applied_position as usize;
-        match decode_apply_one(&self.region, offset, self.capacity, state, response_writer) {
+        match decode_apply_one(
+            &self.region,
+            offset,
+            limit as usize,
+            self.capacity,
+            state,
+            response_writer,
+        ) {
             Step::Applied { aligned_len } => {
                 self.applied_position += aligned_len as u64;
                 ApplyPoll::Applied
             }
+            // The next frame is not WHOLLY within `limit` (not all received): a no-op WAIT — the cursor
+            // holds and it applies once the rest arrives. Surfaced as Idle (no work), never a DecodeError.
+            Step::Incomplete => ApplyPoll::Idle,
             Step::Backpressured => ApplyPoll::Backpressured,
             Step::DecodeError => ApplyPoll::DecodeError,
         }
+    }
+
+    /// The writer cursor: the next free byte offset (the total bytes in the log). For a leader this is the
+    /// committed frontier the client applies to (leader-local commit); for the L4 follower this is the
+    /// received frontier (raw bytes spliced by [`receive`](Log::receive), which may land mid-frame). A
+    /// getter for the leader-local `poll_apply` limit and the replication byte range (SPEC §9).
+    pub fn append_position(&self) -> Position {
+        self.append_position
+    }
+
+    /// The apply cursor: the offset of the next frame to apply. For the L4 follower this is the
+    /// complete-frame frontier it has applied and may ACK — always a frame BOUNDARY (a mid-frame position
+    /// is meaningless to L5 quorum/truncation), since [`poll_apply`](Log::poll_apply) only advances it by
+    /// whole aligned frames.
+    pub fn applied_position(&self) -> Position {
+        self.applied_position
+    }
+
+    /// The retained committed byte range `&region[0, append_position)` — the verbatim wire the L4 leader
+    /// streams to a follower with ZERO re-encode (SPEC §9 "the log IS the wire"): each frame is a
+    /// self-parsing, length-prefixed, versioned byte range, so any `[P1, P2)` at frame boundaries is
+    /// replicated as-is. The retained log IS the retransmit buffer; a lagging follower holds no extra
+    /// leader resource (design §D20, D17-L4). Reading this cannot perturb the apply cursor (it is `&self`).
+    pub fn committed_bytes(&self) -> &[u8] {
+        &self.region[..self.append_position as usize]
+    }
+
+    /// SPLICE an already-framed byte SLICE from a leader's log (SPEC §9 "the log IS the wire") verbatim
+    /// into the region at [`append_position`](Log::append_position), advancing it by the number of bytes
+    /// copied. This is the IN-PROCESS receive for a caller that already HOLDS the bytes (a slice) — the
+    /// copy is then unavoidable; the SOCKET follower path uses [`read_into_tail`](Log::read_into_tail),
+    /// which reads directly into the region (the true single socket→region copy, no bounce buffer). Unlike
+    /// [`append`](Log::append) this writes NO header and does NOT re-frame — the bytes already carry the
+    /// leader's own frame headers. Returns the number of bytes spliced, which is `< bytes.len()` ONLY when
+    /// the region is full; the caller then fails closed (the D17 bounded-memory posture — the follower's
+    /// region is pre-sized to the workload, never grown unbounded). A partial mid-frame tail is fine: it
+    /// reads back through [`poll_apply`](Log::poll_apply)'s `limit` frontier as a WAIT until the rest is
+    /// spliced.
+    pub fn receive(&mut self, bytes: &[u8]) -> usize {
+        let offset = self.append_position as usize;
+        let take = bytes.len().min(self.capacity - offset);
+        self.region[offset..offset + take].copy_from_slice(&bytes[..take]);
+        self.append_position += take as u64;
+        take
+    }
+
+    /// Read bytes DIRECTLY from `reader` into the FREE TAIL of the region (`region[append_position..
+    /// capacity]`), advancing the received frontier by the count read — the L4 follower's TRUE zero-copy
+    /// receive: the log region IS the receive buffer, so the ONE unavoidable copy is socket→region ("no
+    /// copy a borrow avoids", SPEC §5) — no bounce buffer. The region tail is the read bound (bounded
+    /// memory, D17). Returns `Ok(0)` when the reader is at EOF; propagates `WouldBlock`/socket errors as
+    /// `Err` (the follower runtime interprets them). The caller MUST guarantee a non-empty free tail
+    /// ([`is_full`](Log::is_full) is `false`) so a full region does not masquerade as EOF (`read` into an
+    /// empty buffer returns `Ok(0)` — a full region is fail-closed `Overflow`, distinguished by the caller).
+    pub fn read_into_tail(&mut self, reader: &mut impl Read) -> io::Result<usize> {
+        let offset = self.append_position as usize;
+        let read = reader.read(&mut self.region[offset..self.capacity])?;
+        self.append_position += read as u64;
+        Ok(read)
+    }
+
+    /// Whether the region has NO free tail (`append_position == capacity`) for [`receive`](Log::receive) /
+    /// [`read_into_tail`](Log::read_into_tail). A full region ⇒ the follower fails closed (Overflow, the
+    /// D17 bounded-memory posture — the region is pre-sized to the workload, never grown unbounded).
+    pub fn is_full(&self) -> bool {
+        self.append_position as usize >= self.capacity
+    }
+
+    /// Rewind the RECEIVED frontier ([`append_position`](Log::append_position)) back to `boundary` for the
+    /// L4 follower's reconnect (design §D21/§D20 "restart-at-JOIN-position"): a mid-frame drop leaves a
+    /// partially-received tail beyond the last complete boundary, and the resumed stream re-sends from
+    /// `boundary` and overwrites it in place. The apply cursor ([`applied_position`](Log::applied_position))
+    /// is deliberately LEFT UNCHANGED — a range already applied is never re-applied (idempotence by
+    /// restart-at-position); the resumed bytes are byte-identical (the deterministic leader stream) and
+    /// `poll_apply` is Idle for anything already applied. No zeroing is needed: `poll_apply` never reads
+    /// past the (re-advancing) received frontier.
+    ///
+    /// # Panics
+    /// Panics if `boundary > append_position` (a rewind can only move the received frontier BACKWARD to a
+    /// boundary the follower already holds) — a documented precondition, like the other cursor invariants.
+    pub fn rewind_received_to(&mut self, boundary: Position) {
+        assert!(
+            boundary <= self.append_position,
+            "rewind_received_to({boundary}) must not exceed the received frontier {}",
+            self.append_position
+        );
+        self.append_position = boundary;
     }
 
     /// Replay the RETAINED log from `Position 0` into a FRESH `state`, applying every frame through
@@ -221,11 +339,13 @@ impl Log {
         let end = self.append_position as usize;
         let mut offset = 0usize;
         while offset < end {
-            match decode_apply_one(&self.region, offset, self.capacity, state, response_writer) {
+            match decode_apply_one(&self.region, offset, end, self.capacity, state, response_writer) {
                 Step::Applied { aligned_len } => offset += aligned_len,
-                // A malformed frame or a full response ring halts replay (the same fail-closed
-                // discipline as the live cursor); at L2 replay is over the node's own valid frames.
-                Step::Backpressured | Step::DecodeError => break,
+                // A partial tail (the L4 follower's not-yet-complete last frame), a malformed frame, or a
+                // full response ring halts replay at the last complete boundary (the same fail-closed
+                // discipline as the live cursor) — so a follower's replay reproduces exactly its applied
+                // frontier, never a partial frame. At L2 replay is over the node's own valid frames.
+                Step::Incomplete | Step::Backpressured | Step::DecodeError => break,
             }
         }
     }
@@ -240,30 +360,45 @@ impl Log {
 fn decode_apply_one(
     region: &[u8],
     offset: usize,
+    limit: usize,
     capacity: usize,
     state: &mut State,
     response_writer: &mut FrameWriter,
 ) -> Step {
-    // Fail-closed header-read bound: need 8 bytes to read the length word + version/typ.
-    if offset + FRAME_HEADER_LEN > capacity {
-        return Step::DecodeError;
+    // The length word + version/typ live in the 8-byte header; it must be WHOLLY within `limit`
+    // (received) before it can be TRUSTED — a partial header reads pre-zeroed/stale region bytes as a
+    // bogus length. Not-yet-received ⇒ WAIT (Incomplete), never DecodeError: the L4 partial-frame trap
+    // fix (design §D21). `limit <= capacity` at every caller (leader/follower/replay), so this also keeps
+    // the header read in bounds.
+    if offset + FRAME_HEADER_LEN > limit {
+        return Step::Incomplete;
     }
     let header = &region[offset..offset + FRAME_HEADER_LEN];
     let raw_len = frame::read_len(header);
     if raw_len <= 0 {
-        // No committed frame here (empty / not-yet-written). The callers only reach this with a
-        // committed frame ahead, so this is defensive fail-closed.
+        // A committed header (wholly within `limit`) whose length word is <= 0: malformed, fail-closed.
+        // For a leader/replay the frames tile to `limit`, so this is defensive; for a follower a wholly-
+        // received frame with a non-positive length is a corrupt wire frame (close, never skip).
         return Step::DecodeError;
     }
     let frame_len = raw_len as usize;
     let aligned_len = align_up(frame_len, FRAME_ALIGNMENT);
-    // Fail-closed length bound BEFORE trusting the payload extent (untrusted-producer readiness for
-    // L4/L6; the L1 ring lesson applied to the log). `raw_len <= i32::MAX` ⇒ no `align_up`/`+` overflow.
+    // Fail-closed length bound: a frame whose declared length cannot fit the region is MALFORMED
+    // (DecodeError), never a WAIT that could never resolve — checked BEFORE the `limit` extent below, and
+    // before trusting the payload extent (untrusted-producer readiness for L4/L6). `raw_len <= i32::MAX`
+    // ⇒ no `align_up`/`+` overflow.
     if frame_len < FRAME_HEADER_LEN || offset + aligned_len > capacity {
         return Step::DecodeError;
     }
+    // The WHOLE frame must be within `limit` (received) before it is applied — the partial-frame apply
+    // trap fix (design §D21, claim 2): a positive length word whose payload has NOT all arrived is a WAIT
+    // (Incomplete), never a zero-payload command applied and forking byte-identity.
+    if offset + aligned_len > limit {
+        return Step::Incomplete;
+    }
     // Validate the frame header fail-closed (the log never writes PADDING, so any non-DATA typ, or a
-    // bad version, halts the cursor — AC2). Cursor NOT advanced on rejection.
+    // bad version, halts the cursor — AC2; for a follower a wholly-received malformed frame closes, never
+    // a skip). Cursor NOT advanced on rejection.
     if frame::read_version(header) != FRAME_VERSION || frame::read_typ(header) != TYP_DATA {
         return Step::DecodeError;
     }

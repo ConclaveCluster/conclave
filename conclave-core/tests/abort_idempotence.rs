@@ -102,7 +102,7 @@ fn a_backpressured_response_ring_aborts_without_applying_then_redelivers_exactly
     );
 
     // PHASE 1 — the aborted poll: the response claim back-pressures, so nothing is applied.
-    log.poll_apply(&mut state, &mut resp_w);
+    log.poll_apply(&mut state, &mut resp_w, log.append_position());
     assert_eq!(
         state.serialize(),
         state_pre,
@@ -126,7 +126,7 @@ fn a_backpressured_response_ring_aborts_without_applying_then_redelivers_exactly
     );
 
     // PHASE 2 — redeliver into the now-empty ring: the SAME entry applies exactly once.
-    log.poll_apply(&mut state, &mut resp_w);
+    log.poll_apply(&mut state, &mut resp_w, log.append_position());
     assert_eq!(
         state.serialize()[0..8],
         EXPECTED_RESPONSE.to_le_bytes(),
@@ -142,7 +142,7 @@ fn a_backpressured_response_ring_aborts_without_applying_then_redelivers_exactly
 
     // PHASE 3 — steady: the entry does not apply again (exactly-once across the whole cycle).
     for _ in 0..4 {
-        log.poll_apply(&mut state, &mut resp_w);
+        log.poll_apply(&mut state, &mut resp_w, log.append_position());
     }
     assert!(
         drain_responses(&mut resp_r, 8).is_empty(),

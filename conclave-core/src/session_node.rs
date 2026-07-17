@@ -149,24 +149,7 @@ impl<A: Authenticator, C: Clock> SessionNode<A, C> {
     /// client observes EOF) once stop is observed or the connection is closed.
     pub fn run(&mut self, stop: &AtomicBool) {
         loop {
-            // Ingress is split out so its variant is the liveness ACTIVITY signal (design §5/§6): a valid
-            // KEEPALIVE (off the measured path) refreshes the deadline from a FRESH clock read; a COMMAND /
-            // CONNECT (the measured path) refreshes it from the CACHED value with NO clock read.
-            let ingress = self.connection.ingress_poll(&mut self.log, &self.authenticator);
-            let work = ingress.work_count()
-                + self
-                    .log
-                    .poll_apply(&mut self.state, &mut self.response_writer)
-                    .work_count()
-                + self.connection.egress_poll(&mut self.response_reader);
-            // The cached-clock liveness duty: samples the real clock only on the CLOCK_REFRESH_CYCLES
-            // cadence (busy or idle — the cadence both bounds a saturated stream's reads and advances the
-            // cache during idle so an idle timeout is detected) PLUS one fresh read per valid keep-alive; a
-            // COMMAND never reads the clock. It closes the connection on an idle-timeout — the LOCAL,
-            // unlogged close decision.
-            if self.liveness.on_cycle(ingress, &self.clock) == LivenessAction::Timeout {
-                self.connection.close();
-            }
+            let work = self.service_cycle();
             if stop.load(Ordering::Acquire) {
                 return;
             }
@@ -175,5 +158,51 @@ impl<A: Authenticator, C: Clock> SessionNode<A, C> {
             }
             self.idle.idle(work);
         }
+    }
+
+    /// Run ONE iteration of the composed CLIENT duty cycle (ingress + apply + egress + the liveness duty),
+    /// returning the work count for the idle strategy — WITHOUT the stop/idle wait. This is the exact body
+    /// [`run`](SessionNode::run) loops, factored out so the L4 [`crate::repl_node::LeaderNode`] composes
+    /// the SAME client path byte-for-byte (design §D20: "the leader's client path is byte-for-byte the
+    /// L3.1a/L3.1b code; the duty CYCLE gains `replicate_poll` + `ack_poll`, the PATH gains nothing").
+    /// The APPLY path (`poll_apply` with the leader-local `limit = append_position`) reads no clock/RNG
+    /// and is byte-for-byte UNCHANGED from L2/L3.1a; the clock is read ONLY by the liveness duty, on a
+    /// bounded cadence.
+    pub(crate) fn service_cycle(&mut self) -> usize {
+        // Ingress is split out so its variant is the liveness ACTIVITY signal (design §5/§6): a valid
+        // KEEPALIVE (off the measured path) refreshes the deadline from a FRESH clock read; a COMMAND /
+        // CONNECT (the measured path) refreshes it from the CACHED value with NO clock read.
+        let ingress = self.connection.ingress_poll(&mut self.log, &self.authenticator);
+        // Leader-local commit: apply up to this node's OWN append_position (unchanged L2 behavior).
+        let limit = self.log.append_position();
+        let work = ingress.work_count()
+            + self
+                .log
+                .poll_apply(&mut self.state, &mut self.response_writer, limit)
+                .work_count()
+            + self.connection.egress_poll(&mut self.response_reader);
+        // The cached-clock liveness duty: samples the real clock only on the CLOCK_REFRESH_CYCLES
+        // cadence (busy or idle — the cadence both bounds a saturated stream's reads and advances the
+        // cache during idle so an idle timeout is detected) PLUS one fresh read per valid keep-alive; a
+        // COMMAND never reads the clock. It closes the connection on an idle-timeout — the LOCAL,
+        // unlogged close decision.
+        if self.liveness.on_cycle(ingress, &self.clock) == LivenessAction::Timeout {
+            self.connection.close();
+        }
+        work
+    }
+
+    /// The append-only log this session appends client commands to and applies from. The L4
+    /// [`crate::repl_node::LeaderNode`] reads its [`committed_bytes`](Log::committed_bytes) to stream the
+    /// SAME retained log to a follower with zero re-encode (SPEC §9 "the log IS the wire"); reading it is
+    /// `&self` and cannot perturb the client apply cursor.
+    pub(crate) fn log(&self) -> &Log {
+        &self.log
+    }
+
+    /// Whether the client connection has failed closed (a protocol violation, an idle-timeout, or peer
+    /// EOF) — the signal the [`run`](SessionNode::run) loop and the L4 leader composition exit on.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.connection.is_closed()
     }
 }

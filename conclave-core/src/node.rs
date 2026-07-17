@@ -106,8 +106,11 @@ impl Node {
     ///
     /// [`Idle`]: crate::log::ApplyPoll::Idle
     fn apply_poll(&mut self) -> usize {
+        // Leader-local commit: apply up to this node's OWN append_position (unchanged L2 behavior — the
+        // `limit` frontier is the append cursor, so every committed frame is within it).
+        let limit = self.log.append_position();
         self.log
-            .poll_apply(&mut self.state, &mut self.response_writer)
+            .poll_apply(&mut self.state, &mut self.response_writer, limit)
             .work_count()
     }
 }

@@ -183,7 +183,7 @@ fn a_consumed_frame_is_retained_not_zeroed_so_the_full_log_replays() {
     let mut live = State::default();
     let (mut live_w, mut live_r) = FrameRing::with_capacity(4096);
     for _ in 0..16 {
-        log.poll_apply(&mut live, &mut live_w);
+        log.poll_apply(&mut live, &mut live_w, log.append_position());
     }
     let _ = drain_responses(&mut live_r, 16);
     let live_state = live.serialize();

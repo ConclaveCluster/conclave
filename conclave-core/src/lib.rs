@@ -19,6 +19,14 @@
 //! `SESSION_KEEPALIVE` wire typ ([`session`]/[`connection`]). The apply path stays byte-for-byte
 //! UNCHANGED — the clock never enters the log, a response, or the replay contract (SPEC §6/§9).
 //!
+//! L4 adds the FIRST inter-node replication ([`replication`], D20/D21/D22): the leader streams its
+//! RETAINED log bytes ([`log::Log::committed_bytes`]) to ONE follower ([`replication::Follower`]), which
+//! records + applies them to BYTE-IDENTICAL state (the §9 cross-node spine's first assertion, via the
+//! [`log::Log::poll_apply`] `limit` frontier that fixes the partial-frame apply trap) and acks a durable
+//! frame-boundary position. Commit stays LEADER-LOCAL — the client path is byte-for-byte the L3.1a/L3.1b
+//! code, composed with the [`replication::FollowerLink`] duties into the [`repl_node::LeaderNode`]
+//! runtime; the follower runtime is [`replication::FollowerNode`]. The follower reads NO clock.
+//!
 //! Pure `std` (D9): the register file is `[u64; 8]`, so no dependency exists. The two spine
 //! invariants bind here: get-out-the-way (single-writer `&mut`, zero per-op alloc, one thread for
 //! both duties) and determinism (no wall-clock/RNG/`HashMap`/float on the apply path; the retained
@@ -33,5 +41,7 @@ pub mod idle;
 pub mod liveness;
 pub mod log;
 pub mod node;
+pub mod repl_node;
+pub mod replication;
 pub mod session;
 pub mod session_node;

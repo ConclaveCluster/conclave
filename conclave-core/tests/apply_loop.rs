@@ -79,7 +79,7 @@ fn poll_apply_applies_exactly_one_committed_frame_per_call_in_order() {
     let (mut resp_w, mut resp_r) = FrameRing::with_capacity(1024);
 
     // First poll: exactly the SET is applied.
-    log.poll_apply(&mut state, &mut resp_w);
+    log.poll_apply(&mut state, &mut resp_w, log.append_position());
     assert_eq!(
         drain_responses(&mut resp_r, 8),
         vec![5],
@@ -93,7 +93,7 @@ fn poll_apply_applies_exactly_one_committed_frame_per_call_in_order() {
     );
 
     // Second poll: exactly the ADD is applied.
-    log.poll_apply(&mut state, &mut resp_w);
+    log.poll_apply(&mut state, &mut resp_w, log.append_position());
     assert_eq!(
         drain_responses(&mut resp_r, 8),
         vec![8],
@@ -122,7 +122,7 @@ fn poll_apply_at_the_frontier_is_a_no_op_neither_responds_nor_mutates() {
     let mut state = State::default();
     let (mut resp_w, mut resp_r) = FrameRing::with_capacity(1024);
 
-    log.poll_apply(&mut state, &mut resp_w);
+    log.poll_apply(&mut state, &mut resp_w, log.append_position());
     assert_eq!(
         drain_responses(&mut resp_r, 8),
         vec![41],
@@ -132,7 +132,7 @@ fn poll_apply_at_the_frontier_is_a_no_op_neither_responds_nor_mutates() {
 
     // At the frontier: further polls do nothing observable.
     for _ in 0..3 {
-        log.poll_apply(&mut state, &mut resp_w);
+        log.poll_apply(&mut state, &mut resp_w, log.append_position());
     }
     assert!(
         drain_responses(&mut resp_r, 8).is_empty(),
@@ -174,7 +174,7 @@ fn poll_apply_fails_closed_on_a_bad_frame_version_and_does_not_advance() {
     // Poll many times: the cursor applies c0, then halts fail-closed at the corrupt frame.
     let mut responses = Vec::new();
     for _ in 0..16 {
-        log.poll_apply(&mut state, &mut resp_w);
+        log.poll_apply(&mut state, &mut resp_w, log.append_position());
         responses.extend(drain_responses(&mut resp_r, 4));
     }
 
@@ -218,7 +218,7 @@ fn poll_apply_fails_closed_on_a_bad_frame_typ_and_does_not_advance() {
 
     let mut responses = Vec::new();
     for _ in 0..16 {
-        log.poll_apply(&mut state, &mut resp_w);
+        log.poll_apply(&mut state, &mut resp_w, log.append_position());
         responses.extend(drain_responses(&mut resp_r, 4));
     }
 
