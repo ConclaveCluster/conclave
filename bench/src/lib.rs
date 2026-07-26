@@ -23,4 +23,8 @@ pub mod env;
 pub mod fmt;
 pub mod harness;
 pub mod hostfacts;
+// L4.1b (DEBT-16): the DECOUPLED `offer`/`poll_completions` engine, BESIDE [`harness`] and never
+// modifying it — every committed baseline was recorded through `harness::run_probe`, and a pipelined
+// layer (an ack covers a RANGE) cannot be expressed by a blocking one-in-flight round-trip.
+pub mod pipelined;
 pub mod probes;

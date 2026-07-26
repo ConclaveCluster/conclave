@@ -43,8 +43,9 @@ host-observable a few ms AFTER `.sweep-begin` (pod slice precedes container scop
 (proven: passing cell present −9 ms vs failing +15 ms). Rule 5: `lookup-failed ≠ absent ≠ 0`, gate fail-closes correctly.
 DESIGN (Aeron `isDriverActive` heartbeat-await lineage, NOT LoadTestRig warm-up — warm-up is open-loop vs the
 collector cadence, a rule-7 hazard):
-- `floor` gains repeatable `--await-observed <facts-file>`. Before `stamp_window(Begin)` (`floor.rs:124`; cadence
-  `:498`): poll the file for ≥1 **bracket-eligible** sample; bounded ~60 s timeout; **fail-closed** with a named
+- `floor` gains repeatable `--await-observed <facts-file>`. Before `stamp_window(Begin)`
+  (`floor.rs::stamp_window`, called from `floor.rs::main`; cited BY NAME because a line cite silently
+  re-points under any upstream insertion — FIND-5-2): poll the file for ≥1 **bracket-eligible** sample; bounded ~60 s timeout; **fail-closed** with a named
   refusal; print `observed-rendezvous satisfied after N ms` (RC8 positive control — a silent no-op wait is the
   probe's silence).
 - **Bracket-eligibility = ONE shared fn `is_bracket_eligible(&HostFacts) -> bool` in `bench/src/hostfacts.rs`** =
@@ -408,8 +409,9 @@ of offered, so wall-per-point = `n / C`. For the B′ grid:
 noted FACT B predicts three RUN lines (250/500/5000) before the cap, yet the `.failed.log`s carry ZERO — and both the
 lead and the consultant hypothesised a second defect (the subject crawling <33/s at the 250 anchor; the third
 rule-8-adjacent inference error this campaign). **Wrong.** The mechanism, authenticated from source: floor's RUN lines
-are **DEFERRED NOTES** — `run_probe` builds a ready-to-print machine line per rate (`harness.rs:230`, :321-337) and
-floor prints the WHOLE BATCH only AFTER the sweep returns (`floor.rs:676`; stdout is a LineWriter, `floor.rs:125`, so
+are **DEFERRED NOTES** — `run_probe` builds a ready-to-print machine line per rate
+(`harness.rs::run_probe` → `harness.rs::valid_line` / `::invalid_line`) and floor prints the WHOLE BATCH
+only AFTER the sweep returns (`floor.rs::main`'s `for line in &lines { println!(…) }`; stdout is a LineWriter, so
 this is NOT a SIGKILL buffer-loss). A floor killed mid-sweep prints ZERO RUN lines no matter how many points
 completed. With achieved ≈1109, points 250/500/5000/10000 completed SILENTLY by t≈705 s and the pod died ~795 s into
 the @50000 point — EXACTLY FACT B's arithmetic. **The subject was HEALTHY throughout.** Consequence: the re-run needs
@@ -475,7 +477,7 @@ item 5.
    it, even infinite catch-up leaves total > max, so the verdict is ALREADY Unsustainable). It changes NOTHING on any
    sustainable run or any committed baseline's valid curve; `@100000` it bails at ~31 s vs 45 min. PAIRED with the
    observability fix the OPEN-A phantom exposed: **print each RUN line AS its rate completes** (streaming, not deferred
-   to `floor.rs:676`), so a mid-sweep death never again erases the progress record and manufactures phantom stalls.
+   to the batch loop in `floor.rs::main`), so a mid-sweep death never again erases the progress record and manufactures phantom stalls.
    Both touch the MEASURED binary (floor = the D10 recorder) ⇒ rebuild + re-smoke + a no-behavior-change-on-valid
    proof — all UNNECESSARY for this re-run, which the trim already unblocks.
 

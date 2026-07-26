@@ -32,18 +32,24 @@ use crate::drift::{CurvePoint, Provenance, RunArtifact};
 
 /// The artifact schema version this engine emits (matches the S0 emitter/differ
 /// contract in [`crate::drift`]).
-const SCHEMA_VERSION: u32 = 1;
+///
+/// `pub(crate)` so the DECOUPLED pipelined engine ([`crate::pipelined`], L4.1b/DEBT-16) emits the
+/// SAME artifact schema the gate already consumes. It sits BESIDE this engine and shares its
+/// vocabulary; it does not modify [`measure_rate`] / [`run_probe`], through which every committed
+/// baseline was recorded.
+pub(crate) const SCHEMA_VERSION: u32 = 1;
 
-/// Unit of every recorded latency: nanoseconds.
-const UNIT_NS: &str = "ns";
+/// Unit of every recorded latency: nanoseconds. `pub(crate)`: see [`SCHEMA_VERSION`].
+pub(crate) const UNIT_NS: &str = "ns";
 
 /// Highest latency the histogram tracks, in ns (60s) — generously above any
 /// plausible round-trip so a real host stall is recorded, not rejected. Values
-/// above this saturate to it (a huge tail), never an error.
-const HI_NS: u64 = 60_000_000_000;
+/// above this saturate to it (a huge tail), never an error. `pub(crate)`: see [`SCHEMA_VERSION`].
+pub(crate) const HI_NS: u64 = 60_000_000_000;
 
-/// Histogram significant-figure precision (3 ⇒ ~0.1% quantile resolution).
-const SIGFIG: u8 = 3;
+/// Histogram significant-figure precision (3 ⇒ ~0.1% quantile resolution). `pub(crate)`: see
+/// [`SCHEMA_VERSION`].
+pub(crate) const SIGFIG: u8 = 3;
 
 /// Sustained-rate tolerance, in percent: a rate counts as sustained if the achieved
 /// rate is at least `(100 - SUSTAIN_TOLERANCE_PERCENT)%` of the offered rate. `2` ⇒
@@ -278,7 +284,7 @@ pub fn run_probe(
 /// Intended send-time offset of sample `i` at `rate_ops_per_sec`, in ns: `floor(i * 1e9 / R)`
 /// (integer division truncates toward zero). Integer arithmetic in `u128` so there
 /// are no intermediate overflows and no float drift.
-fn intended_offset_ns(i: u64, rate_ops_per_sec: u64) -> u64 {
+pub(crate) fn intended_offset_ns(i: u64, rate_ops_per_sec: u64) -> u64 {
     (i as u128 * 1_000_000_000u128 / rate_ops_per_sec as u128) as u64
 }
 
@@ -286,7 +292,7 @@ fn intended_offset_ns(i: u64, rate_ops_per_sec: u64) -> u64 {
 /// upstream (this is only reached when every sample completed). Sustained iff
 /// `achieved_ops_per_sec >= rate_ops_per_sec * (1 - SUSTAIN_TOLERANCE)`, evaluated in exact integer
 /// form (`100 * achieved >= (100 - tol%) * rate`).
-fn sustain_verdict(n: u64, rate_ops_per_sec: u64, last_completion_ns: u64) -> Validity {
+pub(crate) fn sustain_verdict(n: u64, rate_ops_per_sec: u64, last_completion_ns: u64) -> Validity {
     // Guard the degenerate window (n == 0, or all samples inside 1ns): treat as
     // sustained. The production grid never yields this.
     let elapsed_ns = last_completion_ns.max(1);
@@ -305,7 +311,7 @@ fn sustain_verdict(n: u64, rate_ops_per_sec: u64, last_completion_ns: u64) -> Va
 /// Read the tail summary out of the pre-allocated histogram. hdrhistogram guarantees
 /// `min() <= value_at_quantile(q) <= max()` and monotonicity in `q`, so the emitted
 /// point is tail-ordered by construction.
-fn point_from(histogram: &Histogram<u64>, rate_ops_per_sec: u64) -> CurvePoint {
+pub(crate) fn point_from(histogram: &Histogram<u64>, rate_ops_per_sec: u64) -> CurvePoint {
     CurvePoint {
         offered_ops_per_sec: rate_ops_per_sec,
         n: histogram.len(),
@@ -319,7 +325,7 @@ fn point_from(histogram: &Histogram<u64>, rate_ops_per_sec: u64) -> CurvePoint {
 }
 
 /// The `RUN VALID …` machine line for a sustained rate (printed verbatim by `floor`).
-fn valid_line(metric: &str, point: &CurvePoint) -> String {
+pub(crate) fn valid_line(metric: &str, point: &CurvePoint) -> String {
     format!(
         "RUN VALID metric={metric} offered_ops_per_sec={} n={} min={} p99={} p99_9={} p99_99={} p99_999={} max={}",
         point.offered_ops_per_sec, point.n, point.min, point.p99, point.p99_9, point.p99_99, point.p99_999, point.max
@@ -327,7 +333,7 @@ fn valid_line(metric: &str, point: &CurvePoint) -> String {
 }
 
 /// The `RUN INVALID …` machine line for an unusable rate, naming the reason.
-fn invalid_line(metric: &str, rate_ops_per_sec: u64, reason: &InvalidReason) -> String {
+pub(crate) fn invalid_line(metric: &str, rate_ops_per_sec: u64, reason: &InvalidReason) -> String {
     match reason {
         InvalidReason::LostSample => {
             format!("RUN INVALID metric={metric} offered_ops_per_sec={rate_ops_per_sec} reason=LostSample")

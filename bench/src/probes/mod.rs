@@ -15,11 +15,17 @@
 //!
 //! L3.C adds the one probe that is NOT a rate sweep: [`cadence`] times the node's IDLE duty loop under
 //! a CFS quota (DEBT-7's `cycle_cost`). It records no latency curve and never enters a drift diff.
+//!
+//! L4.1b lands the first PIPELINED probe: [`repl`] measures the replication leg (`append → stream →
+//! follower splice/apply → ack`) through the DECOUPLED [`crate::pipelined`] engine rather than the
+//! blocking one-in-flight [`crate::harness`] one — an ack covers a RANGE, so many samples complete at
+//! once. It also carries the box-B stateful follower peer and the two cells' DERIVED metric table.
 
 pub mod cadence;
 pub mod fdatasync;
 pub mod framed;
 pub mod log_apply;
+pub mod repl;
 pub mod ring;
 pub mod session_tcp;
 pub mod shm;

@@ -3,7 +3,9 @@
 //! Usage:
 //!
 //! ```text
-//! conclave-node --connect <addr> [--corrupt] [--log-capacity <bytes>] [--idle <spin|backoff>] [--timeout <secs>]
+//! conclave-node --connect <addr> [--connect-timeout <secs>] [--corrupt] [--follower-peer <ip:port>]
+//!               [--log-capacity <bytes>] [--idle <spin|backoff>] [--timeout <secs>]
+//!               [--env-out <path>] [--env-root <dir>]
 //! ```
 //!
 //! It `connect`s back to the driver's listener at `<addr>` (which the [`SessionTcpProbe`] driver bound
@@ -60,12 +62,17 @@ use std::time::{Duration, Instant};
 
 use conclave_bench::drift::EnvFacts;
 use conclave_bench::env;
+use conclave_bench::probes::repl::{
+    FOLLOWER_JOIN_TIMEOUT, dial_follower_peer, join_follower_link, render_peer_identity_line,
+};
 use conclave_bench::probes::session_tcp::SESSION_TOKEN;
 use conclave_core::clock::SystemClock;
 use conclave_core::command::{Command, State};
 use conclave_core::frame::FRAME_HEADER_LEN;
 use conclave_core::idle::IdleStrategy;
 use conclave_core::log::Log;
+use conclave_core::repl_node::LeaderNode;
+use conclave_core::replication::FollowerLink;
 use conclave_core::session::{
     AuthOutcome, Authenticator, ConstantToken, MAX_WIRE_FRAME, REASON_OPEN, REASON_REJECTED,
     SESSION_COMMAND_PAYLOAD_LEN, TYP_SESSION_COMMAND, TYP_SESSION_CONNECT, encode_event, encode_response,
@@ -99,8 +106,8 @@ fn main() -> ExitCode {
             eprintln!("conclave-node: {message}");
             eprintln!(
                 "usage: conclave-node --connect <addr> [--connect-timeout <secs>] [--corrupt] \
-                 [--log-capacity <bytes>] [--idle <spin|backoff>] [--timeout <secs>] \
-                 [--env-out <path>] [--env-root <dir>]"
+                 [--follower-peer <ip:port>] [--log-capacity <bytes>] [--idle <spin|backoff>] \
+                 [--timeout <secs>] [--env-out <path>] [--env-root <dir>]"
             );
             return ExitCode::FAILURE;
         }
@@ -110,6 +117,27 @@ fn main() -> ExitCode {
     // capture of it that exists (the driver sits in a different, generous cgroup and can only see its own).
     // Taken before the connect so it spans everything the node did.
     let env_pre = env::capture(&cli.env_root);
+
+    // ── L4.1b CELL 2 (design §4): the FOLLOWER LINK COMES FIRST, and that ORDERING is the whole point.
+    //
+    // "I passed `--follower-peer`" is a fact about the INVOCATION, not about whether replication
+    // streamed. The failure is directional in RC8's signature: the link dies at t=0, D17-L4 CORRECTLY
+    // keeps the client served, and the cell publishes a plausible `session-tcp-repl-rt` curve that
+    // measured a plain `SessionNode` — a null shaped exactly like the hypothesis. So this child dials box
+    // B, consumes its authenticated preamble, and pumps ONLY the follower link (never client ingress)
+    // until the `REPL_JOIN` handshake is in — BEFORE it connects back to its driver. It is a BENCH-CHILD
+    // MEASUREMENT SEAM: the `LeaderNode` PRODUCT still serves a client with a dead follower (D17-L4,
+    // asserted by the behavioural suite), and nothing about leader-local commit changes.
+    let leader = match cli.follower_peer {
+        Some(peer) => match dial_and_join(peer, &cli) {
+            Ok(leader) => Some(leader),
+            Err(message) => {
+                eprintln!("conclave-node: {message}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
 
     // Connect back to the driver's listener, RETRYING a refused connection until `--connect-timeout`.
     //
@@ -131,6 +159,11 @@ fn main() -> ExitCode {
     if let Err(error) = stream.set_nodelay(true) {
         eprintln!("conclave-node: set_nodelay failed: {error}");
         return ExitCode::FAILURE;
+    }
+
+    if let Some(leader) = leader {
+        // CELL 2: the composed L4 `LeaderNode` — the SAME client path, plus the two replication duties.
+        return serve_leader(stream, leader, cli);
     }
 
     if cli.corrupt {
@@ -185,6 +218,146 @@ fn main() -> ExitCode {
         }
         ExitCode::SUCCESS
     }
+}
+
+/// How long the cell-2 child pumps the replication duties AT EXIT, after its client has gone, to collect
+/// the acks still in flight for the frames it streamed last.
+///
+/// Without it the exit report would print `follower_durable` as it happened to stand the instant the
+/// client hung up — a number that says more about the follower's idle strategy (a Backoff peer can be
+/// parked up to a millisecond) than about whether replication worked. Bounded, and it exits IMMEDIATELY
+/// once the follower has acked everything appended or the link is closed, so a healthy run pays
+/// microseconds and a dead-link run pays nothing.
+const FOLLOWER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The connected, JOINED follower link a cell-2 child holds before it connects back to its driver, plus
+/// the log it validated the JOIN against and the venue metric it derived.
+struct JoinedFollower {
+    /// The leader-side replication duty, already past its `REPL_JOIN` handshake.
+    link: FollowerLink,
+    /// The leader's log — the JOIN was validated against it, so the `LeaderNode` must be built with it.
+    log: Log,
+    /// The cell-2 metric DERIVED from both ends' authenticated identity (design §F4), never a flag.
+    metric: &'static str,
+    /// The log region box B ANNOUNCED — published in the exit report so the cross-process capacity
+    /// oracle's peer-side number is OBSERVABLE to the launcher rather than implied by the child's silence.
+    announced_capacity: usize,
+}
+
+/// Dial the `--follower-peer`, consume its bench-layer preamble, and pump ONLY the follower link until
+/// its `REPL_JOIN` handshake has been received and validated — all BEFORE this child connects back to
+/// its driver (design §4, the cell-2 measurement rendezvous).
+fn dial_and_join(peer: SocketAddr, cli: &Cli) -> Result<JoinedFollower, String> {
+    let dialled = dial_follower_peer(peer, cli.log_capacity, cli.connect_timeout)
+        .map_err(|error| format!("failed to dial the follower peer {peer}: {error}"))?;
+    let mut link = dialled.link;
+    let log = Log::with_capacity(cli.log_capacity);
+    join_follower_link(&mut link, &log, FOLLOWER_JOIN_TIMEOUT)
+        .map_err(|error| format!("the follower peer {peer} never joined: {error}"))?;
+    // Announce box B's AUTHENTICATED identity to the driver NOW — before the connect-back, so the driver
+    // holds the fact before it opens the measured window and can DERIVE the artifact's metric itself
+    // (see `render_peer_identity_line`). Only the child ever talks to box B, and the artifact's label
+    // must follow the physical path.
+    println!("{}", render_peer_identity_line(&dialled.identity));
+    Ok(JoinedFollower {
+        link,
+        log,
+        metric: dialled.metric,
+        announced_capacity: dialled.announced_capacity,
+    })
+}
+
+/// Serve the CELL-2 leader: compose the real [`LeaderNode`] over the client `stream` and the already
+/// JOINED follower link, run its duty cycle until the client goes away, collect the in-flight acks, and
+/// print the exit report.
+///
+/// The report is the ONLY thing standing between a paid cell and a plausible curve that measured a plain
+/// `SessionNode`, so it is ENTANGLED with the run rather than printed: `append` is the leader's real
+/// append cursor (the client's own command stream), `follower_durable` is unreachable without a real
+/// JOIN, real streamed log bytes, a real follower apply and a real decoded `REPL_ACK`, and `link_closed`
+/// distinguishes a replicated cell from one whose link vanished. The child EXITS NON-ZERO if the link
+/// closed mid-sweep or the durable frontier never advanced — so the launcher refuses the cell rather
+/// than archiving an unreplicated run under the replication label.
+fn serve_leader(stream: TcpStream, leader: JoinedFollower, cli: Cli) -> ExitCode {
+    let JoinedFollower {
+        link,
+        log,
+        metric,
+        announced_capacity,
+    } = leader;
+    let mut node = LeaderNode::with_link(
+        stream,
+        link,
+        log,
+        ConstantToken::new(SESSION_TOKEN.to_vec()),
+        SystemClock::new(),
+    )
+    .with_idle(cli.idle)
+    .with_timeout(cli.timeout);
+    let stop = AtomicBool::new(false);
+    node.run(&stop);
+
+    // Collect the acks still in flight for the last streamed frames (see FOLLOWER_DRAIN_TIMEOUT). The
+    // client is gone, so this touches only the replication duties.
+    let drain_deadline = Instant::now() + FOLLOWER_DRAIN_TIMEOUT;
+    while node.follower_durable() < node.append_position() && !node.follower_link_closed() {
+        if Instant::now() >= drain_deadline {
+            break;
+        }
+        node.follower_cycle();
+    }
+
+    let durable = node.follower_durable();
+    let append = node.append_position();
+    let link_closed = node.follower_link_closed();
+    // ★ `drained` is the STRONG predicate, and it is DISCLOSED — this child does NOT gate on it. ★
+    // `durable > 0`, which it DOES gate on, would pass a run that acked ONE frame of two hundred
+    // thousand; `durable == append` is what "the follower kept up" actually means. But gating on
+    // equality here would DELETE A REFUTATION (rule 6): a legitimate beyond-ceiling D17 bend cell may
+    // still be draining when the deadline fires, and that residual is exactly the result the campaign
+    // exists to observe.
+    //
+    // An earlier draft carried a third check — refuse a shortfall the deadline does NOT explain — and it
+    // was STRUCTURALLY UNREACHABLE: the loop above has exactly three exits (durable >= append ⇒ drained;
+    // link closed ⇒ refused two branches below; the deadline ⇒ explained), and nothing mutates state
+    // between the last condition evaluation and these re-reads. A branch that cannot fire while carrying
+    // a rationale is worse than no branch (rule 1: a false rationale means the team then trusts a number
+    // nothing is guarding), so it is DELETED rather than left as reassurance.
+    //
+    // So the honest statement of cell 2's gate is: **`link_closed == false && durable > 0`, plus a
+    // DISCLOSED `drained=`.** The compensating control for a `drained=false` run lives where it can
+    // actually act — the LAUNCHER refuses to archive one silently (`measure-cloud-pair.sh`), which keeps
+    // rule 6 intact (nothing is gated on the hypothesis) while making the shortfall impossible to miss.
+    let drained = durable >= append;
+    println!(
+        "REPL follower_durable={durable} append={append} drained={drained} link_closed={link_closed} \
+         follower_capacity={announced_capacity} venue={metric}"
+    );
+
+    if link_closed {
+        eprintln!(
+            "conclave-node: the follower link CLOSED mid-run — the client kept being served (D17-L4, \
+             correctly), but the `{metric}` label would be false, so this cell is REFUSED"
+        );
+        return ExitCode::FAILURE;
+    }
+    if durable == 0 {
+        eprintln!(
+            "conclave-node: the follower NEVER acked a byte — this run measured a client edge with no \
+             replication behind it, which is exactly the null shaped like the `{metric}` hypothesis"
+        );
+        return ExitCode::FAILURE;
+    }
+    if !drained {
+        // DISCLOSED, never gated (rule 6): this is the shape a beyond-ceiling D17 bend takes.
+        eprintln!(
+            "conclave-node: the follower was still {} bytes behind when the {FOLLOWER_DRAIN_TIMEOUT:?} \
+             drain deadline expired — DISCLOSED (`drained=false`), not refused: a lagging follower that \
+             is still making progress is the D17 BEND this campaign exists to characterize",
+            append - durable
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 /// Connect to `addr`, retrying a REFUSED connection until `timeout` elapses (`Duration::ZERO` ⇒ exactly
@@ -301,6 +474,12 @@ struct Cli {
     connect_timeout: Duration,
     /// Run the corrupting serve loop instead of the real node (the anti-phantom test seam).
     corrupt: bool,
+    /// The L4.1b CELL-2 follower peer to replicate TO. `None` ⇒ this child is byte-for-byte today's
+    /// `SessionNode` path — which is what keeps the committed `session-tcp-rt` baseline meaning what it
+    /// meant. With it, the child composes the L4 `LeaderNode` instead (design §F2: a separate leader
+    /// binary is rejected — it would duplicate the whole fail-closed CLI and the `resolve_node_binary`
+    /// seam for zero gain; Aeron likewise ships ONE node binary whose role is configuration).
+    follower_peer: Option<SocketAddr>,
     /// The child log's capacity in bytes (the driver passes the sweep-sized value; default otherwise).
     log_capacity: usize,
     /// How the duty loop waits when it has no work (D13). Defaults to BusySpin — the regime every
@@ -319,10 +498,12 @@ struct Cli {
 }
 
 impl Cli {
-    /// Parse `--connect <addr> [--corrupt] [--log-capacity <bytes>] [--idle <spin|backoff>]
-    /// [--timeout <secs>]`. `--connect` is required; a missing flag, a missing value, or a malformed
-    /// socket address / capacity / idle strategy / timeout is a hard error (no defaults on the required
-    /// flag, no stubs).
+    /// Parse `--connect <addr> [--connect-timeout <secs>] [--corrupt] [--follower-peer <ip:port>]
+    /// [--log-capacity <bytes>] [--idle <spin|backoff>] [--timeout <secs>] [--env-out <path>]
+    /// [--env-root <dir>]` — the same set `main`'s usage string prints. `--connect` is required; a missing
+    /// flag, a missing value, or a malformed socket address / capacity / idle strategy / timeout is a hard
+    /// error (no defaults on the required flag, no stubs). Two pairs are mutually exclusive and refused
+    /// here: `--corrupt` with `--follower-peer`, and `--env-out` with `--follower-peer`.
     ///
     /// FAIL-CLOSED on every optional flag's VALUE, and it matters: a cell that asked for `backoff`,
     /// silently got BusySpin, and published a perfectly plausible curve is the "false refutation of D13
@@ -336,6 +517,7 @@ impl Cli {
         let mut connect = None;
         let mut connect_timeout = Duration::ZERO;
         let mut corrupt = false;
+        let mut follower_peer = None;
         let mut log_capacity = DEFAULT_LOG_CAPACITY_BYTES;
         let mut idle = IdleStrategy::BusySpin;
         let mut timeout = DEFAULT_SESSION_TIMEOUT;
@@ -374,6 +556,14 @@ impl Cli {
                 "--corrupt" => {
                     corrupt = true;
                     index += 1;
+                }
+                "--follower-peer" => {
+                    let value = args.get(index + 1).ok_or("--follower-peer requires a value")?;
+                    let addr = value
+                        .parse::<SocketAddr>()
+                        .map_err(|e| format!("--follower-peer must be a socket address (host:port): {e}"))?;
+                    follower_peer = Some(addr);
+                    index += 2;
                 }
                 "--log-capacity" => {
                     let value = args.get(index + 1).ok_or("--log-capacity requires a value")?;
@@ -430,10 +620,41 @@ impl Cli {
             }
         }
 
+        // `--corrupt` runs a BENCH-LOCAL serve loop, not the production node, so it can compose no
+        // follower link at all. Refused rather than last-one-wins: a caller that rendered both believed
+        // something false, and silently picking one would measure a geometry nobody asked for (the
+        // `tcp-echo --connect`/`--listen` precedent).
+        if corrupt && follower_peer.is_some() {
+            return Err(
+                "--corrupt and --follower-peer are mutually exclusive: --corrupt runs a bench-local \
+                 corrupting serve loop (the anti-phantom seam), which composes no LeaderNode and can \
+                 replicate nothing"
+                    .to_string(),
+            );
+        }
+
+        // Same rule, same reason (W-3): the LEADER path returns from `serve_leader` BEFORE the env-facts
+        // block, so `--env-out` would be accepted and then silently produce no file. No committed
+        // invocation pairs them today (`--env-out` appears only in `deploy/l3c/run-matrix.sh`, which
+        // never passes `--follower-peer`), so this is a consistency gap rather than a live defect — but a
+        // flag that is accepted and ignored is the exact silent-drop class this binary refuses everywhere
+        // else, and the caller who wrote both believed something false. REFUSED rather than made to work:
+        // the env-facts capture belongs to the L3.C cadence geometry, and wiring it into the replication
+        // leader would be building a path no campaign asks for (forbidden-pattern 11).
+        if env_out.is_some() && follower_peer.is_some() {
+            return Err(
+                "--env-out and --follower-peer are mutually exclusive: the composed LeaderNode path \
+                 serves its client and exits without writing env-facts, so the file would silently never \
+                 appear. Drop --env-out, or run the cell without a follower peer"
+                    .to_string(),
+            );
+        }
+
         Ok(Cli {
             connect: connect.ok_or("--connect <addr> is required")?,
             connect_timeout,
             corrupt,
+            follower_peer,
             log_capacity,
             idle,
             timeout,

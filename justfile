@@ -36,11 +36,14 @@ guardrails:
 # The gate runs for real: it builds and invokes `drift-gate` on each committed floor
 # baseline (a real `floor --probe <p>` run, not a test fixture). The ring (S0.1, AC2),
 # the UDP-loopback (S0.2, AC3), the durable page-cache write (S0.3, AC4), the same-host
-# shared-memory IPC round-trip (S0.4, AC5), and the client↔node TCP-loopback transport
-# (L3.0, §8 D5 = TCP) are PEER floors — distinct metrics with no drift relationship (the
-# ring is not a layer "below" UDP, storage is not "below" a socket, shared memory is not
-# "below" any of them, TCP is not "below" any of them; the real TCP drift verdict belongs
-# to the L3.1 layer above it) — so each is diffed on its own, with
+# shared-memory IPC round-trip (S0.4, AC5), the client↔node TCP-loopback transport
+# (L3.0, §8 D5 = TCP) and BOTH L4.0 cross-node wire floors — `tcp-crossnode-rt` (same-AZ,
+# GATING) and `tcp-crossaz-rt` (DISCLOSED) — are PEER floors: distinct metrics with no
+# drift relationship (the ring is not a layer "below" UDP, storage is not "below" a
+# socket, shared memory is not "below" any of them, and no TCP floor is "below" another;
+# the real drift verdict for each belongs to the layer above it). The COUNT is deliberately
+# not stated here — it was "five" while the recipe ran seven, from L4.0 until this pass —
+# so read the recipe below as the list. Each is diffed on its own, with
 # no `--baseline`, taking the NoBaseline path and exiting 0. That is a legitimate "nothing
 # to diff yet" pass that still proves each committed baseline loads and is a valid
 # candidate, NOT a skipped check (deleting the D4 comparisons still fails the drift

@@ -8,7 +8,9 @@
 //!
 //! It instantiates the requested floor probe, sweeps it over the probe's fixed
 //! offered-rate grid through the open-loop CO-corrected [`run_probe`] engine, prints
-//! every `RUN VALID` / `RUN INVALID` machine line verbatim plus a one-line summary,
+//! every `RUN VALID` / `RUN INVALID` machine line verbatim plus a one-line summary (the pipelined
+//! `--probe repl` path prints the same vocabulary; its INVALID lines can carry additive
+//! `drain=`/`pending=` tokens the blocking engine never emits),
 //! writes the [`RunArtifact`](conclave_bench::drift::RunArtifact) JSON to `--out`, and exits `0` iff the recorded run is
 //! valid (derived from `artifact.valid`, never hard-coded).
 //!
@@ -23,8 +25,15 @@
 //! floor (`--probe tcp`, SPEC §12 L3.0, §8 D5 = TCP) — a cross-PROCESS peer floor diffed on the
 //! honest `NoBaseline` path (the real drift verdict belongs to the L3.1 layer above it). L3.1a adds the
 //! thin-client command layer (`--probe session`, SPEC §12 L3.1a) — a cross-PROCESS framed-session
-//! round-trip through the real `SessionNode`, diffed against the recomposed prior. Each dispatches to
-//! its concrete probe type and grid — the generic [`run_probe`] is monomorphized per probe, no trait object.
+//! round-trip through the real `SessionNode`, diffed against the recomposed prior. **L4.1b adds TWO
+//! geometries** (SPEC §12 rung L4): `--probe repl --peer <ip:port>` drives the DEBT-16 DECOUPLED
+//! `offer`/`poll_completions` rig (`conclave_bench::pipelined`, not `run_probe`) over a `Log` +
+//! `FollowerLink` against a `conclave-follower` peer — the replication leg, diffed against
+//! `tcp-crossnode-rt`; and `--probe session --follower-peer <ip:port>` forwards that address to the
+//! spawned `conclave-node`, which composes a `LeaderNode` and JOINs before serving, so the CLIENT EDGE is
+//! re-gated with replication actively streaming. Both are production entry points (the workflow's
+//! Production Entry Points block names them), and `--probe repl` requires `--peer` and `--rates`. Each
+//! dispatches to its concrete probe type and grid — the generic [`run_probe`] is monomorphized per probe, no trait object.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -41,10 +50,12 @@ use conclave_bench::hostfacts::{
     HostFacts, WindowMark, fold_after_bracket, fold_before_bracket, is_bracket_eligible,
     is_instrument_bracket_eligible, mark_window, window_mark_unix_ns,
 };
+use conclave_bench::pipelined::run_pipelined_probe;
 use conclave_bench::probes::cadence::{CADENCE_METRIC, kernel_witness, measure_idle_cadence};
 use conclave_bench::probes::fdatasync::{FDATASYNC_OFFERED_RATES_OPS_PER_SEC, FdatasyncProbe};
 use conclave_bench::probes::framed::{FRAMED_OFFERED_RATES_OPS_PER_SEC, FramedRingProbe};
 use conclave_bench::probes::log_apply::{LOG_OFFERED_RATES_OPS_PER_SEC, LogApplyProbe, log_capacity_for_sweep};
+use conclave_bench::probes::repl::{ReplAckProbe, repl_log_capacity_for_sweep};
 use conclave_bench::probes::ring::{RING_OFFERED_RATES_OPS_PER_SEC, RingProbe};
 use conclave_bench::probes::session_tcp::{
     DEFAULT_LISTEN_ADDR, DEFAULT_READ_TIMEOUT as SESSION_DEFAULT_READ_TIMEOUT, SESSION_TCP_OFFERED_RATES_OPS_PER_SEC,
@@ -52,7 +63,7 @@ use conclave_bench::probes::session_tcp::{
 };
 use conclave_bench::probes::shm::{SHM_OFFERED_RATES_OPS_PER_SEC, ShmProbe};
 use conclave_bench::probes::tcp::{
-    DEFAULT_READ_TIMEOUT as TCP_DEFAULT_READ_TIMEOUT, TCP_OFFERED_RATES_OPS_PER_SEC, TcpProbe,
+    DEFAULT_READ_TIMEOUT as TCP_DEFAULT_READ_TIMEOUT, TCP_OFFERED_RATES_OPS_PER_SEC, TcpProbe, is_wildcard,
 };
 use conclave_bench::probes::udp::{UDP_OFFERED_RATES_OPS_PER_SEC, UdpProbe};
 use conclave_core::idle::IdleStrategy;
@@ -421,11 +432,31 @@ fn swept_run(
     n: u64,
     provenance: Provenance,
 ) -> Result<(conclave_bench::drift::RunArtifact, Vec<String>), String> {
+    bracketed(cli, || run_probe(probe, rates, n, cli.warmup, provenance))
+}
+
+/// [`swept_run`] for a PIPELINED probe (L4.1b / DEBT-16): the same window brackets and the same
+/// rendezvous, around [`run_pipelined_probe`] instead of [`run_probe`]. The two engines emit the same
+/// artifact + machine lines, so everything downstream of the sweep is unchanged.
+fn swept_run_pipelined(
+    cli: &Cli,
+    probe: &mut impl conclave_bench::pipelined::PipelinedProbe,
+    rates: &[u64],
+    n: u64,
+    provenance: Provenance,
+) -> Result<(conclave_bench::drift::RunArtifact, Vec<String>), String> {
+    bracketed(cli, || run_pipelined_probe(probe, rates, n, cli.warmup, provenance))
+}
+
+/// Run `sweep` inside the MEASURED WINDOW's marks + the observed rendezvous. Factored out so both
+/// engines share ONE bracketing implementation — the marks and the rendezvous are properties of the
+/// CELL, not of which engine measured it.
+fn bracketed<T>(cli: &Cli, sweep: impl FnOnce() -> T) -> Result<T, String> {
     let started = Instant::now();
     await_rendezvous_begin(cli, started)?;
     stamp_window(cli, WindowMark::Begin)?;
     verify_rendezvous_begin(cli, started)?;
-    let swept = run_probe(probe, rates, n, cli.warmup, provenance);
+    let swept = sweep();
     stamp_window(cli, WindowMark::End)?;
     verify_rendezvous_end(cli)?;
     Ok(swept)
@@ -439,9 +470,10 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("floor: {message}");
             eprintln!(
-                "usage: floor --probe <ring|framed|log|tcp|session|udp|fdatasync|shm|cadence> --out <path> \
+                "usage: floor --probe <ring|framed|log|tcp|session|repl|udp|fdatasync|shm|cadence> --out <path> \
                  --n <N> [--warmup <N>] [--rates <r1,r2,…>] [--read-timeout <secs>] [--idle <spin|backoff>] \
-                 [--listen <port>] [--listen-addr <ip>] [--peer <ip:port>] [--listen-timeout <secs>] \
+                 [--listen <port>] [--listen-addr <ip>] [--peer <ip:port>] [--follower-peer <ip:port>] \
+                 [--listen-timeout <secs>] \
                  [--mark-window <dir>] [--await-observed <facts-file>]... \
                  [--await-observed-instrument <facts-file>]... [--await-observed-timeout <secs>] \
                  [--duration <secs>] [--scratch-dir <path>] [--env-root <dir>] \
@@ -625,7 +657,16 @@ fn main() -> ExitCode {
                     // it never wedges. In listen mode there is no child to size — the node pod passes its
                     // own `--log-capacity`.
                     let log_capacity = session_log_capacity_for_sweep(rates, n, cli.warmup);
-                    SessionTcpProbe::spawning_node(log_capacity, deadline)
+                    match cli.follower_peer {
+                        // L4.1b CELL 2: the same DEFAULT spawn path, with the child composing a
+                        // `LeaderNode` that replicates to box B while it serves this client. The metric
+                        // is DERIVED from the peer identity the child authenticated, so a cell that
+                        // never replicated cannot wear the replication label.
+                        Some(peer) => {
+                            SessionTcpProbe::spawning_leader(log_capacity, deadline, peer, cli.listen_timeout)
+                        }
+                        None => SessionTcpProbe::spawning_node(log_capacity, deadline),
+                    }
                 }
             };
             let mut probe = match created {
@@ -635,11 +676,61 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            swept_run(&cli, &mut probe, rates, n, provenance)
+            let swept = swept_run(&cli, &mut probe, rates, n, provenance);
+            // CELL 2 ONLY: reap the leader child and RELAY its exit report. A child whose follower link
+            // died mid-sweep, or whose follower never acked, exits non-zero — the product behaved
+            // correctly (D17-L4) but the cell's replication LABEL would be false, so the run is refused
+            // here rather than published. A no-op for every other geometry.
+            match probe.finish_leader_child() {
+                Ok(()) => swept,
+                Err(message) => Err(message),
+            }
+        }
+        "repl" => {
+            // The L4.1 REPLICATION-LEG rig (SPEC §12 L4, design §F1) — the first PIPELINED probe: a
+            // `Log` + a `FollowerLink` driven through the decoupled `offer`/`poll_completions` engine,
+            // measuring `append -> D18 stream -> follower splice/apply -> ack -> leader consume`.
+            //
+            // `--peer <ip:port>` is REQUIRED: the replication leg needs a real `conclave-follower` peer
+            // to stream to, and there is no local spawn path (unlike `tcp`/`session`, whose loopback
+            // floors the committed baselines were recorded through). The $0 chain proof points `--peer`
+            // at a loopback follower and records the LOOPBACK metric.
+            //
+            // `--rates` is REQUIRED too, and that is measure-first, not a nicety: this layer has NO
+            // committed grid (Commit B measures it), so any default here would be a guessed sweep
+            // parameter dressed as a recorded one. The launcher passes the smoke's measured band.
+            let Some(peer) = cli.peer else {
+                eprintln!(
+                    "floor: --probe repl requires --peer <ip:port> (the `conclave-follower` box-B peer to \
+                     replicate to); there is no local spawn path for the replication leg"
+                );
+                return ExitCode::FAILURE;
+            };
+            let Some(rates) = cli.rates.as_deref() else {
+                eprintln!(
+                    "floor: --probe repl requires --rates <r1,r2,…>: the replication leg has NO committed \
+                     offered-rate grid yet (Commit B measures it), and a default grid would be a guess \
+                     published as a measurement parameter"
+                );
+                return ExitCode::FAILURE;
+            };
+            // Both ends must hold the WHOLE sweep: the log never wraps and `LogFull` is terminal. This
+            // number is also what the cross-process oracle holds box B's ANNOUNCED capacity against,
+            // BEFORE any measurement (design §3 — a shell agreement between two `--log-capacity` flags
+            // is rule 7's exact gap).
+            let required = repl_log_capacity_for_sweep(rates, n, cli.warmup);
+            let mut probe = match ReplAckProbe::connect_to_peer(peer, required, cli.listen_timeout) {
+                Ok(probe) => probe,
+                Err(error) => {
+                    eprintln!("floor: failed to create the repl replication-leg probe: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            swept_run_pipelined(&cli, &mut probe, rates, n, provenance)
         }
         other => {
             eprintln!(
-                "floor: unknown probe {other:?} (floor provides `ring`, `framed`, `log`, `tcp`, `session`, `udp`, `fdatasync`, `shm`, and `cadence`)"
+                "floor: unknown probe {other:?} (floor provides `ring`, `framed`, `log`, `tcp`, `session`, `repl`, `udp`, `fdatasync`, `shm`, and `cadence`)"
             );
             return ExitCode::FAILURE;
         }
@@ -1065,7 +1156,17 @@ struct Cli {
     /// (the `tcp-pod2pod-rt` FLOOR, D7/D8). OPTIONAL; `None` ⇒ spawn a local `tcp-echo` child on
     /// loopback, exactly as today — the topology the committed `tcp-loopback-rt` baseline was recorded
     /// through.
+    ///
+    /// **REQUIRED by `--probe repl`** (L4.1b): the replication rig has no local-spawn fallback — its peer
+    /// is a stateful `conclave-follower`, and a missing `--peer` is refused at parse rather than defaulted
+    /// to a geometry nobody asked for. Still optional for `--probe tcp`.
     peer: Option<SocketAddr>,
+    /// **L4.1b CELL 2** for the `session` probe: the box-B `conclave-follower` the SPAWNED node child
+    /// replicates TO (design §F2). OPTIONAL; `None` ⇒ the child composes a plain `SessionNode`, exactly
+    /// as today — the topology the committed `session-tcp-rt` baseline was recorded through. With it the
+    /// child composes a `LeaderNode` and the artifact wears the DERIVED `session-tcp-repl-…` id, because
+    /// a client edge measured while the leader is replicating is a different layer.
+    follower_peer: Option<SocketAddr>,
     /// How long external-node/-peer mode waits for that peer before failing CLOSED. Defaults to
     /// [`LISTEN_TIMEOUT`].
     listen_timeout: Duration,
@@ -1127,6 +1228,7 @@ impl Cli {
         let mut listen = None;
         let mut listen_addr = None;
         let mut peer = None;
+        let mut follower_peer = None;
         let mut listen_timeout = None;
         let mut mark_window = None;
         let mut await_observed: Vec<PathBuf> = Vec::new();
@@ -1177,7 +1279,10 @@ impl Cli {
                     let addr = value
                         .parse::<IpAddr>()
                         .map_err(|e| format!("--listen-addr must be an IP address (e.g. 10.0.1.23): {e}"))?;
-                    if addr.is_unspecified() {
+                    // `is_wildcard`, not `is_unspecified`: the IPv4-MAPPED form `[::ffff:0.0.0.0]` is not
+                    // unspecified by that test and yet binds the true wildcard (see
+                    // `probes::tcp::canonical_ip` for the measured bypass).
+                    if is_wildcard(addr) {
                         return Err(format!(
                             "--listen-addr {addr} is the WILDCARD: the driver must bind the ONE address the \
                              node will reach it on (its own pod IP, from the downward API `status.podIP`), \
@@ -1191,6 +1296,13 @@ impl Cli {
                         take_value(args, index, flag)?
                             .parse::<SocketAddr>()
                             .map_err(|e| format!("--peer must be a socket address (host:port): {e}"))?,
+                    )
+                }
+                "--follower-peer" => {
+                    follower_peer = Some(
+                        take_value(args, index, flag)?
+                            .parse::<SocketAddr>()
+                            .map_err(|e| format!("--follower-peer must be a socket address (host:port): {e}"))?,
                     )
                 }
                 "--listen-timeout" => {
@@ -1225,6 +1337,39 @@ impl Cli {
         }
 
         let probe = probe.ok_or("--probe <name> is required")?;
+        // ★ `--follower-peer` is read by EXACTLY ONE geometry, so every other one REFUSES it — and
+        // this check runs BEFORE the required-flag checks below, deliberately. ★ A caller who typed
+        // `--probe repl --follower-peer …` must be told the flag belongs to the session cell, not
+        // that `--n` is missing: an incoherent geometry is the more informative refusal and the
+        // security-relevant one, and it must not be masked by an unrelated omission.
+        //
+        // It is the cell-2 selector: it turns the SPAWNED node child into a `LeaderNode` and, with it,
+        // the artifact's id into the DERIVED `session-tcp-repl-…`. In `--listen` mode there is no child
+        // to spawn, and under any other `--probe` there is no session child at all — so in both cases the
+        // flag would be SILENTLY IGNORED, and the run would publish a replicating leader's client edge
+        // (or a plain floor curve) under the committed `session-tcp-rt` id. That is the collapsed-bucket
+        // hazard reached by a plausible typo, so it is refused HERE, before any socket work, rather than
+        // dropped (the `conclave-node --corrupt` / `--follower-peer` and `tcp-echo --connect` /
+        // `--listen` mutual exclusions, same reasoning: a caller who rendered both believed something
+        // false, and silently picking one measures a geometry nobody asked for).
+        if follower_peer.is_some() {
+            if probe != "session" {
+                return Err(format!(
+                    "--follower-peer is the L4.1b CELL-2 selector and is read ONLY by `--probe session`; \
+                     got --probe {probe:?}. (The replication LEG is `--probe repl --peer <ip:port>`.)"
+                ));
+            }
+            if listen.is_some() {
+                return Err(
+                    "--follower-peer and --listen are mutually exclusive: --follower-peer configures the \
+                     node child this driver SPAWNS, and --listen awaits a node somebody else started, so \
+                     there is no child to configure. Silently ignoring it would publish a replicating \
+                     leader's client edge under the committed `session-tcp-rt` id"
+                        .to_string(),
+                );
+            }
+        }
+
         // `--n` is the per-rate sample ceiling of a RATE SWEEP. The cadence probe sweeps no rates (it
         // times an idle duty loop for `--duration`), so requiring it there would be a flag with nothing
         // to mean. Every sweep probe still requires it, exactly as before.
@@ -1262,6 +1407,7 @@ impl Cli {
             listen,
             listen_addr: listen_addr.unwrap_or(DEFAULT_LISTEN_ADDR),
             peer,
+            follower_peer,
             listen_timeout: listen_timeout.unwrap_or(LISTEN_TIMEOUT),
             mark_window,
             await_observed,

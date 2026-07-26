@@ -51,10 +51,10 @@
 //! safe, gVisor-supported, and cross-pod. The measured round-trip allocates nothing (reused fixed-size
 //! frame buffers, a `Copy` seq/counter).
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use conclave_core::command::ADD_OPCODE;
@@ -65,6 +65,8 @@ use conclave_core::session::{
 };
 
 use crate::harness::{Probe, ProbeError, samples_for_rate};
+use crate::probes::repl::{FOLLOWER_JOIN_TIMEOUT, derive_venue, parse_peer_identity_line, session_repl_metric};
+use crate::probes::tcp::{IDENTITY_PREAMBLE_TIMEOUT, canonical_ip, is_wildcard};
 
 /// The metric id the LOOPBACK session layer records under — the artifact `metric` and the drift baseline
 /// filename stem. **The committed `bench/baselines/session-tcp-rt.json` is this id**, and the differ KEYS
@@ -89,7 +91,13 @@ pub const SESSION_POD2POD_METRIC: &str = "session-pod2pod-rt";
 /// path, and therefore a different metric. The geometry decides the id, so recording a pod-to-pod number
 /// under the loopback baseline's name is not something an operator can do by forgetting a flag.
 pub fn session_metric_for(bind_addr: IpAddr) -> &'static str {
-    if bind_addr.is_loopback() {
+    // CANONICALISED (`probes::tcp::canonical_ip`), and this is the fail-OPEN case, not a tidiness one:
+    // `[::ffff:127.0.0.1]` is not `::1`, so a naive `is_loopback()` calls a genuinely-loopback bind
+    // ROUTABLE and this function then files a loopback curve under `session-pod2pod-rt` — a name whose
+    // baseline was recorded across a CNI/veth hop. The wildcard guard admits that address (it is not
+    // unspecified either), so `--listen-addr [::ffff:127.0.0.1]` reached it by TYPING, which is exactly
+    // what the docstring above promises cannot happen.
+    if canonical_ip(bind_addr).is_loopback() {
         SESSION_TCP_METRIC
     } else {
         SESSION_POD2POD_METRIC
@@ -131,6 +139,13 @@ const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// How long `Drop` waits for the child to observe the shutdown (EOF) and exit before SIGKILL.
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long [`SessionTcpProbe::finish_leader_child`] waits for the CELL-2 leader child to exit before
+/// SIGKILL. Well above the ~6 s a healthy child needs (its duty loop returns on the client's EOF, its
+/// bounded follower-ack drain runs, it prints its report), so it can never false-refuse a live cell —
+/// it exists only so a WEDGED child fails the cell instead of hanging the paid box until the
+/// cloud-init self-destruct backstop.
+const LEADER_CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Poll backoff between `try_wait` checks while `Drop` waits for the child to exit.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -194,6 +209,12 @@ pub struct SessionTcpProbe {
     /// ([`SessionTcpListener`]), where the node is a process in another CONTAINER that this driver did
     /// not spawn and must not reap.
     child: Option<Child>,
+    /// The CELL-2 leader child's piped stdout, after its venue announcement has been consumed. `None`
+    /// for every other geometry (stdout stays inherited there). [`finish_leader_child`] drains the rest
+    /// — the `REPL …` exit report — onto this process's stdout, so the launcher's log carries it.
+    ///
+    /// [`finish_leader_child`]: SessionTcpProbe::finish_leader_child
+    child_stdout: Option<BufReader<ChildStdout>>,
     /// The metric this probe's curve is recorded under — [`SESSION_TCP_METRIC`] for every loopback
     /// topology (the spawn path and a same-pod listener), [`SESSION_POD2POD_METRIC`] when the driver bound
     /// a routable pod IP and the node reached it across the CNI. DERIVED from the bind address
@@ -207,7 +228,7 @@ impl SessionTcpProbe {
     /// binary, binding the listener, spawning the child, completing the accept handshake, and the
     /// SESSION_CONNECT handshake can each fail. This is what the direct-probe crossing tests instantiate.
     pub fn new() -> io::Result<SessionTcpProbe> {
-        Self::spawn_with(false, DEFAULT_LOG_CAPACITY_BYTES, DEFAULT_READ_TIMEOUT)
+        Self::spawn_with(false, DEFAULT_LOG_CAPACITY_BYTES, DEFAULT_READ_TIMEOUT, None)
     }
 
     /// Production constructor with a workload-SIZED child log and an explicit client read deadline: the
@@ -217,7 +238,32 @@ impl SessionTcpProbe {
     /// unless `--read-timeout` moved it (M3). Identity node, BusySpin idle (the committed baseline
     /// regime).
     pub fn spawning_node(log_capacity: usize, read_timeout: Duration) -> io::Result<SessionTcpProbe> {
-        Self::spawn_with(false, log_capacity, read_timeout)
+        Self::spawn_with(false, log_capacity, read_timeout, None)
+    }
+
+    /// **L4.1b CELL 2** (`floor --probe session --follower-peer <ip:port>`, design §F2): the identical
+    /// DEFAULT spawn path — the exact loopback venue the committed `session-tcp-rt` baseline was recorded
+    /// through, so the D4 basis is honest — except that the spawned child additionally receives
+    /// `--follower-peer` and composes a `LeaderNode` instead of a `SessionNode`. The measured client edge
+    /// is therefore the same one, with the leader's duty cycle carrying two extra polls; that added duty
+    /// is the ONE variable this cell changes.
+    ///
+    /// The artifact's metric is DERIVED, never chosen: only the CHILD talks to box B, so it announces the
+    /// peer's IMDS-authenticated identity on stdout and THIS driver runs `session_repl_metric` over that
+    /// fact and its own IMDS read (RC8 — facts travel, labels are derived). A cross-AZ venue, a
+    /// same-instance pair, or any failed read REFUSES construction.
+    pub fn spawning_leader(
+        log_capacity: usize,
+        read_timeout: Duration,
+        follower_peer: SocketAddr,
+        follower_connect_timeout: Duration,
+    ) -> io::Result<SessionTcpProbe> {
+        Self::spawn_with(
+            false,
+            log_capacity,
+            read_timeout,
+            Some((follower_peer, follower_connect_timeout)),
+        )
     }
 
     /// Test-seam constructor (the anti-phantom mandatory negative): spawns `conclave-node --corrupt`,
@@ -225,7 +271,7 @@ impl SessionTcpProbe {
     /// perturbed applied value. Because [`round_trip`](SessionTcpProbe::round_trip) is transform-UNAWARE,
     /// every sample mismatches and the run is a lost sample — proof the round-trip crosses append + apply.
     pub fn with_corrupt_node() -> io::Result<SessionTcpProbe> {
-        Self::spawn_with(true, DEFAULT_LOG_CAPACITY_BYTES, DEFAULT_READ_TIMEOUT)
+        Self::spawn_with(true, DEFAULT_LOG_CAPACITY_BYTES, DEFAULT_READ_TIMEOUT, None)
     }
 
     /// The OS process id of the `conclave-node` child this probe SPAWNED — distinct from the driver's
@@ -243,20 +289,39 @@ impl SessionTcpProbe {
     /// spawns the child, completes the bounded accept handshake, sets `TCP_NODELAY` + the bounded read
     /// timeout, then performs the SESSION_CONNECT handshake with the known token (session OPEN before
     /// measurement).
-    fn spawn_with(corrupt: bool, log_capacity: usize, read_timeout: Duration) -> io::Result<SessionTcpProbe> {
+    fn spawn_with(
+        corrupt: bool,
+        log_capacity: usize,
+        read_timeout: Duration,
+        follower: Option<(SocketAddr, Duration)>,
+    ) -> io::Result<SessionTcpProbe> {
         let node_bin = resolve_node_binary()?;
 
         // The DRIVER owns the listener: bind loopback + an ephemeral port, learn it synchronously.
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let local_addr = listener.local_addr()?;
 
-        // Spawn `conclave-node --connect <addr> [--corrupt] [--log-capacity <bytes>]`.
+        // Spawn `conclave-node --connect <addr> [--corrupt] [--log-capacity <bytes>] [--follower-peer …]`.
         let mut command = Command::new(&node_bin);
         command.arg("--connect").arg(local_addr.to_string());
         if corrupt {
             command.arg("--corrupt");
         } else {
             command.arg("--log-capacity").arg(log_capacity.to_string());
+        }
+        if let Some((peer, connect_timeout)) = follower {
+            command.arg("--follower-peer").arg(peer.to_string());
+            // ONE knob bounds BOTH of the child's REFUSED-connection retries: its connect-back to this
+            // driver (which has already bound, so the first attempt succeeds) and its dial to box B,
+            // whose re-accept loop is re-binding between runs and may still be booting before the first.
+            command
+                .arg("--connect-timeout")
+                .arg(connect_timeout.as_secs().to_string());
+            // CELL 2 ONLY: the child's stdout carries the peer-identity announcement this driver derives
+            // the artifact's metric from, and the exit report the launcher reads. Every OTHER invocation
+            // leaves stdout INHERITED, byte-identical to the path the committed baseline was recorded
+            // through (a piped stdout the driver never drained could otherwise block a chatty child).
+            command.stdout(Stdio::piped());
         }
         let mut child = command.spawn().map_err(|error| {
             io::Error::new(
@@ -268,9 +333,20 @@ impl SessionTcpProbe {
             )
         })?;
 
+        // ★ THE ACCEPT DEADLINE IS COMPOSED, not a constant, when the child has a follower to reach. ★
+        // A cell-2 child cannot connect back until it has DIALLED box B (retrying a refused connect for
+        // `connect_timeout`), read TWO bounded preamble lines, and completed the JOIN — so the plain 5 s
+        // would fire on nothing but cloud-init skew between two paid boxes, and it would blame the CHILD
+        // for a slow box B. Every other geometry keeps the 5 s it has always had.
+        let accept_timeout = match follower {
+            Some((_, connect_timeout)) => {
+                ACCEPT_TIMEOUT + connect_timeout + 2 * IDENTITY_PREAMBLE_TIMEOUT + FOLLOWER_JOIN_TIMEOUT
+            }
+            None => ACCEPT_TIMEOUT,
+        };
         // Bounded accept = the ready handshake. On any failure, reap the child so construction never
         // leaks a process (before the probe owns it, its Drop cannot).
-        let stream = match accept_child(&listener, &mut child) {
+        let stream = match accept_child(&listener, &mut child, accept_timeout) {
             Ok(stream) => stream,
             Err(error) => {
                 let _ = child.kill();
@@ -288,9 +364,28 @@ impl SessionTcpProbe {
             return Err(error);
         }
 
-        // The spawn path binds `127.0.0.1` and is therefore ALWAYS the loopback metric — the topology the
-        // committed `session-tcp-rt` baseline was recorded through, byte-identical.
-        Self::handshake_over(stream, Some(child), SESSION_TCP_METRIC)
+        // The CLIENT EDGE is loopback in both geometries, so absent `--follower-peer` the metric is the
+        // committed `session-tcp-rt` — the topology that baseline was recorded through, byte-identical.
+        // WITH a follower peer the layer is a different one (the leader is replicating while it serves),
+        // so it wears a DIFFERENT id, DERIVED from the peer identity the child authenticated.
+        let Some((peer, _)) = follower else {
+            return Self::handshake_over(stream, Some(child), SESSION_TCP_METRIC, None);
+        };
+        // The child announced the peer's identity BEFORE it connected back, so the line is already in the
+        // pipe by the time the accept above returned — this read cannot block on a live child, and a
+        // child that died instead of announcing reads as EOF and fails construction CLOSED.
+        let mut stdout = BufReader::new(child.stdout.take().ok_or_else(|| {
+            io::Error::other("the cell-2 leader child's stdout was not piped (the driver cannot derive its venue)")
+        })?);
+        let metric = match read_child_venue(&mut stdout, peer) {
+            Ok(metric) => metric,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        Self::handshake_over(stream, Some(child), metric, Some(stdout))
     }
 
     /// Finish construction over an accepted, configured `stream`: assemble the probe (owning `child` in
@@ -299,7 +394,12 @@ impl SessionTcpProbe {
     /// (proving the fail-closed auth admitted the token, and refusing to measure a node that never
     /// opened a session). Shared by BOTH modes, so the external node crosses the identical handshake the
     /// committed baseline was recorded through.
-    fn handshake_over(stream: TcpStream, child: Option<Child>, metric: &'static str) -> io::Result<SessionTcpProbe> {
+    fn handshake_over(
+        stream: TcpStream,
+        child: Option<Child>,
+        metric: &'static str,
+        child_stdout: Option<BufReader<ChildStdout>>,
+    ) -> io::Result<SessionTcpProbe> {
         let mut probe = SessionTcpProbe {
             stream,
             session_id: 0,
@@ -308,11 +408,64 @@ impl SessionTcpProbe {
             command_buf: [0u8; SESSION_COMMAND_FRAME_LEN],
             response_buf: [0u8; SESSION_RESPONSE_FRAME_LEN],
             child,
+            child_stdout,
             metric,
         };
         // Drop reaps any child, so an error here never leaks a process.
         probe.session_id = probe.handshake()?;
         Ok(probe)
+    }
+
+    /// **L4.1b CELL 2**: shut the client connection down, reap the leader child, RELAY its remaining
+    /// stdout (the `REPL follower_durable=… append=… drained=… link_closed=… follower_capacity=… venue=…`
+    /// exit report) onto this
+    /// process's stdout, and FAIL if it exited non-zero.
+    ///
+    /// This is what carries the child's refusal out to the launcher. The child exits non-zero when its
+    /// follower link closed mid-sweep or its durable frontier never advanced — a run whose product
+    /// behaved CORRECTLY (D17-L4 keeps the client served with a dead follower) but whose
+    /// `session-tcp-repl-rt` LABEL would be false. Without this the driver would happily publish that
+    /// curve. A no-op for every non-cell-2 geometry (no leader child ⇒ nothing to reap here; `Drop` still
+    /// retires an ordinary spawned node).
+    pub fn finish_leader_child(&mut self) -> Result<(), String> {
+        let Some(mut stdout) = self.child_stdout.take() else {
+            return Ok(()); // not a cell-2 probe
+        };
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+        // Client EOF is what ends the child's duty loop; then it drains its in-flight acks and reports.
+        let _ = self.stream.shutdown(Shutdown::Both);
+        // A BOUNDED wait, then SIGKILL. A healthy child exits within ~6 s of the EOF (its duty loop
+        // returns, its bounded ack drain runs, it prints), so this deadline cannot false-refuse one — but
+        // an unbounded `wait()` on a wedged child would hang the paid box until the cloud-init
+        // self-destruct backstop terminates it mid-campaign. A killed child's status is non-zero, which is
+        // the honest verdict for a cell whose leader never finished.
+        let status = match wait_for_child(&mut child, LEADER_CHILD_EXIT_TIMEOUT) {
+            Some(status) => status,
+            None => {
+                let _ = child.kill();
+                child
+                    .wait()
+                    .map_err(|error| format!("failed to reap the wedged cell-2 leader child: {error}"))?
+            }
+        };
+        let mut report = String::new();
+        stdout
+            .read_to_string(&mut report)
+            .map_err(|error| format!("failed to read the cell-2 leader child's exit report: {error}"))?;
+        for line in report.lines() {
+            println!("{line}");
+        }
+        if status.success() {
+            return Ok(());
+        }
+        Err(format!(
+            "the cell-2 leader child exited {:?}: its follower link closed mid-sweep, or the follower \
+             never acked a byte. The product kept serving its client (D17-L4, correctly), but this cell's \
+             replication label would be FALSE — refusing to publish it. Child report:\n{report}",
+            status.code()
+        ))
     }
 
     /// Send `SESSION_CONNECT{SESSION_TOKEN}` and read the `SESSION_EVENT` reply, returning the assigned
@@ -474,7 +627,9 @@ impl SessionTcpListener {
     /// This probe is a MEASUREMENT peer, never a trust boundary — but the posture stays as tight as a pod
     /// allows.
     pub fn bind(addr: IpAddr, port: u16) -> io::Result<SessionTcpListener> {
-        if addr.is_unspecified() {
+        // `is_wildcard`, not `is_unspecified`: `[::ffff:0.0.0.0]` passes the naive test and binds the true
+        // wildcard (see `probes::tcp::canonical_ip`).
+        if is_wildcard(addr) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -511,8 +666,44 @@ impl SessionTcpListener {
         let stream = accept_external(&self.listener, listen_timeout)?;
         drop(self.listener);
         configure_stream(&stream, read_timeout)?;
-        SessionTcpProbe::handshake_over(stream, None, self.metric)
+        SessionTcpProbe::handshake_over(stream, None, self.metric, None)
     }
+}
+
+/// Poll `child` for exit until `timeout`, returning its status — or `None` if it is STILL RUNNING at the
+/// deadline. A bounded condition wait, never a fixed sleep and never an unbounded block.
+fn wait_for_child(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() >= deadline => return None,
+            Ok(None) => std::thread::sleep(STOP_POLL_INTERVAL),
+            // An un-waitable child is not a running one: stop polling and let the caller SIGKILL + reap.
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Read the CELL-2 leader child's `REPL-PEER instance=… az=…` announcement and DERIVE this cell's
+/// metric from it (design §F4 / RC8).
+///
+/// The child is the only process that talked to box B, so it is the only one holding box B's
+/// IMDS-authenticated identity — but what crosses this seam is that FACT, not a label: the derivation
+/// runs HERE, in the same audited `venue_metric` mapping every other cell uses. FAIL-CLOSED: a child
+/// that announced nothing (EOF), or a line missing a field, refuses the cell rather than letting a
+/// driver publish an unauthenticated venue.
+fn read_child_venue(stdout: &mut BufReader<ChildStdout>, peer: SocketAddr) -> io::Result<&'static str> {
+    let mut line = String::new();
+    if stdout.read_line(&mut line)? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the cell-2 leader child exited before announcing its follower peer's authenticated identity \
+             — refusing to label a client-edge curve whose replication venue is unknown",
+        ));
+    }
+    let peer_identity = parse_peer_identity_line(&line)?;
+    derive_venue(peer, &peer_identity, session_repl_metric)
 }
 
 /// Set the accepted stream blocking, anti-Nagle (`TCP_NODELAY`), and a bounded read timeout so a
@@ -587,9 +778,9 @@ fn build_command_frame(buf: &mut [u8; SESSION_COMMAND_FRAME_LEN], session_id: u6
 /// Complete the ready handshake: poll the driver's listener for the child's connection against an
 /// explicit deadline, `try_wait`-ing the child each iteration so a child that dies or never connects
 /// fails construction closed (the shm `await_ready` discipline, never a fixed sleep).
-fn accept_child(listener: &TcpListener, child: &mut Child) -> io::Result<TcpStream> {
+fn accept_child(listener: &TcpListener, child: &mut Child, accept_timeout: Duration) -> io::Result<TcpStream> {
     listener.set_nonblocking(true)?;
-    let deadline = Instant::now() + ACCEPT_TIMEOUT;
+    let deadline = Instant::now() + accept_timeout;
     loop {
         match listener.accept() {
             Ok((stream, _peer)) => return Ok(stream),
@@ -602,7 +793,12 @@ fn accept_child(listener: &TcpListener, child: &mut Child) -> io::Result<TcpStre
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "conclave-node child did not connect within the handshake deadline",
+                        format!(
+                            "conclave-node child did not connect within the {accept_timeout:?} \
+                             handshake deadline (a cell-2 child must first dial its follower peer, read \
+                             its preamble and complete the JOIN — that whole rendezvous is inside this \
+                             bound)"
+                        ),
                     ));
                 }
                 std::thread::sleep(ACCEPT_POLL_INTERVAL);
@@ -638,4 +834,50 @@ fn resolve_node_binary() -> io::Result<PathBuf> {
             exe.display()
         ),
     ))
+}
+
+#[cfg(test)]
+mod metric_derivation_tests {
+    //! The session metric is DERIVED FROM THE PHYSICAL PATH, and that derivation must see the
+    //! IPv4-MAPPED form (fix round FIND-5-1).
+
+    use super::*;
+
+    /// PROVES (**FIND-5-1**, the fail-OPEN site): a genuinely-loopback bind derives the LOOPBACK metric
+    /// even in its IPv4-mapped form, so a loopback curve can never wear the pod-to-pod name.
+    ///
+    /// ANTI-FAKE: MEASURED, not reasoned. `[::ffff:127.0.0.1].is_loopback()` is `false` (it is not
+    /// `::1`), while `is_unspecified()` is also false — so the wildcard guard ADMITS the address and the
+    /// naive classifier then calls it routable. `floor --probe session --listen <port> --listen-addr
+    /// [::ffff:127.0.0.1]` therefore recorded a loopback run under `session-pod2pod-rt`: the
+    /// collapsed-bucket hazard, reachable by TYPING an address, in a function whose own docstring
+    /// promises "recording a pod-to-pod number under the loopback baseline's name is not something an
+    /// operator can do by forgetting a flag".
+    ///
+    /// The two controls make this a claim about a classifier that discriminates: plain `127.0.0.1` must
+    /// still be loopback, and a real pod IP must still be pod-to-pod.
+    #[test]
+    fn the_session_metric_classifies_the_ipv4_mapped_loopback_as_loopback() {
+        for loopback in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let addr: IpAddr = loopback.parse().expect("a literal address");
+            assert_eq!(
+                session_metric_for(addr),
+                SESSION_TCP_METRIC,
+                "{loopback} is a LOOPBACK bind, so the round-trip never leaves the host and the curve must \
+                 wear the committed loopback id. Deriving `{SESSION_POD2POD_METRIC}` here files a loopback \
+                 measurement under a name whose baseline was recorded across a CNI/veth hop"
+            );
+        }
+        // DIFFERENTIAL CONTROL: a routable bind is still the pod-to-pod path.
+        for routable in ["10.0.1.23", "192.168.4.7", "::ffff:10.0.1.23"] {
+            let addr: IpAddr = routable.parse().expect("a literal address");
+            assert_eq!(
+                session_metric_for(addr),
+                SESSION_POD2POD_METRIC,
+                "{routable} is reachable from another pod, so the round-trip crosses the hop and must NOT \
+                 wear the loopback baseline's id — otherwise the fix above would just be 'classify \
+                 everything as loopback'"
+            );
+        }
+    }
 }

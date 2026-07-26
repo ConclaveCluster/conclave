@@ -23,8 +23,13 @@ rtrb = "0.3"
 # read-write mapping the shm-ipc floor (S0.4 AC5) shares across the driver/echo
 # processes, and the mechanism underlying the eventual memory-mapped log buffer.
 memmap2 = "0.9"
-# libc: the portable `O_NOFOLLOW` open-flag constant ONLY (D9 — the standard source of
-# raw POSIX constants; already in-tree transitively via memmap2). The shm-echo child
-# re-opens the region BY NAME, so it opens with `O_NOFOLLOW` to refuse a symlink swapped
-# in at that path — the re-open-side complement of the driver's `O_EXCL` create.
+# libc: raw POSIX constants and two syscalls, no more (D9 — the standard source of these;
+# already in-tree transitively via memmap2). Two uses, both narrow:
+#  * the `O_NOFOLLOW` open-flag constant — the shm-echo child re-opens the region BY NAME, so it
+#    opens with `O_NOFOLLOW` to refuse a symlink swapped in at that path (the re-open-side
+#    complement of the driver's `O_EXCL` create);
+#  * `getrusage` + `sysconf(_SC_PAGESIZE)` in ONE unit test (`pipelined.rs`), which measures that
+#    the pending FIFO is pre-TOUCHED and not merely pre-allocated. Test-only: no product or
+#    measured path calls either, and the minor-fault counter is the only portable observable that
+#    can tell a faulted page from a resident one.
 libc = "0.2"

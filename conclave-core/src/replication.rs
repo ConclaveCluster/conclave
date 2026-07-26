@@ -429,7 +429,8 @@ impl Follower {
 /// The leader-side replication duty over ONE follower connection — composable into the node loop
 /// (design §D20). Holds the follower socket + two plain node-thread cursors: `follower_sent` (bytes
 /// streamed) and `follower_durable` (last acked frame-boundary — **OBSERVED, never read on the client
-/// path**; its first consumer is L5 quorum). It reads the follower's `REPL_JOIN` handshake (validated
+/// path**; its first PRODUCT consumer is L5 quorum, though the L4.1b measurement rig and the bench
+/// leader child read it today). It reads the follower's `REPL_JOIN` handshake (validated
 /// against the log), streams `[follower_sent, min(append_position, follower_sent + MAX_REPL_BURST))` per
 /// cycle, and consumes `REPL_ACK`s. NO clock, no lock/CAS (single-writer `&mut`).
 pub struct FollowerLink {
@@ -443,7 +444,9 @@ pub struct FollowerLink {
     /// retransmit buffer, so this holds no extra resource for a laggard (D17-L4).
     follower_sent: Position,
     /// The last acked frame-boundary position. OBSERVED (a getter), NEVER read on the client path — the
-    /// leader-local commit invariant; its first real consumer is L5's quorum.
+    /// leader-local commit invariant. Its first PRODUCT consumer is L5's quorum; its first readers of any
+    /// kind are the L4.1b measurement rig and the bench leader child, which is why the ack that advances
+    /// it is validated fail-closed in [`FollowerLink::ack_poll`] rather than at L5 (DEBT-22, NARROWED).
     follower_durable: Position,
     /// Accumulates ONE inbound control frame (JOIN or ACK) across partial reads — bounded to one frame.
     ctl_buf: [u8; REPL_CONTROL_FRAME_LEN],
@@ -564,7 +567,29 @@ impl FollowerLink {
         } else {
             // A `REPL_ACK`: advance the observed durable frontier (a frame-boundary position).
             match decode_repl_ack(&frame) {
-                Ok((_term, position)) => {
+                Ok((term, position)) => {
+                    // ★ VALIDATE THE ACK'S SEMANTICS, not merely its STRUCTURE. ★ `decode_repl_ack`
+                    // checks the frame's shape; these three checks are the ack's analogue of
+                    // [`validate_join`]'s, and they are load-bearing now that the frontier is CONSUMED
+                    // (the L4.1b rig completes samples on it, and the leader child gates a paid cell on
+                    // it). A FORWARD ack completes every pending sample instantly and manufactures an
+                    // impossibly fast curve — and the drift gate is ONE-SIDED (D4 fails a curve that is
+                    // too slow, never one that is too fast), so nothing downstream would refuse it.
+                    //
+                    //  * `term == 0` — L4 builds no term logic; a non-zero term is the L5 seam and is
+                    //    refused here exactly as [`JoinRefusal::NonZeroTerm`] refuses it at the JOIN.
+                    //  * `position <= follower_sent` — the follower cannot have recorded a byte the
+                    //    leader never wrote. This is TIGHTER than `<= append_position` and it is O(1);
+                    //    re-walking the log for a frame boundary on every ack would be O(frames) on the
+                    //    single-writer duty cycle, i.e. an unjustified cost on a measured hot path.
+                    //  * `position >= follower_durable` — the durable watermark is monotonic by
+                    //    definition; a rewind is either corruption or a stale duplicate, never a fact.
+                    //
+                    // Any of the three ⇒ fail-closed close, NEVER a skip (§9: a skip forks byte-identity).
+                    if term != 0 || position > self.follower_sent || position < self.follower_durable {
+                        self.closed = true;
+                        return 0;
+                    }
                     self.follower_durable = position;
                     1
                 }
@@ -577,9 +602,20 @@ impl FollowerLink {
     }
 
     /// The last acked frame-boundary position — OBSERVED, never read on the client path (leader-local
-    /// commit). Its first real consumer is L5's quorum; at L4 it is a measurement/observation handle.
+    /// commit). Its first PRODUCT consumer is L5's quorum; at L4 it is a measurement/observation handle,
+    /// and it IS consumed — by the L4.1b rig's completion frontier and the bench leader child's exit
+    /// gate — which is why [`FollowerLink::ack_poll`] validates the ack that advances it.
     pub fn follower_durable(&self) -> Position {
         self.follower_durable
+    }
+
+    /// Whether the follower's `REPL_JOIN` handshake has been received + validated, so streaming has
+    /// begun. An OBSERVATION handle: nothing on the client path reads it (a leader serves its client
+    /// with or without a joined follower — D17-L4). It exists because "I was pointed at a follower" and
+    /// "the follower joined" are two different facts, and only the second one means replication is
+    /// streaming — the bench leader child gates its MEASUREMENT rendezvous on it (L4.1b §4).
+    pub fn is_joined(&self) -> bool {
+        self.joined
     }
 
     /// Whether the follower connection has failed closed (EOF, a malformed control frame, or a refused
@@ -608,7 +644,13 @@ pub struct FollowerNode {
     ack_send_start: usize,
     /// The last boundary an ACK was FRAMED for — a new ack is framed only when `acked_position` exceeds it.
     last_acked_sent: Position,
-    /// How the follower's duty loop waits when there is no work (D13). Defaults to backoff.
+    /// How the follower's duty loop waits when there is no work (D13). **FIXED at
+    /// `IdleStrategy::backoff()`** — there is no `with_idle`, and that is the point rather than an
+    /// omission: a caller that must vary the regime owns the loop via
+    /// [`service_cycle`](FollowerNode::service_cycle), as the bench peer does. Stating it as "defaults to"
+    /// would imply a knob a deployment could turn, and the L4.1b §7 step-8 ENVELOPE obligation rests on
+    /// the STRONGER fact: no configuration a PRODUCT deployment can run reproduces the `--idle spin`
+    /// regime both replication baselines are recorded under.
     idle: IdleStrategy,
     /// Set on EOF / a socket error / a follower fail-closed; the run loop then exits.
     closed: bool,
@@ -642,7 +684,7 @@ impl FollowerNode {
     /// WRITEs at most one ACK, then idles by the work count. Reads no clock on the replication path.
     pub fn run(&mut self, stop: &AtomicBool) {
         loop {
-            let work = self.receive_poll() + self.ack_poll();
+            let work = self.service_cycle();
             if stop.load(Ordering::Acquire) {
                 return;
             }
@@ -651,6 +693,22 @@ impl FollowerNode {
             }
             self.idle.idle(work);
         }
+    }
+
+    /// ONE iteration of the follower duty cycle (`receive_poll` + `ack_poll`), returning the work count —
+    /// WITHOUT the stop check and WITHOUT the idle wait. This is the exact body [`run`](FollowerNode::run)
+    /// loops, factored out so a caller can own the WAIT (the [`crate::repl_node::LeaderNode::service_cycle`]
+    /// precedent).
+    ///
+    /// It exists because the follower's wait regime is a MEASUREMENT variable, not a constant: the L4.1b
+    /// box-B peer is diffed against a `tcp-crossnode-rt` floor whose peer BLOCKS in `read_exact` and is
+    /// kernel-woken, so a peer that instead parks on an arrival-blind backoff ladder (up to 1 ms) would
+    /// add that park to the very percentiles the D4 diff gates — an unfloored second variable under a
+    /// one-variable label. A caller that owns the loop injects its own [`crate::idle::IdleStrategy`] and
+    /// its own bound. Reads no clock (the follower stays clock-free on the replication path); a caller
+    /// that wants a time bound owns that clock, off this path.
+    pub fn service_cycle(&mut self) -> usize {
+        self.receive_poll() + self.ack_poll()
     }
 
     /// The RECEIVE duty: read available leader bytes DIRECTLY into the follower's log region (the TRUE

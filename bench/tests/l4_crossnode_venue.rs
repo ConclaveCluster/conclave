@@ -7,7 +7,9 @@
 //! boxes, and the metric that sweep records under (`tcp-crossnode-rt` — the gating floor —
 //! vs `tcp-crossaz-rt` — the disclosed arm) MUST be derived from BOTH ends' authenticated IMDS
 //! identity `(instance-id, AZ)`, never chosen by a flag. `tcp_metric_for(peer_ip)` today collapses
-//! every routable peer into one `tcp-pod2pod-rt` bucket (`tcp.rs:86`) — an IP cannot tell same-node
+//! every routable peer into one `tcp-pod2pod-rt` bucket (`tcp.rs::tcp_metric_for` — cited by NAME, not by
+//! line, so an insertion upstream cannot silently re-point it; note its BODY still does this, unchanged.
+//! What L4.0 changed is that `connect_to_peer` no longer CONSULTS it for a routable peer) — an IP cannot tell same-node
 //! from cross-node from cross-AZ, so a routable peer is three physical paths under one label. That is
 //! the exact RC8 hazard the design closes: **a label asserted by an unauthenticated instrument.**
 //!
@@ -54,8 +56,10 @@
 //!      is a `MetricMismatch`, so the wire's physics can never be published as a phantom regression of
 //!      the loopback floor (the very collapse the RC8 fix exists to prevent).
 //!
-//! INTENDED RED: this file does not compile at HEAD (`venue_metric` and the new symbols do not exist
-//! yet — that is the point of Step 2). It goes GREEN only against a correct Step-3 derivation.
+//! This file was written INTENDED-RED, before `venue_metric` and the L4.0 venue symbols existed — that is
+//! the point of Step 2. They SHIPPED at L4.0 (it imports `venue_metric` below), so it is green now; the
+//! note is kept in the past tense because the red-first provenance is what makes these assertions a
+//! contract rather than a description of whatever the code happened to do.
 
 use std::path::PathBuf;
 use std::process::Command;

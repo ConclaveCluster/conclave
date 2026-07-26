@@ -99,12 +99,32 @@ FULL `just ci` is green at the final commit. Root-cause any flake by isolated
 re-run; zero flaky tests is the standard.
 
 ## Production Entry Points (the composition path the wiring auditor traces from)
-EMERGING — the greenfield has no runtime yet. Current: the `conclave-bench`
-harness binaries/runner (bench/, slice S0). The runtime composition root (the
-single-writer duty loop / node assembly) appears at ladder L2+ and is recorded
-HERE the slice it is created. "Wired" (Integration-First) means: instantiated on
-a production path, called from it, and proven by a behavioral test through the
-same entry point a real caller uses — not merely exported or unit-tested.
+EMERGING — recorded HERE the slice each one is created. **Current as of `L4.1b`**
+(this block was stale from `L2` to `L4.1a`: it still said "no runtime yet" while
+three composition roots had shipped, so every auditor since `L2` was told the
+runtime did not exist — corrected at the L4.1b wiring audit, W-2).
+
+* **`conclave-core` composition roots** (the single-writer duty loops):
+  `node::Node` (`L2`), `session_node::SessionNode` (`L3.1a`),
+  `repl_node::LeaderNode` and `replication::FollowerNode` (`L4.1a`).
+* **`bench` binaries** (the measured entry points a real caller/campaign uses):
+  `floor` (the recorder — probe geometries `ring|udp|fdatasync|shm|framed|log|tcp|
+  session|cadence|repl`, `--peer`/`--listen-addr` for cross-node, and
+  `--follower-peer` for the `L4.1b` cell-2 geometry), `conclave-node` (the served
+  node, `+ --follower-peer` composes a `LeaderNode`), `conclave-follower`
+  (`L4.1b` box B — the stateful `FollowerNode` peer), `tcp-echo`, `shm-echo`,
+  `assemble-baseline`, `drift-gate`, and the `L3.C` pair `l3c-hostfacts` (the
+  host-side evidence collector) + `l3c-verify` (the D16 gate).
+* **Campaign runners** (`scripts/measure-cloud.sh`, `scripts/measure-cloud-pair.sh`
+  for the D10/D19 EC2 venues; `deploy/l3c/run-matrix.sh` + `deploy/l3c/smoke.sh`
+  for the `L3.C` EKS matrix, which drive `l3c-hostfacts`/`l3c-verify`); `just ci`
+  drives `drift-gate`. A binary that a committed script passes flags to is an
+  entry point — `bench/tests/shell_invocations.rs` executes exactly that set, so
+  its `KNOWN_BINARIES` is the cross-check on this list.
+
+"Wired" (Integration-First) means: instantiated on a production path, called from
+it, and proven by a behavioral test through the same entry point a real caller
+uses — not merely exported or unit-tested.
 
 ## Type, Allocation & Concurrency Conventions (bind as each layer arrives)
 On a MEASURED hot path: zero steady-state heap allocation (pre-allocate/reuse;

@@ -7,14 +7,18 @@
 //! > and nothing goes red. **A guard you can silently delete is not a guard.**
 //!
 //! So the list is committed as DATA — `deploy/l3c/guard-registry.json`, one `{test, hazard}` row per guard —
-//! and this file asserts (a) every registered guard still EXISTS as a `#[test]` somewhere in `bench/tests/`,
+//! and this file asserts (a) every registered guard still EXISTS as a `#[test]` anywhere under
+//! `bench/{tests,src}` or `conclave-core/{tests,src}` (the four trees `test_source_dirs` walks — the scope
+//! was widened past `bench/tests/` when guards started living in `conclave-core/tests` and in `#[cfg(test)]`
+//! modules under `src`),
 //! and (b) the registry COVERS every guard the design ratified as must-survive. Deleting a guard now
 //! requires deleting its registry row: a diff a reviewer sees, with the HAZARD it was protecting written
 //! right next to it.
 //!
-//! RED at HEAD by construction: **`deploy/l3c/guard-registry.json` does not exist yet.** The registry is the
-//! deliverable; the implementer commits it (with, at minimum, the design's ratified rows), and this file
-//! goes green only when it does — and stays green only while every named guard is a real `#[test]`.
+//! This file was written RED-by-construction, before **`deploy/l3c/guard-registry.json`** existed: the
+//! registry was the deliverable. It SHIPPED at L3.C-3 and has grown every slice since (21 rows as of
+//! L4.1b). The file stays green only while every named guard is a real `#[test]` — which is the whole
+//! mechanism, and the reason the note is kept in the past tense rather than deleted.
 //!
 //! ANTI-FAKE:
 //!  * an empty or partial registry fails arm (b): the registry is held against the DESIGN's ratified list,
@@ -32,7 +36,8 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Guard {
-    /// The `#[test]` function name that MUST exist somewhere in `bench/tests/`.
+    /// The `#[test]` function name that MUST exist anywhere under the four trees `test_source_dirs`
+    /// walks: `bench/{tests,src}` and `conclave-core/{tests,src}`.
     test: String,
     /// WHAT deleting this guard would re-open — the load-bearing half of the row, so a deletion diff carries
     /// its own justification-shaped hole.
@@ -86,10 +91,66 @@ const DESIGN_RATIFIED_MUST_SURVIVE: &[&str] = &[
     "floor_tcp_sweeps_the_committed_grid_unchanged_when_rates_is_absent",
     "floor_session_sweeps_the_committed_grid_unchanged_when_rates_is_absent",
     "floor_shm_sweeps_the_committed_grid_unchanged_when_rates_is_absent",
+    // The L4.1b **D21 rule-7 oracle** — the FIRST registered guard that lives in `conclave-core/tests/`
+    // rather than `bench/tests/` (see `test_source_dirs`). It is registered because it is the ONLY
+    // executable mechanism binding a FROZEN SPEC row to the shipped code: D21 said follower-apply is off
+    // the measured ack leg, the code has always said otherwise, and `just ci` was green through the whole
+    // divergence. Both L4.1b governance errors (D21 and D22) were the same mechanism — a design-doc
+    // inference that travelled into a frozen row as prose with nothing checking it — so this row is what
+    // makes the mechanism's removal a reviewable diff instead of a one-line deletion.
+    "the_ack_frontier_equals_the_applied_frontier_at_every_byte_prefix",
+    // The REMAINING L4.1b guards (FIND-12-3, completed at FIND-14-2). The slice registered SEVEN rows —
+    // eight with the cell-2 relay added at FIND-14-2 — and put only ONE on
+    // this list, which left the others with just half of rule 1b's protection: registry-only rows can
+    // be deleted TOGETHER WITH their row in a single commit and nothing goes red — verbatim the hazard the
+    // DEBT-3 block above states as its own reason for existing. Each is the SOLE cover for its property,
+    // and each is invisible to every other test in the suite:
+    //  * the WILDCARD refusal on `conclave-follower`, the only listener in this tree that applies
+    //    attacker-supplied bytes to replicated state (SPEC §7). Deleting the guard left `just ci` fully
+    //    green before this test existed.
+    //  * the ack's MONOTONICITY clause — the only arm that reds on a rewinding ack, and only because it
+    //    keeps the stream going PAST the rewind (a bare rewind is absorbed by the rig's `.max()` clamp).
+    //  * the FIFO PRE-TOUCH — deleting it changes no behaviour at all; only a fault-counter measurement
+    //    can see the ~0.59 %-of-samples minor faults it puts back on the offer path.
+    //  * the three-way `512` warmup bind, whose absence lets the launcher's $0 pre-flight and box A's
+    //    own refusal compute different requirements — a burnt paid cell.
+    //  * the per-connection LIVENESS bound, the `--follower-peer` geometry refusal, and the cell-2
+    //    driver's metric/report relay: each fails only on a real campaign, never in the suite.
+    "the_follower_peer_refuses_every_wildcard_listen_address",
+    "an_ack_that_rewinds_below_the_observed_durable_frontier_fails_the_link_closed",
+    "the_pending_fifo_is_pre_touched_so_the_offer_path_never_faults",
+    "the_ratified_floor_warmup_is_the_same_number_in_all_three_places",
+    "a_connected_but_silent_leader_fails_the_connection_closed_at_the_idle_deadline",
+    "the_follower_peer_flag_is_refused_by_every_geometry_that_would_ignore_it",
+    // The seventh property the block above ENUMERATES — "the cell-2 driver's metric/report relay" — which
+    // the first pass named and then did not register (FIND-14-2). It is the sole cover for the relay
+    // through the REAL binaries: the same loopback invocation recording `session-tcp-repl-loopback-rt`
+    // WITH `--follower-peer` and `session-tcp-rt` WITHOUT it, plus the child's `REPL …` report whose
+    // `follower_durable > 0` is cell 2's RC8 positive control.
+    "the_cell_two_driver_derives_its_metric_and_relays_the_leader_childs_report",
 ];
 
-fn tests_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")
+/// Every directory a registered guard may live in.
+///
+/// `bench/tests/` was the whole world while the registry held only measurement-instrument and
+/// committed-grid guards. L4.1b registers the **D21 rule-7 oracle**, which necessarily lives in
+/// `conclave-core/tests/` — it binds a frozen SPEC row to the RUNTIME crate's own follower, and moving it
+/// into `bench/` to satisfy a scanner would put the assertion somewhere its subject is a dependency
+/// rather than the code under test. So the scan covers BOTH trees: arm (a) asks "does this guard still
+/// exist as a `#[test]`", and that question is about the repo, not about one directory.
+fn test_source_dirs() -> Vec<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    vec![
+        root.join("tests"),
+        root.join("../conclave-core/tests"),
+        // …and the CRATE SOURCES, for `#[cfg(test)]` unit tests. Widened a second time (L4.1b FIND-2-4):
+        // some guards can only live beside the code they bind — the box-B peer's liveness bound is a
+        // private harness function, and pinning it through the BINARY would mean either a two-minute test
+        // or a flag invented purely for testing. A registry that could not see a unit test would silently
+        // exclude that whole class from rule 1b's protection.
+        root.join("src"),
+        root.join("../conclave-core/src"),
+    ]
 }
 
 fn registry_path() -> PathBuf {
@@ -118,14 +179,16 @@ fn registry() -> Registry {
     })
 }
 
-/// Every `#[test]` function name declared anywhere under `bench/tests/`.
+/// Every `#[test]` function name declared anywhere under the [`test_source_dirs`].
 ///
 /// A name qualifies ONLY if the `#[test]` ATTRIBUTE precedes the `fn` (walking back over attribute / doc /
 /// blank lines): a plain helper named like a guard does not satisfy a registry row, so a guard cannot be
 /// "kept" by demoting it to a no-op function.
 fn all_test_fn_names() -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    collect_test_fns(&tests_dir(), &mut names);
+    for dir in test_source_dirs() {
+        collect_test_fns(&dir, &mut names);
+    }
     names
 }
 
@@ -173,7 +236,8 @@ fn test_attribute_precedes(lines: &[&str], fn_index: usize) -> bool {
 }
 
 /// PROVES (**M3 arm (a) — mechanism deletion is now a mechanism**): every guard the registry names still
-/// exists as a `#[test]` in `bench/tests/`. Delete a guard and its row must go too, or this fails.
+/// exists as a `#[test]` under one of the four trees `test_source_dirs` walks (`bench/{tests,src}`,
+/// `conclave-core/{tests,src}`). Delete a guard and its row must go too, or this fails.
 #[test]
 fn every_registered_guard_still_exists_as_a_test() {
     let registry = registry();
@@ -203,7 +267,7 @@ fn every_registered_guard_still_exists_as_a_test() {
     }
     assert!(
         missing.is_empty(),
-        "these registered guards no longer exist as a `#[test]` in bench/tests/ — a guard was deleted \
+        "these registered guards no longer exist as a `#[test]` anywhere under bench/ or conclave-core/ — a guard was deleted \
          WITHOUT deleting its registry row (or was demoted to a non-`#[test]` helper), which is exactly the \
          silent mechanism-deletion M3 exists to make visible:\n  {}",
         missing.join("\n  ")

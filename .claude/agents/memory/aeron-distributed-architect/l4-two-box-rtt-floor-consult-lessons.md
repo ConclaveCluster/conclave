@@ -41,3 +41,11 @@
    auto-discovery diverges deliberately; the reconciliation is the D15-posture pattern:
    a peer-address provider SEAM (static impl at L4, k8s headless-Service DNS presumptive at
    L5/L7). Discovery = unlogged liveness; admission = logged consensus (PLAN's line).
+
+   **CORRECTED 2026-07-25 (SPEC v1.20 / L4.1b §2/C3, FIND-5-9) — read this before advising at
+   L5.** The "static impl at L4" half was a PREDICTION and it was NOT built: no provider trait
+   exists in `conclave-core`, peer addresses never enter it at all (`FollowerNode::new` /
+   `LeaderNode::new` take already-connected `TcpStream`s; the bench binaries own connection
+   setup), and building a one-impl trait with no second consumer is §5 forbidden-pattern 11. The
+   SEAM is deferred to L5/L7, which is when a second mechanism first exists to inject — so at L5
+   it is a decision to MAKE, not a shape to inherit. Everything else in this item stands.

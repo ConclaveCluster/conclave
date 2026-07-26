@@ -86,6 +86,43 @@ pub const TCP_METRIC: &str = "tcp-loopback-rt";
 /// physical_path` test pins [`tcp_metric_for`] as a pure function.
 pub const TCP_POD2POD_METRIC: &str = "tcp-pod2pod-rt";
 
+/// Canonicalise an address for CLASSIFICATION: an IPv4-MAPPED IPv6 address (`::ffff:a.b.c.d`) becomes
+/// the IPv4 address it denotes; everything else is unchanged.
+///
+/// ★ Every `is_unspecified()` / `is_loopback()` predicate under `bench/src` must go through this first,
+/// and the reason is a MEASURED bypass, not a style preference. ★ `Ipv6Addr::is_unspecified()` is true only for
+/// `::`, so `[::ffff:0.0.0.0]` passes a naive wildcard refusal — and the kernel then binds the TRUE
+/// wildcard: measured on this tree, `TcpListener::bind("[::ffff:0.0.0.0]:0")` reports `[::]` and accepts
+/// a `127.0.0.1` connection. A peer that refuses `0.0.0.0` and `::` but admits `::ffff:0.0.0.0` is a §7
+/// boundary control failing OPEN, which for `conclave-follower` means an unauthenticated, state-applying
+/// D20 listener on every interface.
+///
+/// The same mapping matters for `is_loopback()` (`[::ffff:127.0.0.1]` is not `::1`), where the naive form
+/// fails CLOSED — a mapped loopback peer would be sent down the IMDS venue path and REFUSED rather than
+/// classified as the loopback floor. That is safe but wrong, so it is canonicalised for consistency.
+///
+/// **The scope is `bench/src`, and it is the scope the guard actually enforces**
+/// ([`no_address_predicate_in_this_crate_bypasses_the_canonicalisation`] walks exactly that tree —
+/// FIND-5-5). Integration-test targets are OUTSIDE it by construction, so raw predicates there are not
+/// violations of this rule; an AUDIT of them at L4.1b found two, both benign —
+/// `bench/tests/l41b_cell2_venue_refusal.rs::routable_local_ipv4` filters inside an `IpAddr::V4` match
+/// arm, which no mapped form can reach, and `bench/tests/l3c_pod2pod_geometry.rs` asserts a `floor` child
+/// ANNOUNCED the literal `127.0.0.1` it was told to bind. That is a dated audit record, NOT a live
+/// invariant: nothing checks the count, so read it as "these two were examined", never as "there are
+/// exactly two today" (FIND-10-4 — a measured count in a docstring decays with every commit).
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+/// Whether `ip` denotes the WILDCARD ("every address on this host"), including the IPv4-mapped form that
+/// a naive [`IpAddr::is_unspecified`] misses. See [`canonical_ip`] for the measured bypass this closes.
+pub fn is_wildcard(ip: IpAddr) -> bool {
+    canonical_ip(ip).is_unspecified()
+}
+
 /// Which metric a TCP floor sweep records under, **DERIVED FROM THE PHYSICAL PATH the packets take** —
 /// never from a flag the operator could forget. A loopback peer is the loopback floor (the committed
 /// baseline's path); a routable peer is a pod-to-pod floor, one CNI/veth hop away.
@@ -96,7 +133,11 @@ pub const TCP_POD2POD_METRIC: &str = "tcp-pod2pod-rt";
 /// [`TCP_POD2POD_METRIC`] is never recorded. Retained as a pure function only because the frozen L3.C
 /// `the_metric_is_derived_from_the_physical_path` test pins it.
 pub fn tcp_metric_for(peer: IpAddr) -> &'static str {
-    if peer.is_loopback() {
+    // CANONICALISED: see [`canonical_ip`]. Here the naive form fails CLOSED in practice — a mapped
+    // loopback peer would not match `TCP_METRIC` in `connect_to_peer`'s short-circuit and would be sent
+    // down the IMDS venue path, which REFUSES on a dev box — so this is classification correctness
+    // rather than exposure. It is fixed anyway: two predicates must agree on what an address denotes.
+    if canonical_ip(peer).is_loopback() {
         TCP_METRIC
     } else {
         TCP_POD2POD_METRIC
@@ -267,7 +308,7 @@ const IDENTITY_ABSENT_BY_CONSTRUCTION: &str = "ABSENT_BY_CONSTRUCTION";
 /// How long the driver waits for the peer's identity preamble before failing CLOSED. Generous: the peer reads
 /// its own IMDS BEFORE it accepts, then writes the preamble the instant the connection is up, so it arrives
 /// within one RTT — this bounds only a peer that never announces (a refused cell, never a hang).
-const IDENTITY_PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const IDENTITY_PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A hard cap on the peer identity preamble line, so a hostile or broken peer cannot make the driver read
 /// unboundedly. A real `instance=… az=…` line is well under 100 bytes.
@@ -278,7 +319,7 @@ const MAX_IDENTITY_PREAMBLE_LEN: usize = 512;
 /// the token. ANY failure (no route, timeout, non-200, empty body) yields [`ImdsField::LookupFailed`] for the
 /// affected field — a hole surfaced as a hole, never a default (rule 5/8). There is deliberately NO env/flag
 /// override: the label must be an authenticated PHYSICAL FACT, never a value an operator can set (RC8).
-fn read_venue_identity() -> VenueIdentity {
+pub(crate) fn read_venue_identity() -> VenueIdentity {
     let Some(token) = imds_token() else {
         // No token ⇒ not on an IMDSv2 box (or IMDS unreachable): BOTH fields are a failed read.
         return VenueIdentity {
@@ -358,7 +399,7 @@ fn imds_request(method: &str, path: &str, extra_headers: &str) -> io::Result<Str
 /// Render a [`VenueIdentity`] to the `instance=<tok> az=<tok>` fields shared by the stdout `LISTEN identity`
 /// line and the on-connection preamble. Each field encodes to its raw value ([`ImdsField::Present`]) or an
 /// unambiguous sentinel ([`ImdsField::LookupFailed`] / [`ImdsField::AbsentByConstruction`]).
-fn render_identity_fields(identity: &VenueIdentity) -> String {
+pub(crate) fn render_identity_fields(identity: &VenueIdentity) -> String {
     format!(
         "instance={} az={}",
         encode_identity_token(&identity.instance_id),
@@ -391,8 +432,17 @@ fn decode_identity_token(token: &str) -> ImdsField {
 /// WITHOUT an operator-settable flag (the connection goes to the real peer; the identity is its own IMDS
 /// read). Newline-terminated so the driver reads exactly one bounded line.
 fn write_identity_preamble(stream: &mut TcpStream, identity: &VenueIdentity) -> io::Result<()> {
-    let line = format!("identity {}\n", render_identity_fields(identity));
-    stream.write_all(line.as_bytes())
+    stream.write_all(identity_preamble_line(identity).as_bytes())
+}
+
+/// The exact bench-layer identity preamble LINE a peer announces on the connection: `identity
+/// instance=<tok> az=<tok>\n`, newline-terminated so the driver reads exactly one bounded line.
+///
+/// Public because the L4.1b box-B peer (`conclave-follower`) announces the SAME line ahead of the D20
+/// replication wire, and its acceptance suite feeds this REAL producer to the REAL consumer
+/// ([`read_peer_identity`]) rather than mirroring the format in a fixture (measurement-integrity rule 3).
+pub fn identity_preamble_line(identity: &VenueIdentity) -> String {
+    format!("identity {}\n", render_identity_fields(identity))
 }
 
 /// Read the peer's announced venue identity preamble from the connection (design §3): one bounded,
@@ -401,11 +451,23 @@ fn write_identity_preamble(stream: &mut TcpStream, identity: &VenueIdentity) -> 
 /// peer refuses the run rather than measuring an unlabelled venue. Off the measured path (once, at setup), so
 /// the byte-at-a-time read never touches a per-op hot path — and it reads EXACTLY the preamble line, leaving
 /// the token stream untouched for the round-trips.
-fn read_peer_identity(mut stream: &TcpStream) -> io::Result<VenueIdentity> {
-    // A TOTAL deadline, not just a per-read one: the caller sets the socket read timeout to
-    // `IDENTITY_PREAMBLE_TIMEOUT`, which bounds each single-byte read — but a peer dripping one byte just
-    // under that timeout could take (timeout × MAX_IDENTITY_PREAMBLE_LEN) to fail closed, ~85 minutes,
-    // stalling a paid pair. Bound the WHOLE preamble to one timeout, fail-closed on overrun.
+pub(crate) fn read_peer_identity(stream: &TcpStream) -> io::Result<VenueIdentity> {
+    let line = read_preamble_line(stream)?;
+    parse_identity_fields(&line)
+}
+
+/// Read ONE bounded, newline-terminated bench-layer preamble line from `stream`, byte at a time so the
+/// stream that FOLLOWS it (the token loop, or the D20 replication wire) is left untouched.
+///
+/// FAIL-CLOSED: a peer that closes before announcing, an over-long line, or non-UTF-8 is an error, so an
+/// un-authenticatable peer refuses the run rather than measuring an unlabelled venue. Off the measured
+/// path (once, at setup), so the byte-at-a-time read never touches a per-op hot path.
+///
+/// A TOTAL deadline, not just a per-read one: the caller sets the socket read timeout to
+/// [`IDENTITY_PREAMBLE_TIMEOUT`], which bounds each single-byte read — but a peer dripping one byte just
+/// under that timeout could take (timeout × [`MAX_IDENTITY_PREAMBLE_LEN`]) to fail closed, ~85 minutes,
+/// stalling a paid pair. Bound the WHOLE line to one timeout, fail-closed on overrun.
+pub(crate) fn read_preamble_line(mut stream: &TcpStream) -> io::Result<String> {
     let deadline = Instant::now() + IDENTITY_PREAMBLE_TIMEOUT;
     let mut raw = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
@@ -413,14 +475,14 @@ fn read_peer_identity(mut stream: &TcpStream) -> io::Result<VenueIdentity> {
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "the tcp-echo peer did not finish announcing its venue identity preamble within the timeout",
+                "the peer did not finish announcing its bench-layer preamble line within the timeout",
             ));
         }
         match stream.read(&mut byte) {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "the tcp-echo peer closed the connection before announcing its venue identity preamble",
+                    "the peer closed the connection before announcing its bench-layer preamble line",
                 ));
             }
             Ok(_) => {}
@@ -442,29 +504,45 @@ fn read_peer_identity(mut stream: &TcpStream) -> io::Result<VenueIdentity> {
         if raw.len() > MAX_IDENTITY_PREAMBLE_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "the peer's venue identity preamble exceeded the maximum length without a newline",
+                "the peer's bench-layer preamble line exceeded the maximum length without a newline",
             ));
         }
     }
-    let line = String::from_utf8(raw).map_err(|_| {
+    String::from_utf8(raw).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "the peer's venue identity preamble was not UTF-8",
+            "the peer's bench-layer preamble line was not UTF-8",
         )
-    })?;
-    parse_identity_fields(&line)
+    })
 }
 
 /// Parse an `instance=<tok> az=<tok>` identity line into a [`VenueIdentity`]. A line missing either field is a
 /// malformed preamble (a non-conforming peer) and fails CLOSED — distinct from a well-formed `LOOKUP_FAILED`
 /// token, which is a legitimately-reported failed read the venue derivation then refuses.
-fn parse_identity_fields(line: &str) -> io::Result<VenueIdentity> {
+pub(crate) fn parse_identity_fields(line: &str) -> io::Result<VenueIdentity> {
     let mut instance_id = None;
     let mut az = None;
     for token in line.split_whitespace() {
+        // A DUPLICATE field is a malformed announcement, not a last-one-wins update. The launcher's own
+        // AZ cross-check reads the FIRST `az=` token off the peer's stdout while this parser would
+        // otherwise keep the LAST — so a peer announcing two could satisfy the launcher's ground-truth
+        // check with one value and hand the derivation the other. That is a differential between two
+        // readers of one line, i.e. exactly the hole an anti-lying control must not have. There is no
+        // legitimate duplicate: the sole producer (`render_identity_fields`) emits each field once.
+        let duplicate = |slot: &Option<ImdsField>, field: &str| -> io::Result<()> {
+            if slot.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("the peer's venue identity preamble repeats the `{field}=` field: {line:?}"),
+                ));
+            }
+            Ok(())
+        };
         if let Some(value) = token.strip_prefix("instance=") {
+            duplicate(&instance_id, "instance")?;
             instance_id = Some(decode_identity_token(value));
         } else if let Some(value) = token.strip_prefix("az=") {
+            duplicate(&az, "az")?;
             az = Some(decode_identity_token(value));
         }
     }
@@ -573,7 +651,10 @@ pub fn echo_serve(addr: SocketAddr, transform: fn(u64) -> u64) -> io::Result<()>
     // point every caller crosses, so the "never a peer/attacker-supplied target" contract holds
     // regardless of caller (§ doc above / SPEC §7). Executed once per child, off the measured
     // per-op hot path (~0 drift).
-    if !addr.ip().is_loopback() {
+    // CANONICALISED: see [`canonical_ip`]. The naive form REFUSES a genuine `[::ffff:127.0.0.1]`
+    // target — fail-closed and therefore safe, but wrong: that address IS loopback, and a §7 control
+    // that misclassifies is a control the next reader cannot reason about.
+    if !canonical_ip(addr.ip()).is_loopback() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "tcp-echo refuses a non-loopback --connect target (measurement floor is loopback-only)",
@@ -624,7 +705,9 @@ pub fn echo_serve(addr: SocketAddr, transform: fn(u64) -> u64) -> io::Result<()>
 /// output, and an ephemeral port (`:0`) has no other way of reaching the driver. FAIL-CLOSED: a driver
 /// that never arrives inside `accept_timeout` is an error, never a hang and never a fake success.
 pub fn echo_listen(addr: SocketAddr, transform: fn(u64) -> u64, accept_timeout: Duration) -> io::Result<()> {
-    if addr.ip().is_unspecified() {
+    // `is_wildcard`, not `is_unspecified`: the IPv4-MAPPED form `[::ffff:0.0.0.0]` is not unspecified by
+    // that test yet binds the true wildcard (see `canonical_ip`).
+    if is_wildcard(addr.ip()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -672,7 +755,7 @@ pub fn echo_listen(addr: SocketAddr, transform: fn(u64) -> u64, accept_timeout: 
 /// Poll a listener for the external driver's connection against an explicit deadline — the same bounded
 /// condition wait the spawn path uses, minus the `try_wait` (there is no child to reap). A driver that
 /// never arrives is a `TimedOut` error: an unmeasured cell must fail closed rather than hang the job.
-fn accept_external(listener: &TcpListener, accept_timeout: Duration) -> io::Result<TcpStream> {
+pub(crate) fn accept_external(listener: &TcpListener, accept_timeout: Duration) -> io::Result<TcpStream> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + accept_timeout;
     loop {
@@ -909,7 +992,7 @@ impl TcpProbe {
 /// Connect to `addr`, RETRYING a refused connection until `timeout` elapses (`Duration::ZERO` ⇒ exactly
 /// one attempt). Mirrors `conclave-node`'s `connect_with_retry`, and for the same measured reason: the
 /// kubelet starts pods independently, so the driver races the peer pod's `bind`.
-fn connect_with_retry(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+pub(crate) fn connect_with_retry(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
     /// Backoff between attempts. Short: the peer binds within milliseconds of starting.
     const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -1212,6 +1295,483 @@ mod identity_wire_codec_tests {
             parse_identity_fields("identity instance=LOOKUP_FAILED az=use1").expect("well-formed sentinel line");
         assert!(matches!(&mixed.instance_id, ImdsField::LookupFailed));
         assert!(matches!(&mixed.az, ImdsField::Present(v) if v == "use1"));
+    }
+
+    /// PROVES (**FIND-2-1**): the wildcard refusal every `--listen` path shares sees the IPv4-MAPPED
+    /// form, which a naive [`IpAddr::is_unspecified`] does not.
+    ///
+    /// ANTI-FAKE: MEASURED, not reasoned. `[::ffff:0.0.0.0].is_unspecified()` is `false`, and binding it
+    /// on this tree produces a listener reported as `[::]` that accepts a `127.0.0.1` connection — a
+    /// TRUE wildcard. So a peer refusing `0.0.0.0` and `::` while admitting `::ffff:0.0.0.0` is a SPEC §7
+    /// boundary control failing OPEN, which for `conclave-follower` means an unauthenticated,
+    /// state-applying D20 listener on every interface. The differential control is in the same test —
+    /// every real bind address must still be ADMITTED, including the IPv4-mapped LOOPBACK, so this is a
+    /// claim about a predicate that discriminates rather than one that refuses IPv6.
+    #[test]
+    fn the_wildcard_refusal_sees_the_ipv4_mapped_form() {
+        for wildcard in ["0.0.0.0", "::", "::ffff:0.0.0.0", "::ffff:0:0"] {
+            let ip: IpAddr = wildcard.parse().expect("a literal address");
+            assert!(
+                is_wildcard(ip),
+                "{wildcard} denotes EVERY address on the host and must be refused by every --listen path. \
+                 `::ffff:0.0.0.0` is the one a naive `is_unspecified()` misses: it reports false, and the \
+                 kernel then binds the true wildcard"
+            );
+        }
+        // DIFFERENTIAL CONTROL: a real bind address — including the IPv4-mapped loopback — is admitted,
+        // and canonicalisation makes the mapped loopback classify as loopback rather than as a routable
+        // peer (where it would be sent down the IMDS venue path and refused).
+        for real in ["127.0.0.1", "10.0.1.23", "::1", "::ffff:127.0.0.1"] {
+            let ip: IpAddr = real.parse().expect("a literal address");
+            assert!(!is_wildcard(ip), "{real} is a specific address and must be ADMITTED");
+        }
+        assert!(
+            canonical_ip("::ffff:127.0.0.1".parse().expect("a literal address")).is_loopback(),
+            "the IPv4-mapped loopback must CLASSIFY as loopback — a naive `is_loopback()` says false \
+             (it is not `::1`), which would send a mapped loopback peer down the cross-node IMDS path"
+        );
+    }
+
+    /// PROVES (**FIND-5-1, the META-fix**): [`canonical_ip`]'s docstring claims *"every `is_unspecified()`
+    /// / `is_loopback()` predicate under `bench/src` must go through this first"*, and THIS makes that
+    /// claim checkable instead of aspirational.
+    ///
+    /// **The scope is `bench/src` — the walked tree, stated so the claim and the mechanism cannot drift
+    /// apart (FIND-5-5).** It is NOT every `.rs` file in the repository: two raw predicates live in
+    /// integration-test targets and are deliberately left raw, both verified benign (enumerated in
+    /// [`canonical_ip`]'s docstring). `bench/src` is where a bypass has consequences — it is the code that
+    /// binds listeners and labels curves.
+    ///
+    /// # Why a grep-shaped test, when the repo normally prefers behavioural ones
+    ///
+    /// Because the defect class is a MISSED SITE, not a wrong behaviour. Five review rounds of this slice
+    /// produced the same shape — a stated mechanism narrower than its own description — and it recurred
+    /// even after each individual site was fixed, because a reviewer's finding names ONE location while
+    /// the rule covers N. When `canonical_ip` landed it was applied at four wildcard sites and missed
+    /// three `is_loopback()` ones, one of which (`session_metric_for`) silently filed a loopback curve
+    /// under the pod-to-pod metric. No behavioural test can catch the NEXT such site, because the next
+    /// site does not exist yet; only a rule over the source can.
+    ///
+    /// A naive predicate is a violation wherever it appears in CODE. PROSE is excluded three ways —
+    /// comment lines are skipped, occurrences inside a string literal are skipped, **and a comment line's
+    /// quotes do not toggle the string state** — so a docstring or an assertion message may still discuss
+    /// the naive form, which this module does at length and must be able to keep doing.
+    ///
+    /// There is a FOURTH exclusion, and it is a SELF-EXEMPTION rather than a prose rule: a line that calls
+    /// `canonical_ip` is skipped, because the helper's own definition and its call sites legitimately
+    /// contain the raw predicates. It is scoped to CODE (FIND-20-2) — the raw-line form let a mention in a
+    /// trailing comment or a string suppress the scan for that line.
+    ///
+    /// **KNOWN LIMIT, stated as a limit and not as a boundary to be closed:** the exemption is
+    /// line-granular, so a line mixing both — `canonical_ip(a).is_loopback() && b.is_loopback()` — is
+    /// missed by the scoped form exactly as it was by the raw one. That is inherent to scanning by line,
+    /// not a shape awaiting a sixth fix. It is recorded here so the next reader does not re-derive it, and
+    /// deliberately NOT accompanied by a fresh completeness claim: restating totality on a newly-drawn
+    /// boundary is what produced the five rounds this guard already cost.
+    ///
+    /// That third exclusion was missing and it was not cosmetic (FIND-5-5): dozens of comment lines under
+    /// `bench/src` carry an odd `"` count, so the parser used to flip into "inside a string" on each of
+    /// them and read every following line as prose until the next one — a window in which a planted
+    /// predicate was NOT flagged. Stated as a DERIVATION rather than a count (FIND-10-4): **each
+    /// odd-quote comment line opens a blind window that runs to the next one**, so the exposure is the
+    /// span between consecutive such lines, which was ~3 % of the tree when it was found and moves with
+    /// every commit. MEASURED both ways: a naive `is_loopback()` planted after an odd-quote comment in
+    /// `repl.rs` is reported by name with the skip, and is silently missed without it.
+    ///
+    /// # ★ THE TOTALITY CLAIM LIVES IN A FIXTURE TABLE, NOT IN THIS PARAGRAPH (FIND-17-1) ★
+    ///
+    /// Read this before writing another sentence about what this guard covers. It has been through FIVE
+    /// review rounds, every fix was individually correct, and every one then asserted completeness on a
+    /// newly-drawn boundary that nothing re-checked — so the next round found the next shape. FIND-5-5
+    /// (three missed sites) → FIND-10-2 (the end-of-file check named as a compensating control, and
+    /// measurably not one) → FIND-15-1 ("one shape remains"; three did) → FIND-17-1 (escaped backslashes
+    /// blind it on a *plain* string literal, and desync also happens at EVEN parity, which the refusal's
+    /// own conjunct could never catch). **Partitioning was the defect. A sixth boundary is not the fix.**
+    ///
+    /// So no claim of the form *"modelled ∪ refused = everything"* is made here. What can be said:
+    ///
+    ///  * [`scan_source`] is the guard, and its doc states the three things it models — escape scrubbing
+    ///    longest-first, trailing-comment truncation, and a refusal keyed on the OCCURRENCE of a
+    ///    construct outside that model.
+    ///  * [`the_source_scanner_sees_a_planted_predicate_through_every_shape_it_does_not_model`] runs that
+    ///    same function over a table of fixtures, each hiding a real predicate behind a real shape, with
+    ///    a positive and a negative control. **That table is the coverage claim.** It is executable, so
+    ///    the next boundary is re-checked by a machine; extending the parser means adding an arm.
+    ///  * The scope of the walk is `bench/src` (FIND-5-5), which is a separate statement from what the
+    ///    parser can see within a file.
+    ///
+    /// The end-of-file assertion stays: it is the only thing that fires on an ODD number of desyncs,
+    /// while the refusal covers the even case, and deleting a guard because an earlier rationale for it
+    /// was wrong is rule 1b's error.
+    #[test]
+    fn no_address_predicate_in_this_crate_bypasses_the_canonicalisation() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        collect_rust_sources(&src, &mut files);
+        assert!(
+            files.len() >= 5,
+            "only {} sources were walked under bench/src — an empty walk would make this guard vacuous",
+            files.len()
+        );
+
+        let mut violations: Vec<String> = Vec::new();
+        for file in &files {
+            let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{} readable: {e}", file.display()));
+            let outcome = scan_source(&text);
+            assert!(
+                outcome.refusals.is_empty(),
+                "{} carries a construct this guard's line parser does not model, at:\n  {}\nSuch a line \
+                 desynchronises the parser for everything that follows, and a SECOND one silently \
+                 RESYNCHRONISES it — so neither the violation scan nor the end-of-file check can see the \
+                 blind window between them. Lift the construct onto its own line, or extend the parser AND \
+                 add its arm to `the_source_scanner_sees_a_planted_predicate_through_every_shape_it_does_\
+                 not_model`",
+                file.display(),
+                outcome.refusals.join("\n  ")
+            );
+            assert!(
+                !outcome.ended_in_string,
+                "the scanner reached the end of {} still inside a string literal — its parser has \
+                 DESYNCHRONISED, and every line after the desync was classified as prose rather than \
+                 code, so this guard would silently stop flagging. Fix the parser, never the assertion. \
+                 (This fires on an ODD number of desyncs; an even number resynchronises and is caught by \
+                 the refusal above, which is why both are kept — rule 1b.)",
+                file.display()
+            );
+            for hit in outcome.violations {
+                violations.push(format!("{}:{hit}", file.display()));
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "these address predicates do NOT go through `canonical_ip`, contradicting its docstring's \
+             claim that every one under `bench/src` does. `[::ffff:0.0.0.0]` is not `is_unspecified()` yet \
+             binds the TRUE wildcard, and `[::ffff:127.0.0.1]` is not `is_loopback()` yet IS loopback — so \
+             a bypassed site either exposes a listener on every interface or mislabels a curve. Route it \
+             through `canonical_ip`/`is_wildcard`, or — if a site genuinely must use the raw form — say so \
+             at the site AND amend that docstring, because its totality claim is what makes the next \
+             reader assume the sweep was complete:\n  {}",
+            violations.join("\n  ")
+        );
+    }
+
+    /// What one scanned source yielded.
+    struct ScanOutcome {
+        /// `line:text` for each naive predicate found in CODE.
+        violations: Vec<String>,
+        /// `line:text` for each construct the parser does not model, found in CODE.
+        refusals: Vec<String>,
+        /// Whether the parser finished the file believing it was inside a string literal.
+        ended_in_string: bool,
+    }
+
+    /// Whether byte `at` in `line` is CODE rather than string content, given the parser's state entering
+    /// the line. The ONE place that decision is made — the needle scan, the comment truncation and the
+    /// refusal all call it, so they cannot disagree about what is inside a string.
+    fn is_code_at(line: &str, at: usize, in_string: bool) -> bool {
+        !(in_string ^ (line[..at].matches('"').count() % 2 == 1))
+    }
+
+    /// Scan one Rust source for naive address predicates, and for constructs this parser does not model.
+    ///
+    /// **This function is the guard. `no_address_predicate_…` runs it over `bench/src`, and
+    /// `the_source_scanner_sees_…` runs it over the fixture table — the same code, never a mirror.**
+    ///
+    /// What it models, and how (FIND-17-1 rewrote all three after the previous shape-enumeration was
+    /// measured false in BOTH directions):
+    ///
+    ///  1. **Escapes are scrubbed longest-first: `\\` before `\"`.** `line.replace("\\\"", "")` alone does
+    ///     not lex escape runs, so in `let sep = "\\";` the second backslash pairs with the CLOSING quote
+    ///     and eats it — parity flips on a plain double-quoted literal, i.e. inside the class the parser
+    ///     claims to handle. Removing `\\` first leaves `\"` meaning only what it says.
+    ///  2. **A trailing comment is TRUNCATED, not refused.** Cutting the line at its first out-of-string
+    ///     `//` — before the parity count and before the needle scan — takes `//` out of the unmodelled
+    ///     set entirely and makes such lines SCANNABLE rather than rejected: strictly more coverage than
+    ///     the refusal it replaces.
+    ///  3. **The refusal keys on OCCURRENCE, never on odd parity.** The previous conjunct
+    ///     (`unmodelled && odd`) rested on "odd parity IS the desynchronisation condition", which is false
+    ///     both ways: a `\`-continued string whose closing line carries a one-quote trailing comment
+    ///     desynchronises at EVEN parity. Occurrence alone is the condition the parser can actually
+    ///     defend.
+    fn scan_source(text: &str) -> ScanOutcome {
+        // Assembled from fragments so this file's OWN source cannot match while it is being scanned.
+        let needles = [concat!("is_", "loopback()"), concat!("is_", "unspecified()")];
+        let helper = concat!("canonical", "_ip");
+        let unmodelled = [
+            concat!("/", "*"),  // a block comment opener
+            concat!("*", "/"),  // a block comment closer
+            concat!("r", "\""), // a raw string
+            concat!("r", "#"),  // a hashed raw string
+        ];
+        let comment = concat!("/", "/");
+
+        let mut outcome = ScanOutcome {
+            violations: Vec::new(),
+            refusals: Vec::new(),
+            ended_in_string: false,
+        };
+        let mut in_string = false;
+        for (index, line) in text.lines().enumerate() {
+            let scrubbed = line.replace("\\\\", "").replace("\\\"", "").replace("'\"'", "");
+            // TRUNCATE at the first out-of-string `//`: everything after it is prose.
+            let code = match scrubbed
+                .match_indices(comment)
+                .find(|(at, _)| is_code_at(&scrubbed, *at, in_string))
+            {
+                Some((at, _)) => &scrubbed[..at],
+                None => scrubbed.as_str(),
+            };
+
+            // Scoped to CODE, via the same predicate the needle and refusal scans use (FIND-20-2). The
+            // raw-line form let a `canonical_ip` mention ANYWHERE on the line — including inside the
+            // trailing comment the truncation already discarded, or inside a string — suppress the needle
+            // scan for that line.
+            if !code
+                .match_indices(helper)
+                .any(|(at, _)| is_code_at(code, at, in_string))
+            {
+                for needle in needles {
+                    if code
+                        .match_indices(needle)
+                        .any(|(at, _)| is_code_at(code, at, in_string))
+                    {
+                        outcome.violations.push(format!("{}: {}", index + 1, line.trim()));
+                    }
+                }
+            }
+            if unmodelled
+                .iter()
+                .any(|c| code.match_indices(c).any(|(at, _)| is_code_at(code, at, in_string)))
+            {
+                outcome.refusals.push(format!("{}: {}", index + 1, line.trim()));
+            }
+            // The toggle runs on CODE, so a comment's quotes are never string delimiters — a whole-line
+            // comment truncates to the empty string and cannot toggle at all.
+            if code.matches('"').count() % 2 == 1 {
+                in_string = !in_string;
+            }
+        }
+        outcome.ended_in_string = in_string;
+        outcome
+    }
+
+    /// PROVES (**FIND-17-1 — the mechanism that ENDS this loop**): a planted naive predicate is either
+    /// SEEN or its shape is REFUSED, through every construct known to desynchronise this parser.
+    ///
+    /// # Why a fixture table and not another paragraph
+    ///
+    /// This guard has been through FIVE review rounds. Every fix was individually correct, and every one
+    /// then restated a totality claim on a newly-drawn boundary that nothing re-checked — so the next
+    /// round found the next shape. FIND-5-5 (three missed sites) → FIND-10-2 (the end-of-file check named
+    /// as a compensating control, measurably not one) → FIND-15-1 ("one shape remains", three did) →
+    /// FIND-17-1 (escaped backslashes blind it, and desync also happens at EVEN parity, which the
+    /// refusal's own conjunct could never catch).
+    ///
+    /// **The table is the answer to that pattern.** It exercises the SAME [`scan_source`] the real guard
+    /// runs — never a mirror — so a future boundary is re-checked by a machine rather than asserted in a
+    /// docstring. Adding a shape to the parser means adding its arm HERE; the arms are the totality
+    /// claim, and they are executable.
+    ///
+    /// ANTI-FAKE, two controls: the POSITIVE control plants the same predicate with no bracketing at all
+    /// (it must be seen, so a scanner that saw nothing anywhere would fail), and the NEGATIVE control is
+    /// the identical bracketing WITHOUT a predicate (it must yield no violation, so "seen" is a claim
+    /// about a scanner that discriminates rather than one that reports everything). Every fixture line is
+    /// assembled from fragments, because this file is itself inside the tree the real guard scans.
+    #[test]
+    fn the_source_scanner_sees_a_planted_predicate_through_every_shape_it_does_not_model() {
+        let planted = concat!("    let _p = addr.ip().is_", "loopback();");
+        // Each bracket is a line placed BOTH above and below the planted predicate — two occurrences,
+        // because a single desync is caught by `ended_in_string` while an EVEN number resynchronises and
+        // is the case that used to slip through silently.
+        let trailing_comment = concat!("    let _a = 1; ", "/", "/ opens a window: \"");
+        let block_comment = concat!("    let _b = 2; ", "/", "* he said \"hi *", "/");
+        let raw_string = concat!("    let _c = ", "r", "#\"say \"hi\"", "#;");
+        let escaped_backslash = "    let sep = \"\\\\\";";
+        let continued_string = concat!(
+            "    let msg = \"first part \\\n           second part\"; ",
+            "/",
+            "/ he said \"hi"
+        );
+
+        // (name, bracket, what the guard must do with a predicate between two of them)
+        enum Expect {
+            /// The parser models this shape, so the predicate itself must be reported.
+            Seen,
+            /// The parser does NOT model it, so the SHAPE must be refused before it can hide anything.
+            Refused,
+        }
+        // An unmodelled construct on an EVEN-parity line. It cannot desynchronise the parser TODAY (for a
+        // block comment or a raw string, desync coincides with odd parity), so it is here to pin the
+        // refusal's UNCONDITIONALITY rather than a live hazard: re-adding the `&& odd parity` conjunct the
+        // previous revision carried makes this arm — and only this arm — red. That conjunct rested on
+        // "odd parity IS the desynchronisation condition", which the `\`-continued arm below disproves;
+        // keeping the refusal keyed on OCCURRENCE means the next unmodelled shape does not have to honour
+        // a coincidence for the guard to hold.
+        let even_parity_block_comment = concat!("    let _d = 3; ", "/", "* he said \"hi\" *", "/");
+
+        let arms = [
+            ("trailing // comment", trailing_comment, Expect::Seen),
+            ("block comment", block_comment, Expect::Refused),
+            ("block comment, EVEN parity", even_parity_block_comment, Expect::Refused),
+            ("raw string", raw_string, Expect::Refused),
+            ("escaped backslash", escaped_backslash, Expect::Seen),
+            ("`\\`-continued string, EVEN parity", continued_string, Expect::Seen),
+        ];
+
+        for (name, bracket, expect) in &arms {
+            let fixture = format!("{bracket}\n{planted}\n{bracket}\n");
+            let outcome = scan_source(&fixture);
+            match expect {
+                Expect::Seen => assert!(
+                    !outcome.violations.is_empty(),
+                    "ARM {name}: the parser claims to model this shape, so the planted predicate between \
+                     two of them must be REPORTED — it was not. violations={:?} refusals={:?} \
+                     ended_in_string={}\nfixture:\n{fixture}",
+                    outcome.violations,
+                    outcome.refusals,
+                    outcome.ended_in_string
+                ),
+                Expect::Refused => assert!(
+                    !outcome.refusals.is_empty(),
+                    "ARM {name}: the parser does NOT model this shape, so it must be REFUSED outright \
+                     rather than silently desynchronised past — it was not. violations={:?} \
+                     refusals={:?} ended_in_string={}\nfixture:\n{fixture}",
+                    outcome.violations,
+                    outcome.refusals,
+                    outcome.ended_in_string
+                ),
+            }
+        }
+
+        // ★ THE SELF-EXEMPTION, scoped to CODE (FIND-20-2). ★ Not expressible as an arm above: the table
+        // brackets a planted line, and that middle line is reported however the brackets are treated — so
+        // a bracket-shaped fixture would pass with the exemption broken. The case only bites when the
+        // predicate and the `canonical_ip` mention share ONE line, with the mention in the trailing
+        // comment the truncation already discarded. The raw-line form suppressed the whole line.
+        let helper_in_a_trailing_comment = format!(
+            "    let ok = addr.ip().is_{}(); {}{} {} is not needed here\n",
+            "loopback",
+            "/",
+            "/",
+            concat!("canonical", "_ip")
+        );
+        let exempted = scan_source(&helper_in_a_trailing_comment);
+        assert!(
+            !exempted.violations.is_empty(),
+            "a `canonical_ip` mention in a line's TRAILING COMMENT must not exempt the CODE before it — \
+             the self-exemption is scoped to code for exactly this reason. outcome={:?}",
+            exempted.violations
+        );
+        // …and the exemption still WORKS where it is meant to: a genuine call site is not a violation.
+        let genuine = scan_source(&format!(
+            "    let ok = {}(addr.ip()).is_{}();\n",
+            concat!("canonical", "_ip"),
+            "loopback"
+        ));
+        assert!(
+            genuine.violations.is_empty(),
+            "a line that genuinely routes through the helper must stay exempt, or the guard would flag its \
+             own call sites. outcome={:?}",
+            genuine.violations
+        );
+
+        // POSITIVE CONTROL: the predicate alone, no bracketing — it must be seen, or every "Seen" arm
+        // above could be passing for a reason that has nothing to do with the shape under test.
+        let bare = scan_source(&format!("{planted}\n"));
+        assert!(
+            !bare.violations.is_empty(),
+            "POSITIVE CONTROL FAILED: an unbracketed planted predicate was not reported, so this whole \
+             table proves nothing about the shapes. outcome={:?}",
+            bare.violations
+        );
+
+        // NEGATIVE CONTROL: the same bracketing, no predicate — no violation may be invented.
+        for (name, bracket, _) in &arms {
+            let clean = scan_source(&format!("{bracket}\n    let _q = 1;\n{bracket}\n"));
+            assert!(
+                clean.violations.is_empty(),
+                "ARM {name} (negative control): a fixture with NO predicate produced violations {:?} — a \
+                 scanner that reports everything discriminates nothing",
+                clean.violations
+            );
+        }
+    }
+
+    /// Every `.rs` source under `dir`, recursively — the walk the guard above scans.
+    fn collect_rust_sources(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_rust_sources(&path, found);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    /// PROVES (**FIND-5-1**, the sibling classifier): the TCP floor's metric derivation also sees the
+    /// IPv4-MAPPED loopback, so the same address cannot be loopback to one predicate and routable to
+    /// another.
+    ///
+    /// ANTI-FAKE: the two controls make it a discriminating claim — plain loopback stays loopback, a
+    /// routable peer stays pod-to-pod. Unlike its `session_metric_for` sibling this site fails CLOSED
+    /// today (a mapped loopback peer takes the IMDS venue path and refuses), so what this pins is
+    /// CLASSIFICATION AGREEMENT rather than exposure: `connect_to_peer` short-circuits on
+    /// `tcp_metric_for(peer) == TCP_METRIC`, and a predicate that disagrees with `canonical_ip` about
+    /// what an address denotes turns a legitimate loopback run into an unexplained refusal.
+    #[test]
+    fn the_tcp_metric_classifies_the_ipv4_mapped_loopback_as_loopback() {
+        for loopback in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let ip: IpAddr = loopback.parse().expect("a literal address");
+            assert_eq!(
+                tcp_metric_for(ip),
+                TCP_METRIC,
+                "{loopback} is a LOOPBACK peer — the committed `tcp-loopback-rt` floor's own path"
+            );
+        }
+        for routable in ["10.0.1.23", "::ffff:10.0.1.23"] {
+            let ip: IpAddr = routable.parse().expect("a literal address");
+            assert_ne!(
+                tcp_metric_for(ip),
+                TCP_METRIC,
+                "{routable} is reachable off-host, so it must NOT wear the loopback floor's id — \
+                 otherwise the fix above is just 'classify everything as loopback'"
+            );
+        }
+    }
+
+    /// PROVES (**FIND-2-4 / N1**): a preamble REPEATING `instance=` or `az=` is REFUSED, so the two
+    /// readers of that line can never disagree about what it says.
+    ///
+    /// ANTI-FAKE: a DIFFERENTIAL over the duplicate alone — the same line with each field once must
+    /// PARSE, so this is a claim about a parser that discriminates rather than one that rejects. The
+    /// hazard is a two-reader divergence: the launcher's `awk` takes the FIRST `az=` off box B's stdout
+    /// to cross-check against the control plane, while this parser previously kept the LAST, so a peer
+    /// announcing two could satisfy the ground-truth check with one value and hand the venue derivation
+    /// the other. Refactoring this to a map-collect would silently restore last-one-wins, and nothing
+    /// else in the tree would notice — which is why it is pinned here.
+    #[test]
+    fn parse_identity_fields_refuses_a_repeated_field() {
+        for duplicate in [
+            "identity instance=i-0abc az=use1 az=use2",
+            "identity instance=i-0abc instance=i-0def az=use1",
+            "identity instance=i-0abc az=use1 instance=i-0abc az=use1",
+        ] {
+            assert!(
+                parse_identity_fields(duplicate).is_err(),
+                "a preamble repeating a field must FAIL CLOSED — the sole producer emits each field once, \
+                 so a duplicate is a non-conforming peer, and last-one-wins would open a divergence \
+                 between the launcher's first-token read and this parser's: {duplicate:?}"
+            );
+        }
+        // DIFFERENTIAL CONTROL: each field exactly once still parses.
+        assert!(
+            parse_identity_fields("identity instance=i-0abc az=use1").is_ok(),
+            "a well-formed line must still parse, or the refusals above prove nothing"
+        );
     }
 
     /// PROVES (**FIND-1-1**, req. 4 — fail-closed on a malformed preamble): a line missing the `instance=` or

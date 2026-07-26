@@ -99,8 +99,34 @@ trap cleanup EXIT INT TERM
 # two-stage median-of-medians cross-check (record-baseline) further dilutes any single
 # poisoned run.
 KNOWN_HOSTS="$(mktemp -t conclave-bench-known.XXXXXX)"
+# The same missing liveness bound this option set had in `measure-cloud-pair.sh` (FIND-16-1):
+# `ConnectTimeout` bounds only connection setup and the initial handshake, and `ServerAliveInterval`
+# defaults to 0, so an established `ssh`/`scp` that stalls hangs until OS TCP keepalive (~7200 s).
+#
+# The EXPOSURE HERE IS MILDER and is stated accurately rather than copied: this script's `cleanup()`
+# makes no ssh/scp call at all — it goes straight to `terminate-instances` — so a stall cannot block the
+# teardown the way it can in the pair launcher. What it does block is the RUN, which then never reaches
+# its trap; the `shutdown -h +40` backstop is the operative mitigation, and it covers the soft case. The
+# bound turns a 40-minute burn into a ~60 s failure.
+#
+# ★ IT IS NOT "FREE", AND THIS IS THE D10 RULER — so the cost is DERIVED, not asserted (FIND-19-1). ★
+# Per `ssh_config(5)`, `ServerAliveInterval` fires after N seconds with NO DATA RECEIVED FROM THE SERVER.
+# The warmup and ALL M measured runs execute inside ONE `ssh -T` session below, and `floor` emits only at
+# rate boundaries — so keepalives fire INSIDE a measured rate and wake sshd on the box under measurement.
+# Derived from the committed anchors (`n/rate` seconds of server silence, one exchange per 15 s):
+#
+#   fdatasync-page-write  25 ops/s, n=5000  -> 200 s per rate -> ~13 exchanges WITHIN one measured rate
+#   fdatasync-page-write 100 ops/s, n=5000  ->  50 s per rate ->  ~3 exchanges WITHIN one measured rate
+#   a 10k socket anchor      n=200000       ->  20 s per rate ->  ~1 exchange per 150 000 samples
+#
+# An sshd wake is µs-scale. Against fdatasync's ms-scale operations it is invisible; against the socket
+# anchors it is ~1 perturbed sample in 150 000 — the p99.999 tier, which D12 treats as DISCLOSED-ONLY and
+# does not gate. So: not a gated-tier effect, and now derived rather than waved away as costless. If a
+# future probe's committed grid puts a rate where 1-in-150k lands inside a GATED percentile, this bound
+# must be re-derived before that baseline is recorded.
 SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
-          -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR)
+          -o BatchMode=yes -o ConnectTimeout=10 \
+          -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o LogLevel=ERROR)
 
 echo ">> [1/6] cross-building static floor ($TARGET)"
 cargo zigbuild --release --target "$TARGET" -p conclave-bench --bin floor >/dev/null
