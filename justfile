@@ -100,6 +100,12 @@ ci: test
         --recomposed-software bench/baselines/log-apply-rt.json \
         --recomposed-floor bench/baselines/inproc-ring-rt.json \
         --candidate bench/baselines/session-tcp-rt.json
+    cargo run --quiet -p conclave-bench --bin drift-gate -- \
+        --prior-layer bench/baselines/tcp-crossnode-rt.json \
+        --candidate bench/baselines/repl-ack-rt.json
+    cargo run --quiet -p conclave-bench --bin drift-gate -- \
+        --prior-layer bench/baselines/session-tcp-rt.json \
+        --candidate bench/baselines/session-tcp-repl-rt.json
 
 # Record ONE authoritative floor measurement on an ephemeral, pinned ARM Graviton
 # box (SPEC §8 D10): the dev laptop's tail is not reproducible, so authoritative

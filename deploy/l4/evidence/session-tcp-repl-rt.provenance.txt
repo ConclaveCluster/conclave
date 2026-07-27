@@ -1,0 +1,38 @@
+# Conclave two-box pair provenance (L4.0 cross-node floor / L4.1b replication cells)
+run-id:        conclave-l4pair-1785117908-52364
+run:           sessA-b1
+cell:          session-repl
+arm:           same-az
+peer-binary:   conclave-follower
+log-capacity:  268435456 (box B's announced follower region; box A refuses a short one before measuring)
+expect-metric: session-tcp-repl-rt
+region:        us-east-1
+itype:         c7g.xlarge
+pin:           2,3
+runs (M):      3
+n:             200000
+port:          9001
+ami:           ami-03c42c6db44b3949a
+placement:     cluster-placement-group=conclave-pair-cpg-conclave-l4pair-1785117908-52364
+sg:            sg-09411bf788518fd06
+env-note:      c7g.xlarge/AL2023 A[6.1.176-221.367.amzn2023.aarch64]/B[6.1.176-221.367.amzn2023.aarch64]/taskset2,3 cell=session-repl arm=same-az placement=cpg:conclave-pair-cpg-conclave-l4pair-1785117908-52364 A=us-east-1d B=us-east-1d peer-idle=spin
+-- box A (driver) --   instance=i-0c2f7d1b7ec9827dd az=us-east-1d subnet=subnet-090e65e4f856f2bf2 private-ip=172.31.33.101 kernel=6.1.176-221.367.amzn2023.aarch64
+-- box B (echo)   --   instance=i-033d147d36b523327 az=us-east-1d subnet=subnet-090e65e4f856f2bf2 private-ip=172.31.35.212 kernel=6.1.176-221.367.amzn2023.aarch64
+az-cross-check: box B announced az=us-east-1d == ground-truth us-east-1d (OK)
+metric-cross-check: every run recorded the derived metric session-tcp-repl-rt (OK)
+peer-exit-status: box B conclave-follower served 4 connections and exited 0 (OK)
+artifacts: run-1..3 present and non-empty (.json + .log) (OK)
+transcript-completeness: every run-*.log ends with floor's 'SUMMARY ' marker, so no D17 ceiling read-out below is a prefix (OK)
+ena-moderation A: Coalesce parameters for ens5:;Adaptive RX: on  TX: n/a;stats-block-usecs: n/a;sample-interval: n/a;pkt-rate-low: n/a;pkt-rate-high: n/a;;rx-usecs: 20;rx-frames: n/a;rx-usecs-irq: n/a;rx-frames-irq: n/a;;tx-usecs: 64;tx-frames: n/a;tx-usecs-irq: n/a;tx-frames-irq: n/a;;rx-usecs-low: n/a;rx-frame-low: n/a;tx-usecs-low: n/a;tx-frame-low: n/a;;rx-usecs-high: n/a;rx-frame-high: n/a;tx-usecs-high: n/a;tx-frame-high: n/a;;CQE mode RX: n/a  TX: n/a;;
+ena-moderation B: Coalesce parameters for ens5:;Adaptive RX: on  TX: n/a;stats-block-usecs: n/a;sample-interval: n/a;pkt-rate-low: n/a;pkt-rate-high: n/a;;rx-usecs: 20;rx-frames: n/a;rx-usecs-irq: n/a;rx-frames-irq: n/a;;tx-usecs: 64;tx-frames: n/a;tx-usecs-irq: n/a;tx-frames-irq: n/a;;rx-usecs-low: n/a;rx-frame-low: n/a;tx-usecs-low: n/a;tx-frame-low: n/a;;rx-usecs-high: n/a;rx-frame-high: n/a;tx-usecs-high: n/a;tx-frame-high: n/a;;CQE mode RX: n/a  TX: n/a;;
+peer-announced-identity (box B LISTEN identity line):
+LISTEN identity instance=i-033d147d36b523327 az=us-east-1d
+peer-idle:     spin (box B's wait regime — a MEASUREMENT variable, passed explicitly)
+rate-readout (the D17 ceiling: every non-sustained rate, with the rate it actually achieved):
+  (no RUN INVALID line in any transcript — every offered rate was sustained, so this run located no ceiling)
+repl-report (cell 2's RC8 positive control — the leader child's own cursors):
+  REPL follower_durable=9624576 append=9624576 drained=true link_closed=false follower_capacity=268435456 venue=session-tcp-repl-rt
+  REPL follower_durable=9624576 append=9624576 drained=true link_closed=false follower_capacity=268435456 venue=session-tcp-repl-rt
+  REPL follower_durable=9624576 append=9624576 drained=true link_closed=false follower_capacity=268435456 venue=session-tcp-repl-rt
+drained: 3 of 3 measured run(s) had the follower fully caught up at exit
+undrained-acknowledgement: NOT REQUIRED (every measured run drained fully)

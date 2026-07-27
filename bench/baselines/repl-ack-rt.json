@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "metric": "repl-ack-rt",
+  "unit": "ns",
+  "valid": true,
+  "provenance": {
+    "harness": "conclave-bench floor open-loop CO-corrected probe",
+    "environment": "c7g.xlarge/AL2023 A[6.1.176-221.367.amzn2023.aarch64]/B[6.1.176-221.367.amzn2023.aarch64]/taskset2,3 cell=repl-ack arm=same-az placement=cpg:conclave-pair-cpg-conclave-l4pair-1785116778-38624 A=us-east-1d B=us-east-1d peer-idle=spin / linux aarch64 / p99_9-spread[1000:58367-76351 3000:58047-81471 6000:59167-78591 10000:62783-80959] / p99_9-spread[1000:56671-79935 3000:54591-86783 6000:56447-86655 10000:57151-98623]",
+    "run": "median-of-7 / median-of-3 / replA-b1-r1"
+  },
+  "max_throughput_ops_per_sec": 10000,
+  "curve": [
+    {
+      "offered_ops_per_sec": 1000,
+      "n": 50000,
+      "min": 27536,
+      "p99": 40927,
+      "p99_9": 60063,
+      "p99_99": 112319,
+      "p99_999": 147455,
+      "max": 147455
+    },
+    {
+      "offered_ops_per_sec": 3000,
+      "n": 90000,
+      "min": 26224,
+      "p99": 38655,
+      "p99_9": 58111,
+      "p99_99": 97919,
+      "p99_999": 151551,
+      "max": 151551
+    },
+    {
+      "offered_ops_per_sec": 6000,
+      "n": 180000,
+      "min": 26256,
+      "p99": 39263,
+      "p99_9": 60063,
+      "p99_99": 195967,
+      "p99_999": 402687,
+      "max": 481535
+    },
+    {
+      "offered_ops_per_sec": 10000,
+      "n": 200000,
+      "min": 32192,
+      "p99": 44127,
+      "p99_9": 64895,
+      "p99_99": 219775,
+      "p99_999": 312319,
+      "max": 347903
+    }
+  ]
+}

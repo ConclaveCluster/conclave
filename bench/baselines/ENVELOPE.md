@@ -520,6 +520,64 @@ than this box's measured ~363 ns). That skew is JITTER-driven, not RTT-driven, s
 (a LOW ρ) is equally exposed: the binding corner is now an absolute cycle-cost threshold, not a ρ band. The
 deterministic single-thread oracle remains the always-on backstop.
 
+## 1g. The L4.1 replication LAYER — MEASURED (L4.1b Commit B, D19 pair, N=7 pairs × M=3)
+
+Two paid cells on the D19 venue (two bare `c7g.xlarge`, same-AZ CPG), reduced by the D10 two-stage
+median-of-medians. 28 pairs launched and destroyed, 42 artifacts, zero leaks; both venues authenticated
+PHYSICALLY via IMDS (same-instance ⇒ REFUSE) and both metric ids DERIVED, never operator-set.
+
+**Cell 1 — `repl-ack-rt`** (the replication leg: `append → D18 stream → follower splice+apply → ack →
+leader consume`), D4 vs the committed `tcp-crossnode-rt`: **PASS WithinBudget**, D12 within envelope.
+
+| offered/s | min | p99 | p99.9 | p99.9 ÷ floor |
+|---|---|---|---|---|
+| 1 000 | 27.54 µs | 40.93 µs | 60.06 µs | 0.85× |
+| 3 000 | 26.22 µs | 38.66 µs | 58.11 µs | 0.79× |
+| 6 000 | 26.26 µs | 39.26 µs | 60.06 µs | 0.87× |
+| 10 000 | 32.19 µs | 44.13 µs | 64.89 µs | 0.75× |
+
+**★ READ THIS BEFORE THE NUMBER. ★** The layer measures **BELOW its own floor** (0.75–0.87× on the gated
+tails; min 26 µs against the floor's 34–38 µs). A layer cannot beat the wire it runs on. This is claim-
+register **row 4b's wait-regime residual, now MEASURED**: the layer SPINS at both ends (box B's
+`FollowerNode::service_cycle` under an injected `BusySpin`; box A's `pump_until` on non-blocking polls)
+while the basis BLOCKS at both ends (`echo_listen`'s `read_exact`; `TcpProbe::round_trip` under
+`SO_RCVTIMEO`) and pays a **kernel wake each way**. Row 4b wrote the decomposition
+`D4 = (A + e + s − t) + [(d_A + d_B) − (k_A + k_B)]` and marked the bracketed residual's SIGN
+**UNMEASURED**; this campaign measures it **NEGATIVE and larger than everything replication adds**.
+**Do not read `repl-ack-rt` as "replication is free."** The honest statement: *replication machinery ± one
+wait-regime residual, where the residual currently dominates.* Blocking is infeasible under the D20
+one-thread duty model, so this is disclosed, not designed away.
+
+**Cell 2 — `session-tcp-repl-rt`** (the CLIENT edge re-gated while the leader actively replicates), D4 vs
+the committed `session-tcp-rt`: **PASS WithinBudget**, D12 within envelope. Both sides of this diff are the
+same loopback client path, so it carries **no wait-regime confound** — what moves is the added duty cycle.
+
+| offered/s | p99 | vs basis | p99.9 | vs basis |
+|---|---|---|---|---|
+| 10 000 | 9.91 µs | 0.98× | 10.41 µs | 0.99× |
+| 50 000 | 10.04 µs | **1.05×** | 13.94 µs | 1.13× |
+
+**Claim 8 resolved.** The design refused baseline-reuse (contrast L3.1b, which reused) on the grounds that
+`replicate_poll` + `ack_poll` on the leader's cycle *might* move the client tail. It moves **~5% at p99**
+under a live 1.2 MB/s replication stream — `MAX_REPL_BURST` bounding replication's cycle share is doing its
+job. A 1.05× that is measured is worth more than a 1.00× that is assumed.
+
+**Disclosures carried with these numbers (each a written obligation, discharged here):**
+1. **The wait-regime residual** (row 4b) — above; the dominant term in cell 1.
+2. **Product-regime gap** — both baselines were recorded with box B under `--idle spin` (stamped
+   `peer-idle=spin` in each artifact's `provenance.environment`). `FollowerNode::run` ships
+   `IdleStrategy::backoff()`, so **no configuration a product deployment can run reproduces this regime**,
+   and a spinning follower under a CFS quota converts that tail into §1d's 50–89 ms throttle stalls. The
+   product-regime delta is **UNMEASURED** (DEBT-17 names the `--idle` injection point).
+3. **Neither cell measures the ack leg under concurrent client load** — that composition arrives at L5,
+   where quorum first consumes `follower_durable`.
+4. **Instrument delta** — the L4.0 bases were recorded before the launcher gained
+   `ServerAliveInterval`/`ServerAliveCountMax`; these candidates after. Comment-and-two-ssh-options only,
+   bounded to the p99.999 tier D12 treats as disclosed-only, but it is a second variable in the diff.
+5. **NOT measured here:** the grid brackets the floor's committed rates and does **not** push past the
+   ceiling, so the **D17 at/beyond-saturation characterisation and claim 7's pipelined stream ceiling are
+   ABSENT from this data.** Claim 7 remains a `hypothesis` with no number (D3).
+
 ## 2. The composition model (3-node leader-based replicated commit)
 
 Critical path of one client command → majority-committed → response:
