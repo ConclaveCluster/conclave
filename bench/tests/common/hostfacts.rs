@@ -199,21 +199,30 @@ impl Drop for HostFixture {
 }
 
 impl HostFixture {
-    /// A fresh fixture. `tag` must be UNIQUE per test and must contain **no digits** — see below.
+    /// A fresh fixture. `tag` must be UNIQUE among the fixtures of THIS process and must contain **no
+    /// digits** — see below.
+    ///
+    /// The root is scoped by [`process_tag`] as well as by `tag`, because the invariant this fixture
+    /// actually needs is uniqueness per INVOCATION, not per test: `CARGO_TARGET_TMPDIR` is package-shared
+    /// and stable across invocations, and both `new` and `Drop` `remove_dir_all` the root, so two
+    /// concurrent `cargo test` processes sharing a root delete each other's fixtures mid-write. That
+    /// scope covers a literal `tag` exactly as it covers a [`unique_tag`] one — the process-local counter
+    /// cannot supply it, since it restarts at `a` in every process.
     ///
     /// It lives under `CARGO_TARGET_TMPDIR`, not the system temp dir, and for the same reason the window is
     /// at a fixed instant: **the gate PRINTS the paths it refuses**, and on macOS the system temp dir is
     /// `/var/folders/<random>/<random>/T/` — an arbitrary digit string this suite cannot control. A test
     /// that greps the gate's output for a digit substring (and one must:
     /// `the_second_witness_is_host_derived_and_absent_is_not_zero` asserts the in-pod-derived `179` never
-    /// appears in it) would then be a coin flip decided by the OS's choice of temp directory.
+    /// appears in it) would then be a coin flip decided by the OS's choice of temp directory. The process
+    /// scope is in the same digit-free alphabet for exactly that reason.
     pub fn new(tag: &str) -> HostFixture {
         assert!(
             !tag.chars().any(|c| c.is_ascii_digit()),
             "a HostFixture tag must contain no digits: the gate prints the paths it refuses, and the digit \
              assertions in this suite must not be decided by a directory name; got {tag:?}"
         );
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-hostfacts-{tag}"));
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-hostfacts-{}-{tag}", process_tag()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("marks")).expect("marks dir");
         fs::create_dir_all(root.join("facts")).expect("facts dir");
@@ -337,14 +346,43 @@ pub fn gvisor(host: Host) -> Host {
 /// crate path).
 pub const RUNC: &str = SANDBOX_RUNC;
 
-/// A unique, DIGIT-FREE fixture tag (`a`, `b`, … `z`, `aa`, …).
+/// A DIGIT-FREE fixture tag, unique among the callers IN THIS PROCESS (`a`, `b`, … `z`, `aa`, …).
+///
+/// Uniqueness across CONCURRENT PROCESSES is not this counter's job and cannot be — it restarts at `a` in
+/// every process. [`HostFixture::new`] adds the [`process_tag`] scope that supplies it, so every fixture
+/// root is unique per INVOCATION whether its tag came from here or is a literal.
 ///
 /// Digit-free because [`HostFixture::new`] insists on it: the gate prints the paths it refuses, and the
 /// digit assertions in this suite must not be decided by a directory name.
 pub fn unique_tag() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let mut n = NEXT.fetch_add(1, Ordering::Relaxed);
+    base26(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// A DIGIT-FREE token unique to this OS PROCESS — the scope EVERY scratch root under
+/// `CARGO_TARGET_TMPDIR` in this suite must carry.
+///
+/// `CARGO_TARGET_TMPDIR` is PACKAGE-shared and stable across invocations, so a scratch root keyed only on
+/// a process-local counter (which restarts at `a` in every process) or on a hard-coded name is the SAME
+/// path in two concurrent `cargo test` invocations — and these fixtures `remove_dir_all` their root both
+/// at creation and on `Drop`, so the two delete each other's directories mid-write. The invariant the
+/// helpers need is therefore uniqueness per INVOCATION, not per test, and a live pid is exactly that:
+/// pids are unique among running processes, while a crashed run's leftover directory is still reclaimed
+/// by the `remove_dir_all` at creation, which can no longer race a live peer.
+///
+/// Rendered in the SAME bijective base-26 alphabet as [`unique_tag`] rather than in decimal, because
+/// [`HostFixture::new`] forbids digits: the gate PRINTS the paths it refuses, and
+/// `the_second_witness_is_host_derived_and_absent_is_not_zero` asserts the in-pod-derived `179` never
+/// appears in that output. A decimal pid would put an uncontrolled digit string into every refused path
+/// and turn that assertion into a coin flip.
+pub fn process_tag() -> String {
+    base26(std::process::id())
+}
+
+/// Render `n` in a bijective base-26 alphabet (`a`, `b`, … `z`, `aa`, `ab`, …): digit-free by
+/// construction, and injective, so two different numbers never render to the same string.
+fn base26(mut n: u32) -> String {
     let mut tag = String::new();
     loop {
         tag.insert(0, char::from(b'a' + (n % 26) as u8));

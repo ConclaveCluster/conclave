@@ -77,14 +77,83 @@ pub const REPL_ACK_LOOPBACK_METRIC: &str = "repl-ack-loopback-rt";
 /// refusal, so a future cross-AZ arm (basis: `tcp-crossaz-rt`) changes only the launcher's expectation.
 pub const REPL_ACK_CROSSAZ_METRIC: &str = "repl-ack-crossaz-rt";
 
-/// Cell 2, same-AZ cross-node: the CLIENT-EDGE re-gate recorded on the leader WITH replication actively
-/// streaming, diffed D4 against the committed `session-tcp-rt`. The client PATH is byte-identical but
-/// the duty CYCLE is not (it gained two polls), which is why baseline-reuse is not claimed at L4.1.
+/// Cell 2, same-AZ cross-node, **LEADER-LOCAL commit**: the CLIENT-EDGE re-gate recorded on the leader
+/// WITH replication actively streaming, diffed D4 against the committed `session-tcp-rt`. The client PATH
+/// is byte-identical but the duty CYCLE is not (it gained two polls), which is why baseline-reuse is not
+/// claimed at L4.1.
+///
+/// ★ NO GEOMETRY THIS TREE CAN COMPOSE STILL DERIVES THIS ID. ★ It is the name the committed L4.1b
+/// baseline wears, and it is kept so that baseline keeps its name — but every `--follower-peer` cell now
+/// configures a 2-member cluster, so [`CommitRule::for_configured_members`] returns `Quorum` and the
+/// derivation yields [`SESSION_REPL_QUORUM_METRIC`] instead. See [`CommitRule`] for why that matters.
 pub const SESSION_REPL_METRIC: &str = "session-tcp-repl-rt";
 
-/// Cell 2, both ends LOOPBACK: the client-edge id the `$0` chain proof and the offline cell-2 suite
-/// record under.
+/// Cell 2, both ends LOOPBACK, **LEADER-LOCAL commit**: the client-edge id the `$0` chain proof and the
+/// offline cell-2 suite recorded under before L5.0. Same status as [`SESSION_REPL_METRIC`].
 pub const SESSION_REPL_LOOPBACK_METRIC: &str = "session-tcp-repl-loopback-rt";
+
+/// Cell 2, same-AZ cross-node, **QUORUM commit** — what a re-run of the session-repl arm records under
+/// from L5.0 on.
+///
+/// Deliberately NOT `session-tcp-commit-rt`: that id is reserved for the L5.2 campaign, which measures the
+/// commit-gated client edge against its own recomposed basis on its own grid (design §4 "Forward"). This
+/// one names the L4.1b cell-2 RIG under the new commit rule, which is a different thing from L5.2's cell.
+pub const SESSION_REPL_QUORUM_METRIC: &str = "session-tcp-repl-quorum-rt";
+
+/// Cell 2, both ends LOOPBACK, **QUORUM commit** — the id the `$0` chain proof and the offline cell-2
+/// suite record under from L5.0 on.
+pub const SESSION_REPL_QUORUM_LOOPBACK_METRIC: &str = "session-tcp-repl-quorum-loopback-rt";
+
+/// How a composed cell COMMITS — the SECOND axis of the cell-2 metric, alongside the venue.
+///
+/// # Why the venue alone is not enough to name a cell-2 curve (round-2 drift finding F3)
+///
+/// The committed `session-tcp-repl-rt` bytes were recorded at L4.1b, when a leader answered its client at
+/// its OWN append position and the follower was an observer. L5.0 changed that expression: the same
+/// invocation, over the same wire, now gates every response on a majority ack, so it measures a
+/// round-trip with a whole replication leg inside it. **The bytes would be a different measurement under
+/// the same name** — and the label check that is supposed to catch exactly this
+/// (`scripts/measure-cloud-pair.sh`'s `EXPECT_METRIC` grep) compared the recorded id against a constant
+/// the probe also hard-coded, so it would have printed OK. That is CLAUDE.md rule 8's FIELD INFIDELITY:
+/// the field read is not the field that identifies the thing.
+///
+/// The consequence was not hypothetical. A `just record-baseline` / `assemble-baseline` pass over a
+/// re-run would have overwritten `bench/baselines/session-tcp-repl-rt.json` with the commit-gated
+/// geometry UNDER THE SAME NAME — corrupting the very basis L5.2's D4 diff is recomposed from, with the
+/// launcher reporting OK throughout. `l5_committed_baselines_untouched.rs` pins the FILE, so it fires
+/// only AFTER the overwrite, where it reads as a stale pin rather than as a corrupted baseline.
+///
+/// So the commit rule is an INPUT to the derivation, and it is derived from the configured cluster size
+/// rather than asserted, exactly as the runtime fixes `k`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitRule {
+    /// The client's response means "applied on this process" — the L4.1b rule the committed
+    /// `session-tcp-repl-rt` baseline was recorded under. No geometry in this tree composes it any more;
+    /// the variant exists so the derivation states the rule instead of assuming it, and so the committed
+    /// baseline's name still has a derivation that produces it.
+    LeaderLocal,
+    /// The client's response means "held by a majority" (L5.0 on): `k >= 2`, so a response waits for a
+    /// follower ack and the measured round trip contains a replication leg.
+    Quorum,
+}
+
+impl CommitRule {
+    /// Derive the rule from the CONFIGURED cluster size — the same `(n >> 1) + 1` the runtime fixes `k`
+    /// from (`conclave_core::quorum::quorum_threshold`), so the label and the behaviour cannot disagree.
+    /// `k >= 2` is precisely "a response needs someone else's ack".
+    pub fn for_configured_members(configured_members: usize) -> CommitRule {
+        if (configured_members >> 1) + 1 >= 2 {
+            CommitRule::Quorum
+        } else {
+            CommitRule::LeaderLocal
+        }
+    }
+}
+
+/// The configured cluster size a cell-2 child composes: `--follower-peer` takes exactly ONE peer and
+/// hands it to `LeaderNode::with_link`, which configures `links.len() + 1` members. Named here, once, so
+/// the metric derivation and the geometry cannot drift apart in separate literals.
+pub const CELL2_CONFIGURED_MEMBERS: usize = 2;
 
 /// Why a REPLICATION venue was refused. A NEW error type rather than a new [`VenueRefusal`] variant: the
 /// L4.0 enum is frozen and matched exhaustively by `bench/tests/l4_crossnode_venue.rs`.
@@ -127,14 +196,26 @@ pub fn repl_ack_metric(local: &VenueIdentity, peer: &VenueIdentity) -> Result<&'
     }
 }
 
-/// Derive **cell 2**'s metric the same way, with ONE divergence from cell 1: a cross-AZ venue is
-/// REFUSED ([`ReplVenueRefusal::CrossAzUnsupported`]) rather than given a reserved name, because the
-/// client-edge cell's D4 basis (`session-tcp-rt`) is a same-AZ measurement.
-pub fn session_repl_metric(local: &VenueIdentity, peer: &VenueIdentity) -> Result<&'static str, ReplVenueRefusal> {
-    match authenticated_venue(local, peer)? {
-        TCP_METRIC => Ok(SESSION_REPL_LOOPBACK_METRIC),
-        TCP_CROSSNODE_METRIC => Ok(SESSION_REPL_METRIC),
-        TCP_CROSSAZ_METRIC => Err(ReplVenueRefusal::CrossAzUnsupported),
+/// Derive **cell 2**'s metric from BOTH axes — the authenticated venue AND the [`CommitRule`] the
+/// composed cluster runs under — with ONE divergence from cell 1: a cross-AZ venue is REFUSED
+/// ([`ReplVenueRefusal::CrossAzUnsupported`]) rather than given a reserved name, because the client-edge
+/// cell's D4 basis (`session-tcp-rt`) is a same-AZ measurement.
+///
+/// The commit rule is a parameter and not a constant here for the reason [`CommitRule`] works out: a
+/// curve's id has to identify the GEOMETRY it measured, and after L5.0 the venue no longer does that on
+/// its own. `rule` must be DERIVED from the composed cluster
+/// ([`CommitRule::for_configured_members`]), never asserted at the call site.
+pub fn session_repl_metric(
+    local: &VenueIdentity,
+    peer: &VenueIdentity,
+    rule: CommitRule,
+) -> Result<&'static str, ReplVenueRefusal> {
+    match (authenticated_venue(local, peer)?, rule) {
+        (TCP_METRIC, CommitRule::LeaderLocal) => Ok(SESSION_REPL_LOOPBACK_METRIC),
+        (TCP_METRIC, CommitRule::Quorum) => Ok(SESSION_REPL_QUORUM_LOOPBACK_METRIC),
+        (TCP_CROSSNODE_METRIC, CommitRule::LeaderLocal) => Ok(SESSION_REPL_METRIC),
+        (TCP_CROSSNODE_METRIC, CommitRule::Quorum) => Ok(SESSION_REPL_QUORUM_METRIC),
+        (TCP_CROSSAZ_METRIC, _) => Err(ReplVenueRefusal::CrossAzUnsupported),
         _ => Err(ReplVenueRefusal::Venue(VenueRefusal::LookupFailed)),
     }
 }
@@ -163,7 +244,10 @@ fn loopback_identity() -> VenueIdentity {
 pub(crate) fn derive_venue(
     peer_addr: SocketAddr,
     peer_identity: &VenueIdentity,
-    map: fn(&VenueIdentity, &VenueIdentity) -> Result<&'static str, ReplVenueRefusal>,
+    // `impl Fn`, not a bare `fn` pointer: cell 2's mapping takes a second axis (the `CommitRule` its
+    // composed cluster derives to), and the caller supplies it by capture. A `fn` pointer would force
+    // that axis to become a call-site literal — which is the hard-coded label this seam exists to refuse.
+    map: impl Fn(&VenueIdentity, &VenueIdentity) -> Result<&'static str, ReplVenueRefusal>,
 ) -> io::Result<&'static str> {
     // Canonicalised: `[::ffff:127.0.0.1]` is not `::1`, so a naive `is_loopback()` would send a mapped
     // loopback peer down the IMDS path and REFUSE it. That fails closed, but it is still the wrong
@@ -392,8 +476,10 @@ impl PipelinedProbe for ReplAckProbe {
         if self.link.is_closed() {
             // EOF / a malformed control frame / a refused JOIN / a semantically invalid ack. The link can
             // never ack again, so waiting out the drain deadline would only delay an outcome already
-            // decided: the rate is a lost sample. (The PRODUCT keeps serving its client with a dead
-            // follower — D17-L4; this is the instrument refusing to publish a leg it can no longer measure.)
+            // decided: the rate is a lost sample. (The PRODUCT does not BREAK on a dead follower — D17: it
+            // keeps consuming and appending its client's commands, and from L5.0 a 2-member cluster that
+            // lost its follower stops ANSWERING them until a majority returns. This is the instrument
+            // refusing to publish a leg it can no longer measure, not a product failure.)
             return Err(ProbeError::new(
                 "the follower link closed (EOF, a malformed or invalid control frame, or a refused JOIN)",
             ));
@@ -655,7 +741,10 @@ pub fn dial_follower_peer(
             ),
         ));
     }
-    let metric = derive_venue(peer, &identity, session_repl_metric)?;
+    // The commit rule is DERIVED from the cluster this child composes (one `--follower-peer` link ⇒
+    // `CELL2_CONFIGURED_MEMBERS`), never asserted — see `CommitRule`.
+    let rule = CommitRule::for_configured_members(CELL2_CONFIGURED_MEMBERS);
+    let metric = derive_venue(peer, &identity, |local, peer| session_repl_metric(local, peer, rule))?;
     Ok(DialledFollower {
         link: FollowerLink::new(stream),
         metric,
@@ -697,10 +786,14 @@ pub fn parse_peer_identity_line(line: &str) -> io::Result<VenueIdentity> {
 ///
 /// This is the cell-2 RC8 seam (design §4): *"I passed `--follower-peer`" is a fact about the
 /// INVOCATION, not about whether replication streamed.* The failure is directional — the link dies at
-/// t=0, D17-L4 CORRECTLY keeps the client served, and the cell publishes a plausible
+/// t=0, D17 CORRECTLY keeps the client CONNECTION alive, and the cell publishes a plausible
 /// `session-tcp-repl-rt` curve that measured a plain `SessionNode`, a null shaped exactly like the
-/// hypothesis. So the child refuses to proceed to its client until the JOIN is in. The PRODUCT's
-/// semantics are untouched: a `LeaderNode` still serves a client with a dead follower.
+/// hypothesis. So the child refuses to proceed to its client until the JOIN is in.
+///
+/// This is a MEASUREMENT gate, not a product one: a `LeaderNode` never CLOSES its client for a follower's
+/// death (D17 — it bends, it does not break). What L5.0 changed is that it also stops ANSWERING once the
+/// surviving members are fewer than `k`, which is why a cell whose link died would now measure a stalled
+/// leader rather than a leader-local one — a different wrong curve, refused for the same reason.
 pub fn join_follower_link(link: &mut FollowerLink, log: &Log, timeout: Duration) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
     while !link.is_joined() {

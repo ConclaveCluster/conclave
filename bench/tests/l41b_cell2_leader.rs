@@ -4,15 +4,28 @@
 //! cell — and the PRODUCT's D17-L4 behaviour is untouched (`deploy/l4/L4.1b-RIG-DESIGN.md` §F2, §4
 //! "Cell 2's RC8 authentication", §6 AC7).
 //!
+//! The hazard, in its L4-era wording — quoted HISTORICALLY, not as a live quote of the source: the
+//! `conclave-node.rs` comment this paraphrased was re-pointed to the L5 contract at L5.0, so do not read
+//! it as a copy of what stands there now.
+//!
 //! > *"I passed `--follower-peer`" is a fact about the INVOCATION, not about whether replication
 //! > streamed.* The failure is directional in RC8's signature: the link dies at t=0, D17-L4 CORRECTLY
 //! > keeps the client served, and the cell publishes a plausible `session-tcp-repl-rt` curve that measured
 //! > a plain `SessionNode` — a null shaped exactly like the hypothesis (parent claim 6).
 //!
-//! The ratified fix is a MEASUREMENT SEAM ONLY: the bench child refuses to proceed, the `LeaderNode`
-//! PRODUCT still serves a client with a dead follower. Both halves are asserted here, and the
-//! mid-run-death test asserts them from ONE run — the client keeps getting responses while the cell
-//! itself fails.
+//! The ratified fix is a MEASUREMENT SEAM ONLY: the bench child refuses to proceed, and the `LeaderNode`
+//! PRODUCT is left exactly as the rung's own semantics define it. Both halves are asserted here, and the
+//! mid-run-death test asserts them from ONE run.
+//!
+//! ★ WHAT L5.0 CHANGED IN THE QUOTED PARAGRAPH, stated rather than left to rot. ★ At L4 the RC8 hazard was
+//! live in exactly the form quoted: leader-local commit meant a leader with a DEAD link served its client
+//! indistinguishably from one with a live link. At L5 a `--follower-peer` child is a configured 2-member
+//! cluster, so a link that died at t=0 leaves no majority and the client is never answered at all — the
+//! curve could not be recorded. **That does NOT retire the seam, and it must not be read as retiring it:**
+//! the seam is what makes the child refuse EARLY and LOUDLY (a non-zero exit the launcher sees) instead of
+//! silently recording a truncated or empty sweep, it is what orders the JOIN before the first client byte,
+//! and it is what publishes the cursors a reviewer audits. What L5 removes is only one of the two ways the
+//! null could reach a published artifact.
 //!
 //! # The contract these tests IMPOSE on the implementer
 //!
@@ -55,10 +68,14 @@
 //!  3. **THE DIFFERENTIAL CONTROL / MANDATORY NEGATIVE:** with box B absent the cell must FAIL and the
 //!     client must never be served — the run that would otherwise publish a plain `SessionNode` curve
 //!     under the replication label.
-//!  4. **THE PRODUCT INVARIANT IS ASSERTED IN THE SAME RUN AS THE REFUSAL:** after the follower dies, the
-//!     client's subsequent round-trips must ALL succeed (D17-L4, `repl_node.rs`), while the CELL exits
-//!     non-zero. If the implementer "fixed" the measurement seam by making the product stall on a dead
-//!     follower, this reds.
+//!  4. **THE PRODUCT INVARIANT IS ASSERTED IN THE SAME RUN AS THE REFUSAL:** after the follower dies the
+//!     CELL exits non-zero, while the PRODUCT is shown to be unimpaired in the sense L5 gives that word —
+//!     the post-death command is still ACCEPTED into the leader's log (`append=` covers it) and the leader
+//!     is still alive to report its cursors, even though the client is no longer ANSWERED, because a
+//!     2-member cluster that lost its follower has no majority (SPEC v1.21 §10; updated at L5.0 — see the
+//!     death test's own doc for the old-vs-new contract). If the implementer "fixed" the measurement seam
+//!     by making the product close its client, stall its INGRESS, or die on a dead follower, `append=`
+//!     reds — that is the D17 break, and a break is a BLOCKER.
 //!
 //! This file was written INTENDED-RED, before `--follower-peer`, the exit report and
 //! `conclave_bench::probes::repl` existed. All three SHIPPED with L4.1b Commit A; the note is past
@@ -73,7 +90,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use conclave_bench::harness::Probe;
-use conclave_bench::probes::repl::{SESSION_REPL_LOOPBACK_METRIC, render_capacity_preamble};
+use conclave_bench::probes::repl::{SESSION_REPL_QUORUM_LOOPBACK_METRIC, render_capacity_preamble};
 use conclave_bench::probes::session_tcp::{DEFAULT_LISTEN_ADDR, SessionTcpListener};
 use conclave_bench::probes::tcp::{ImdsField, VenueIdentity, identity_preamble_line};
 use conclave_core::replication::FollowerNode;
@@ -102,9 +119,26 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Client round-trips in the FIRST batch (before any follower death).
 const BATCH_A: u64 = 12;
-/// Client round-trips in the SECOND batch — submitted AFTER the follower is killed, so a stall is a
-/// clean assertion rather than a silent pass.
-const BATCH_B: u64 = 8;
+/// Client round-trips attempted AFTER the follower is killed.
+///
+/// ★ REDUCED FROM 8 TO 1 AT L5.0, and the reason is the test's own wall-clock cost. ★ Under leader-local
+/// commit each post-death round-trip SUCCEEDED, so eight of them were free; under L5 each one must now
+/// FAIL, and a failing round-trip costs a full read deadline. One is sufficient: the property is *"the
+/// client is not answered while quorum is unavailable"*, and one unanswered command demonstrates it
+/// exactly as well as eight. The companion property — that ingress keeps accepting under a stalled
+/// majority, at scale and up to the in-flight ceiling — is proven on 4 and on 400 commands respectively by
+/// `conclave-core/tests/replication_kill_follower.rs` and `conclave-core/tests/l5_bend_not_break.rs`.
+const BATCH_B: u64 = 1;
+
+/// The client read deadline THIS file's probes use for the DEATH test.
+///
+/// Post-death the read is EXPECTED to time out, so this value IS that test's wall-clock cost; pre-death it
+/// must be generous enough that a healthy loopback round-trip can never miss it. DERIVATION: 5x
+/// `conclave_bench::probes::session_tcp::DEFAULT_READ_TIMEOUT` (1 s) — the ratified client deadline the
+/// committed `session-tcp-rt` baseline sustained across millions of consecutive round-trips through this
+/// same spawned-child geometry. It is NOT a timing assertion: nothing is measured against it, and it only
+/// decides how long a leader that has stopped answering is waited for before the test says so.
+const COMMIT_STALL_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ─── child + peer plumbing ───────────────────────────────────────────────────────────────────────────────
 
@@ -386,7 +420,7 @@ fn a_clean_cell_two_run_reports_real_cursors_and_exits_zero() {
     );
     assert_eq!(
         field(&line, "venue"),
-        SESSION_REPL_LOOPBACK_METRIC,
+        SESSION_REPL_QUORUM_LOOPBACK_METRIC,
         "the venue is DERIVED inside the child by the audited derivation — a loopback pair is the \
          loopback client-edge metric, never the cross-node name: {line:?}"
     );
@@ -397,19 +431,39 @@ fn a_clean_cell_two_run_reports_real_cursors_and_exits_zero() {
     );
 }
 
-/// PROVES (**AC7 (3) the differential control + (4) the untouched D17-L4 product invariant, FROM ONE
-/// RUN**): when the follower dies mid-run the client KEEPS BEING SERVED (the product is unimpaired) while
-/// the CELL fails — `link_closed=true` and a non-zero exit.
+/// PROVES (**AC7 (3) the differential control + (4) the D17 product invariant in its L5 form, FROM ONE
+/// RUN**): when the follower dies mid-run the CELL fails (`link_closed=true`, a non-zero exit) AND the
+/// product BENDS — the client is no longer ANSWERED, because the configured 2-member cluster has lost its
+/// majority, but it is not broken: the command it submitted is still ACCEPTED into the leader's log, and
+/// the leader still exits cleanly and reports its real cursors.
 ///
-/// ANTI-FAKE: the two assertions pull in OPPOSITE directions from the same process, so neither can be
-/// satisfied by weakening the other. If the implementer "authenticated" the cell by making the product
-/// stall or close on a dead follower, `BATCH_B` reds (D17-L4: the retained log IS the retransmit buffer
-/// and the client never waits for an ack). If the implementer left the measurement seam out, the exit
-/// status and `link_closed` red. The death is race-free: joining the peer thread is what closes the
-/// follower socket, so the post-death batch is submitted strictly AFTER the link is gone — a stall is a
-/// clean assertion, never a timing guess.
+/// ★ UPDATED AT L5.0 — a RATIFIED SEMANTIC CHANGE, not an assertion bent to match new output. ★
+/// Authority: **SPEC v1.21 §10 (rung L5)** and the operator-ratified fork *"`new` / `with_link` /
+/// `with_links` ALL configure `n = links + 1`; do NOT introduce a second commit mode."*
+///
+/// THE OLD CONTRACT, and why it no longer holds. This test asserted that every post-death round-trip
+/// SUCCEEDS — *"a dead follower must NOT stall or close the leader's client path — commit is leader-local
+/// and the retained log IS the retransmit buffer (D17-L4)"*. That was true while `session_node.rs` applied
+/// to the node's own `append_position`. At L5 a response means "held by a MAJORITY"; `--follower-peer`
+/// composes a `LeaderNode` with one link, so `k = 2`, and a dead-and-excluded only follower leaves ONE
+/// position in the quorum bag — fewer than `k`, estimate 0, watermark frozen. A leader that answered here
+/// would be answering without a majority, which is the defect `l5_commit_gate.rs` exists to refuse.
+///
+/// WHAT SURVIVES — the reason this test exists, which is unchanged: **the measurement seam must not have
+/// been "fixed" by changing product semantics.** The two halves still pull in OPPOSITE directions from the
+/// same process. If the implementer made the product CLOSE the client or CRASH on a dead follower, the
+/// `append=` assertion reds (the post-death command never reaches the log) — that is the D17 break, and it
+/// is a BLOCKER. If the implementer left the measurement seam out, the exit status and `link_closed` red.
+/// What moved is only WHICH observable expresses "the product is unimpaired": it is no longer "the client
+/// is answered" (that would now be a safety violation) but "the client's command is still ACCEPTED, and
+/// the leader is still alive to report it".
+///
+/// ANTI-FAKE: the death is race-free — joining the peer thread is what closes the follower socket, so the
+/// post-death round-trip is submitted strictly AFTER the link is gone. `BATCH_A` succeeding first is the
+/// differential control: those responses are majority-committed (at `k = 2` the leader cannot answer until
+/// the real `FollowerNode` peer has acked), so the silence afterwards cannot be a child that never worked.
 #[test]
-fn a_follower_that_dies_mid_run_fails_the_cell_while_the_client_keeps_being_served() {
+fn a_follower_that_dies_mid_run_fails_the_cell_and_the_client_stops_being_answered() {
     let listener = SessionTcpListener::bind(DEFAULT_LISTEN_ADDR, 0).expect("bind the driver listener");
     let driver_addr = listener.local_addr();
     let follower_listener = TcpListener::bind("127.0.0.1:0").expect("bind the follower listener");
@@ -420,7 +474,7 @@ fn a_follower_that_dies_mid_run_fails_the_cell_while_the_client_keeps_being_serv
     let node = NodeChild::spawn(driver_addr, follower_addr);
 
     let mut probe = listener
-        .await_external_node(RENDEZVOUS_TIMEOUT, RENDEZVOUS_TIMEOUT)
+        .await_external_node(RENDEZVOUS_TIMEOUT, COMMIT_STALL_READ_TIMEOUT)
         .expect("the leader child must connect back and open a session");
     for i in 0..BATCH_A {
         probe
@@ -433,16 +487,19 @@ fn a_follower_that_dies_mid_run_fails_the_cell_while_the_client_keeps_being_serv
     stop.store(true, Ordering::Release);
     peer.join().expect("the follower peer thread must not panic");
 
-    // THE PRODUCT INVARIANT (D17-L4): every post-death round-trip must still be served.
+    // THE L5 PRODUCT CONTRACT: with the only follower dead there is no majority, so the post-death
+    // round-trip's COMMAND is accepted (asserted below, through the leader's own append cursor) and its
+    // RESPONSE never comes. `round_trip` writes and then waits for the answer, so a failure here IS the
+    // observable.
     for i in 0..BATCH_B {
-        probe.round_trip().unwrap_or_else(|error| {
-            panic!(
-                "post-death round-trip {i} FAILED: {error}. A dead follower must NOT stall or close the \
-                 leader's client path — commit is leader-local and the retained log IS the retransmit \
-                 buffer (D17-L4). The cell-2 authentication is a MEASUREMENT seam; it must never change \
-                 product semantics"
-            )
-        });
+        assert!(
+            probe.round_trip().is_err(),
+            "★ THE L5 CONTRACT (SPEC v1.21 §10). ★ Post-death round-trip {i} was ANSWERED. The follower is \
+             dead, so the configured 2-member cluster has no majority (`k = 2`, one position left) and the \
+             monotone commit watermark cannot rise — a leader that answers here has reverted to \
+             leader-local commit while reporting a majority. The OLD L4 assertion was that this round-trip \
+             SUCCEEDS; see this test's doc for the old-vs-new contract"
+        );
     }
 
     drop(probe);
@@ -452,8 +509,11 @@ fn a_follower_that_dies_mid_run_fails_the_cell_while_the_client_keeps_being_serv
     assert_eq!(
         field(&line, "append"),
         ((BATCH_A + BATCH_B) * COMMAND_FRAME_BYTES).to_string(),
-        "the leader appended and applied ALL {} client commands, including every one submitted after the \
-         follower died — the report must show it: {line:?}",
+        "★ THE PRODUCT-UNIMPAIRED HALF (D17). ★ The leader must have APPENDED all {} client commands, \
+         including the {BATCH_B} submitted after the follower died: a lost majority gates APPLY, never \
+         INGRESS, and no ACCEPTED command may be lost. A leader that stalled its ingress, closed its \
+         client, or died on the follower's death shows a SHORT append here — that is the D17 BREAK this \
+         assertion exists to refuse, and a break is a BLOCKER: {line:?}",
         BATCH_A + BATCH_B
     );
     assert_eq!(

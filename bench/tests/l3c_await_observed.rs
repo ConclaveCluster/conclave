@@ -57,6 +57,39 @@ fn now_ns() -> u64 {
 
 // ─── Fixed, deterministic window for the gate biconditional (mtimes are pinned; see `stamp`) ───────────
 
+/// ★ Monotonic scratch-root discriminator — the fix for the L5.0-era parallel-collision flake. ★
+///
+/// `gate_pre_bracket_accepts` and `gate_instrument_bracket_accepts` used to key their scratch root on
+/// `sample.cell`, a value read out of the SHARED CURATED FIXTURE. That name is not unique to a test
+/// invocation: the fixture reuses cell names across cases (`instr-peer` appears in every instrument case),
+/// and FOUR `#[test]` fns iterate the same fixtures on libtest's parallel threads — so one helper's
+/// `remove_dir_all` deleted a directory another was mid-write in. Two symptoms, one cause: a vanished
+/// directory surfacing as `InvalidInput`/`NotFound` on the very next `create_dir_all`/write, and a spawned
+/// `floor --await-observed` child burning its FULL 30 s deadline polling a rendezvous file that had been
+/// deleted underneath it — the second of which reads exactly like a slow box and sends you chasing load.
+///
+/// The rule this encodes: **a scratch path must be keyed on something unique to the TEST INVOCATION**
+/// (this counter), never on a value read out of shared fixture data — "the cell name is unique" is a
+/// property of the fixture, not of the schedule. The `AwaitFixture` in this same file always did it
+/// correctly via a per-call `tag`, which is exactly what made the bug invisible on a skim.
+static SCRATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A scratch root unique to THIS call, keeping `cell` in the name for debuggability. See [`SCRATCH_SEQ`].
+///
+/// The pid is in the key as well as the counter, and it is load-bearing for the SAME reason the counter
+/// is: [`SCRATCH_SEQ`] restarts at 0 in every process while `CARGO_TARGET_TMPDIR` is package-shared and
+/// stable across invocations, so the counter alone makes two concurrent `cargo test` runs agree on
+/// `{prefix}-{cell}-0` — and every caller `remove_dir_all`s this root. That is the cross-PROCESS form of
+/// the very collision the counter fixes across THREADS; uniqueness has to be per INVOCATION, not merely
+/// per test. (`common/hostfacts.rs::process_tag` carries the same rule for the fixture roots, in a
+/// digit-free encoding those tests additionally need; here the paths are never grepped for digits, so the
+/// pid goes in as-is.)
+fn unique_scratch_root(prefix: &str, cell: &str) -> PathBuf {
+    let seq = SCRATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{prefix}-{cell}-{pid}-{seq}"))
+}
+
 /// The instant the measurement window OPENS (ns since the epoch). Fixed so the gate's output is
 /// deterministic (it prints the numbers it reasoned from), exactly as `common/hostfacts.rs` does.
 const WINDOW_BEGIN_NS: u64 = 2_000_000_000_000_000_000;
@@ -376,7 +409,7 @@ fn is_bracket_eligible_agrees_with_the_real_gate_per_sample_pre_bracket_verdict(
 /// gate raised ANY of the four per-sample PRE-BRACKET refusals (`window` = pod-cgroup/bracket existence,
 /// `sandbox`, `restart`, `container-cgroup`), and its printed output.
 fn gate_pre_bracket_accepts(sample: &HostFacts) -> (bool, String) {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-await-gate-{}", sample.cell));
+    let root = unique_scratch_root("l3c-await-gate", &sample.cell);
     let _ = std::fs::remove_dir_all(&root);
     let marks = root.join("marks");
     std::fs::create_dir_all(&marks).expect("marks dir");
@@ -480,8 +513,12 @@ impl Drop for AwaitFixture {
 }
 
 impl AwaitFixture {
+    /// `tag` makes the root unique among the fixtures of THIS process; the pid makes it unique per
+    /// INVOCATION, which is what `CARGO_TARGET_TMPDIR` (package-shared, stable across runs) plus the
+    /// `remove_dir_all` below actually require — see [`unique_scratch_root`].
     fn new(tag: &str) -> AwaitFixture {
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-await-floor-{tag}"));
+        let root =
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-await-floor-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("marks")).expect("marks dir");
         AwaitFixture { root }
@@ -1412,7 +1449,7 @@ fn subject_and_instrument_predicates_diverge_where_the_peer_file_was_over_constr
 /// `sample` placed at both INSTRUMENT brackets via `--instrument-facts`; return whether the gate raised the
 /// `instrument-facts` bracket refusal, and its printed output.
 fn gate_instrument_bracket_accepts(sample: &HostFacts) -> (bool, String) {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-await-instr-{}", sample.cell));
+    let root = unique_scratch_root("l3c-await-instr", &sample.cell);
     let _ = std::fs::remove_dir_all(&root);
     let marks = root.join("marks");
     std::fs::create_dir_all(&marks).expect("marks dir");

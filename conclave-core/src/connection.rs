@@ -22,7 +22,10 @@
 //!  * **Back-pressure (⇒ ABORT/redeliver, NOT close):** a full in-flight FIFO, a full log, a full
 //!    response ring, or a `WouldBlock` on read/write. The frame's bytes are NOT consumed and no state
 //!    mutates, so it redelivers and applies EXACTLY ONCE once the pressure clears; the client's TCP
-//!    window fills, propagating the back-pressure to the sender (Aeron `Action.ABORT`).
+//!    window fills, propagating the back-pressure to the sender (Aeron `Action.ABORT`). An ingress ABORT
+//!    is reported as [`IngressActivity::BackPressured`], NOT as `None`: the node is holding a complete,
+//!    valid, authenticated frame it chose not to consume, which is positive evidence the client is
+//!    ALIVE — see that variant for why collapsing the two is a liveness defect.
 //!
 //! # The five L2→L3 obligations, discharged here (design §5)
 //!
@@ -67,19 +70,24 @@ const FIRST_SESSION_ID: u64 = 1;
 /// drops or closes.
 pub(crate) const MAX_IN_FLIGHT: usize = 256;
 
-/// What the ingress duty ([`ClientConnection::ingress_poll`]) dispatched this cycle — the liveness
-/// ACTIVITY signal the [`crate::liveness::SessionLiveness`] duty consumes (L3.1b design §5/§6). It
-/// distinguishes a KEEPALIVE (a valid keep-alive keeping a silent session alive — OFF the measured
+/// What the ingress duty ([`ClientConnection::ingress_poll`]) observed of its client this cycle — the
+/// liveness ACTIVITY signal the [`crate::liveness::SessionLiveness`] duty consumes (L3.1b design §5/§6).
+/// It distinguishes a KEEPALIVE (a valid keep-alive keeping a silent session alive — OFF the measured
 /// command path; the `session-tcp-rt` probe sends none) from a COMMAND / CONNECT (the MEASURED command
 /// path) so the liveness duty can read the clock FRESH for a keep-alive yet refresh a command's deadline
 /// from the CACHED value with NO clock read — no per-command syscall on the measured path (SPEC §5
 /// forbidden-pattern-2/6), so the reused `session-tcp-rt` baseline stays honest. Its
 /// [`work_count`](IngressActivity::work_count) feeds the idle strategy exactly as the L3.1a `usize`
 /// return did (mirrors [`crate::log::ApplyPoll`]).
+///
+/// [`BackPressured`](IngressActivity::BackPressured) is the fourth state, and it is a state and not an
+/// absence: "we chose not to consume this client's frame" is a different FACT from "nothing arrived from
+/// this client", and collapsing the two at the liveness boundary makes the node read its OWN inability
+/// to progress as its CLIENT's silence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngressActivity {
-    /// No client frame was dispatched this cycle: a `WouldBlock` / partial frame, a back-pressure ABORT,
-    /// or a fail-closed close. No liveness activity and no work.
+    /// Nothing was heard from the client this cycle: a `WouldBlock`, a partial frame, or a fail-closed
+    /// close. No liveness activity and no work.
     None,
     /// A `SESSION_COMMAND` was appended, or a `SESSION_CONNECT` authenticated — the MEASURED command
     /// path. The liveness duty refreshes the deadline from the CACHED clock (NO clock read).
@@ -87,13 +95,78 @@ pub enum IngressActivity {
     /// A valid `SESSION_KEEPALIVE` was consumed — pure unlogged liveness, OFF the measured command path.
     /// The liveness duty refreshes the deadline from a FRESH clock read (never measured, never flakes).
     Keepalive,
+    /// A COMPLETE, well-formed, session-bound, seq-validated, decodable `SESSION_COMMAND` from an
+    /// AUTHENTICATED session was deliberately NOT consumed, because the node cannot accept it yet (a full
+    /// in-flight FIFO or a full log — the back-pressure ABORT/redeliver path). No work was done, nothing
+    /// was dispatched and no state mutated, so this is not a `Command` — but it IS direct, positive
+    /// evidence that the client is alive, so the liveness duty refreshes the deadline from the CACHED
+    /// clock exactly as a [`Command`](IngressActivity::Command) does (NO clock read).
+    ///
+    /// This exists because reporting an ABORT as [`None`](IngressActivity::None) is a LIVENESS DEFECT,
+    /// not a cosmetic one: under an L5 commit stall the pending FIFO never drains, so ingress ABORTs
+    /// every cycle on the SAME buffered frame, and the ingress duty refills its receive buffer only when
+    /// it does NOT already hold a complete frame — so the client's own keep-alives queue behind that
+    /// pinned frame and are never read either. A leader whose majority is away for longer than the
+    /// session timeout would therefore evict the very client it is back-pressuring, having last heard
+    /// from it microseconds ago (the SPEC v1.17 stale-anchor defect class re-entering through a peer).
+    ///
+    /// It admits nothing a squatter can produce: reaching this point requires a COMPLETE frame that has
+    /// already passed the header, length, session-binding, monotonic-`seq` and command-decode checks on
+    /// an AUTHENTICATED connection. A silent session, a silent pre-auth squatter and a squatter dribbling
+    /// an incomplete frame all still yield [`None`](IngressActivity::None) and still time out.
+    ///
+    /// ★ WHAT THIS CHANGES, AND WHAT RECLAIMS IT. Four claims that stood here were REFUTED BY MEASUREMENT
+    /// INSIDE THIS SLICE; they are struck in place rather than deleted, because a rationale that was
+    /// plausible and wrong is exactly what the next reader needs to see marked (rule 1). ★
+    ///
+    /// ~~The ONE case this changes: a client that sends MORE than the in-flight window and then stops BOTH
+    /// sending and reading.~~ **REFUTED — that describes ONE of the two ABORT sites, and it is not one
+    /// case.** The `LogFull` site is reached by a client that DRAINED EVERY RESPONSE and never exceeded
+    /// the window (`l5_bend_not_break::a_client_that_hangs_up_while_a_full_log_pins_its_frame_is_reclaimed`
+    /// runs an honest, acking majority and fills the log LONG before the in-flight cap). The second shape
+    /// is not the client's doing at all: it is PEER-caused — a follower that JOINs and never acks, with the
+    /// client simply disconnecting, which is D17's own headline scenario.
+    ///
+    /// ~~Its blast radius is bounded BY CONSTRUCTION at this rung — the only thing the wedged client holds
+    /// is its own.~~ **REFUTED, and BACKWARDS.** One connection per node and NO accept loop mean a wedge
+    /// holds the ENTIRE NODE, which then serves nobody: `run` returns only on `is_closed`, so the process
+    /// never exits, a supervisor never restarts it, and it burns a core under `--idle spin`. DEBT-26 has
+    /// the positive control — healthy peer: the duty loop returns in ~500 ns; wedged: still running
+    /// seconds later.
+    ///
+    /// ~~Before this variant existed the idle timeout reclaimed such a connection; now it does not.~~
+    /// **SUPERSEDED by this slice's own fix.** Two mechanisms reclaim it now, and a maintainer who
+    /// believes the struck sentence will read both as guarding nothing:
+    ///  * this cycle takes an EOF-detecting `read` on the ABORT path
+    ///    ([`ClientConnection::ingress_poll`]) whenever the receive buffer has free tail, so a peer's FIN
+    ///    is observable again — with the residual named there: once the client has filled all
+    ///    [`MAX_WIRE_FRAME`] bytes there is no free tail and the read no-ops;
+    ///  * and that residual is why [`crate::liveness::StalledAbortBudget`] exists — past
+    ///    [`crate::liveness::MAX_STALLED_ABORT_CYCLES`] consecutive no-progress cycles `observe` reports
+    ///    [`None`](IngressActivity::None), `crate::session_node::SessionNode::service_cycle` feeds THAT to
+    ///    the liveness duty, no anchor refresh happens, and the deadline closes the connection.
+    ///
+    /// **Delete either mechanism and the round-2/3 BLOCKER returns.** Both are registry-guarded.
+    ///
+    /// ~~A progress timeout becomes load-bearing when a node hosts many sessions (L9).~~ **RE-SCOPED: the
+    /// hazard is LIVE AT L5.0 WITH ONE SESSION** and was partly landed here (the budget above); the
+    /// original framing sent the obligation to the wrong rung. DEBT-26 carries it. What genuinely remains
+    /// L9 is a PER-SESSION progress timeout across MANY sessions.
+    ///
+    /// What is unchanged is the trade itself, and it is still the honest side of it: the alternative is
+    /// evicting clients that are demonstrably alive, which is the defect this variant exists to fix, and
+    /// "not draining your responses" is a PROGRESS failure rather than a LIVENESS one.
+    BackPressured,
 }
 
 impl IngressActivity {
     /// The work this ingress poll did (0 or 1), for the duty loop's idle strategy: `1` when a client
     /// frame was dispatched ([`Command`](IngressActivity::Command) or
-    /// [`Keepalive`](IngressActivity::Keepalive)), `0` for [`None`](IngressActivity::None) — the same 0/1
-    /// the L3.1a `ingress_poll` returned.
+    /// [`Keepalive`](IngressActivity::Keepalive)), `0` for [`None`](IngressActivity::None) and for
+    /// [`BackPressured`](IngressActivity::BackPressured) — the same 0/1 the L3.1a `ingress_poll`
+    /// returned, and deliberately unchanged by the back-pressure signal: an ABORT consumed nothing and
+    /// mutated nothing, so counting it as work would keep the duty loop off its D13 idle strategy for
+    /// the whole of a stall and spend a core on a node that has nothing to do.
     pub fn work_count(&self) -> usize {
         matches!(self, IngressActivity::Command | IngressActivity::Keepalive) as usize
     }
@@ -203,15 +276,24 @@ impl ClientConnection {
     /// (CONNECT → auth + reply; COMMAND → validate + append + push-seq; KEEPALIVE → validate + consume).
     /// Returns the [`IngressActivity`] the duty loop threads to the liveness duty (design §5/§6): a valid
     /// KEEPALIVE ⇒ [`IngressActivity::Keepalive`]; a COMMAND / CONNECT dispatch ⇒
-    /// [`IngressActivity::Command`]; no frame (`WouldBlock` / partial), a back-pressure ABORT, or any
-    /// fail-closed close ⇒ [`IngressActivity::None`]. A malformed frame marks the connection closed
-    /// (fail-closed) and returns [`IngressActivity::None`].
+    /// [`IngressActivity::Command`]; a fully validated COMMAND left buffered by back-pressure ⇒
+    /// [`IngressActivity::BackPressured`]; no frame (`WouldBlock` / partial) or any fail-closed close ⇒
+    /// [`IngressActivity::None`]. A malformed frame marks the connection closed (fail-closed) and returns
+    /// [`IngressActivity::None`].
+    ///
+    /// A cycle that ABORTs takes its own `read()` before returning, so that refusing a frame never blinds
+    /// the node to its peer's EOF — see the comment on that branch for why the alternative is an immortal
+    /// connection rather than a merely delayed one.
     pub fn ingress_poll(&mut self, log: &mut Log, authenticator: &impl Authenticator) -> IngressActivity {
         if self.closed {
             return IngressActivity::None;
         }
-        // Pull more bytes ONLY when we do not already hold a complete (or header-invalid) frame — so the
-        // bounded receive buffer never grows past one frame beyond a drained tail (design §3/§5.5).
+        // Pull more bytes when we do not already hold a complete (or header-invalid) frame. The ABORT
+        // branch below reads too, so this is no longer the ONLY refill and the old wording — "the buffer
+        // never grows past one frame beyond a drained tail" — no longer describes the mechanism. The
+        // BOUND is unchanged and is what design §3/§5.5 actually needs: `fill_recv` reads into the free
+        // tail of a FIXED `MAX_WIRE_FRAME` buffer and returns immediately when there is none, so the
+        // buffer is capped at `MAX_WIRE_FRAME` by construction however many callers there are.
         if matches!(self.classify(), FrameStatus::NeedMore) {
             self.fill_recv();
             if self.closed {
@@ -226,7 +308,37 @@ impl ClientConnection {
                 self.closed = true;
                 IngressActivity::None
             }
-            FrameStatus::Ready { frame_len, typ } => self.dispatch(frame_len, typ, log, authenticator),
+            FrameStatus::Ready { frame_len, typ } => {
+                let activity = self.dispatch(frame_len, typ, log, authenticator);
+                if activity == IngressActivity::BackPressured {
+                    // ★ AN ACTIVITY SIGNAL IS ONLY AS GOOD AS THE SYSCALL THAT WOULD HAVE CONTRADICTED IT. ★
+                    //
+                    // We are REFUSING this frame, so we consumed nothing, and the branch above therefore
+                    // took no `read()` this cycle. Under a commit stall we also produce no response, so
+                    // `flush_send` has nothing to write and takes no `write()` either. With neither
+                    // syscall running, the peer's FIN/RST is PHYSICALLY UNOBSERVABLE — and an ABORT that
+                    // reports "the client is alive" while nothing could ever contradict it is an
+                    // unfalsifiable signal, which is how the fix for the round-1 eviction turned a
+                    // hung-up client into an immortal zombie (a duty loop that never returns, a process a
+                    // supervisor never restarts, a core burnt under `--idle spin`).
+                    //
+                    // So the refusal PAYS FOR ITSELF: it takes the read the rest of the cycle no longer
+                    // does. `fill_recv` self-bounds on the fixed `MAX_WIRE_FRAME` buffer, so this cannot
+                    // grow memory, and it is placed on the ABORT path rather than on every cycle with a
+                    // free tail so that it adds a syscall ONLY where the cycle was making no progress
+                    // anyway — no measured path gains one (the `session-tcp-rt` and `session-tcp-repl-rt`
+                    // regimes are 1-in-flight ping-pongs that never pin a frame across a cycle).
+                    //
+                    // RESIDUAL, stated because it is what makes the no-progress budget non-optional: once
+                    // the client has filled all `MAX_WIRE_FRAME` bytes (≈ 6.6 command frames), there is no
+                    // free tail, `fill_recv` returns immediately, and EOF is unobservable again.
+                    self.fill_recv();
+                    if self.closed {
+                        return IngressActivity::None;
+                    }
+                }
+                activity
+            }
         }
     }
 
@@ -428,11 +540,16 @@ impl ClientConnection {
         // BACK-PRESSURE (ABORT/redeliver, NOT close, design §3/§7): a full in-flight FIFO or a full log
         // leaves the frame buffered and last_seq unchanged, so it redelivers and applies EXACTLY ONCE
         // once the pressure clears (the client's TCP window fills, propagating back-pressure).
+        //
+        // Both ABORTs report BackPressured, never None: every validation above has passed, so we are
+        // holding a complete, well-formed, authenticated frame FROM THIS CLIENT that we are refusing for
+        // OUR OWN reasons. That is evidence of the client's liveness, and the liveness duty must not read
+        // it as silence (see IngressActivity::BackPressured).
         if self.pending.len() >= MAX_IN_FLIGHT {
-            return IngressActivity::None;
+            return IngressActivity::BackPressured;
         }
         if log.append(&command16).is_err() {
-            return IngressActivity::None; // LogFull ⇒ ABORT/redeliver
+            return IngressActivity::BackPressured; // LogFull ⇒ ABORT/redeliver
         }
 
         // Committed: record the seq for correlation (NOT logged), advance last_seq, consume the frame.

@@ -679,8 +679,10 @@ fn main() -> ExitCode {
             let swept = swept_run(&cli, &mut probe, rates, n, provenance);
             // CELL 2 ONLY: reap the leader child and RELAY its exit report. A child whose follower link
             // died mid-sweep, or whose follower never acked, exits non-zero — the product behaved
-            // correctly (D17-L4) but the cell's replication LABEL would be false, so the run is refused
-            // here rather than published. A no-op for every other geometry.
+            // correctly (D17: a dead follower never closes the client connection; from L5.0 a 2-member
+            // cluster that lost it also stops ANSWERING until a majority returns) but the cell's
+            // replication LABEL would be false, so the run is refused here rather than published. A no-op
+            // for every other geometry.
             match probe.finish_leader_child() {
                 Ok(()) => swept,
                 Err(message) => Err(message),

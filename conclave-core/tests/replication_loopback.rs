@@ -8,15 +8,29 @@
 //! phantom (100% unit coverage, zero production callers).
 //!
 //! DETERMINISTIC by construction: the convergence proofs single-thread-drive the duty CYCLES over
-//! non-blocking loopback sockets to a fixed point (`follower_durable == append_position`); the run-loop
-//! proofs pre-buffer a whole stream (+ an EOF) so `run` self-terminates on the peer EOF. NO threads, NO
-//! sleeps, NO timing assertions — so it is flake-free (zero-flaky standard). The socket-half of the D17
-//! kill-follower resilience (AC6) is written by the test-writer against this settled composition API; this
-//! file proves the compositions replicate and their production `run` loops serve + terminate.
+//! non-blocking loopback sockets to a fixed point (`follower_durable == append_position`); the FOLLOWER's
+//! run-loop proof pre-buffers a whole stream (+ an EOF) so `run` self-terminates on the peer EOF. NO
+//! sleeps, NO timing assertions — so it is flake-free (zero-flaky standard).
+//!
+//! ONE test — the LEADER's run-loop proof — runs its duty loops on their own threads, and only since
+//! L5.0. Under leader-local commit a client could pre-buffer `CONNECT + commands + EOF` and let `run`
+//! drive itself to termination single-threaded, because a command was applied in the cycle it was
+//! appended. At L5 a response waits for a MAJORITY ack while `run` returns the moment ingress reads the
+//! client's EOF, so a pre-buffered EOF would end the loop with the last responses still uncommitted. The
+//! client must hold its write half open until it HAS its responses, which makes it concurrent with `run`.
+//! Every wait there is still a bounded condition wait on a real observable — never a sleep as
+//! synchronization — so the flake-free property is preserved; see that test's own doc for the derivation.
+//!
+//! The socket-half of the D17 kill-follower resilience (AC6) is written by the test-writer against this
+//! settled composition API; this file proves the compositions replicate and their production `run` loops
+//! serve + terminate.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use conclave_core::clock::Clock;
 use conclave_core::command::{Command, State};
@@ -32,6 +46,11 @@ const CAPACITY: usize = 1 << 16;
 /// The bound on the deterministic convergence loop — a valid stream converges in a few iterations; the
 /// bound only guards a BUG from hanging the suite (a livelock is a loud failure, never a flake).
 const MAX_DRIVE_ITERS: usize = 100_000;
+/// The deadline on the ONE proof that runs its duty loops on their own threads (the `run` proof): how long
+/// the client waits for a response before declaring the leader stuck. A bound on a REAL condition (the
+/// socket), never a sleep used as synchronization — generously above any loopback round trip, so it can
+/// only fire on a leader that has genuinely stopped answering.
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(20);
 
 // ─── shared wire helpers (design §4 command record + design §1 session frames — design-pinned literals) ──
 
@@ -179,16 +198,26 @@ fn a_follower_link_streams_the_retained_log_to_a_follower_node_and_converges() {
 }
 
 /// PROVES (**L4.1a wiring**, the full `LeaderNode` composition end-to-end): a real client submits commands
-/// over a loopback socket to a `LeaderNode`, which — on ONE thread — applies + responds (leader-local
-/// commit) AND replicates to a `FollowerNode`; the client receives every post-apply response AND the
-/// follower converges to the leader's byte-identical state. This reaches the composed leader run cycle
+/// over a loopback socket to a `LeaderNode`, which — on ONE thread — applies + responds AND replicates to
+/// a `FollowerNode`; the client receives every post-apply response AND the follower converges to the
+/// leader's byte-identical state. This reaches the composed leader run cycle
 /// (`SessionNode::service_cycle` + `replicate_poll` + `ack_poll`) through real sockets.
 ///
-/// ANTI-FAKE: the client and the follower are SEPARATE endpoints; the client's responses come only from
-/// the leader's apply path and the follower's state comes only from the replicated bytes. A leader that
-/// gated commit on the follower ack would hang the client (leader-local commit is what lets both proceed);
-/// a composition that dropped the replication duties would leave the follower at the zero state. Both the
-/// client responses AND the follower state are the order-sensitive running register values.
+/// ★ UPDATED AT L5.0 — the ANTI-FAKE RATIONALE HERE WAS INVERTED BY THE RUNG (SPEC v1.21 §10). ★ It read
+/// *"a leader that gated commit on the follower ack would hang the client (leader-local commit is what
+/// lets both proceed)"*. Under quorum commit the leader DOES gate on the ack, and the client does not
+/// hang — because this follower is HONEST: it JOINs, receives, applies and acks, so its position enters
+/// the quorum bag and raises the watermark. **The responses arriving is now the proof the ack round-trip
+/// COMPLETED**, which is a strictly stronger statement than the old one, not a weaker one. The
+/// stall-when-the-ack-is-withheld half belongs to `l5_commit_gate.rs` and `l5_bend_not_break.rs`, which
+/// use a scripted follower that can withhold on cue — something a cooperating `FollowerNode` cannot be
+/// made to do.
+///
+/// ANTI-FAKE, restated: the client and the follower are SEPARATE endpoints; the client's responses come
+/// only from the leader's apply path and the follower's state comes only from the replicated bytes. A
+/// composition that dropped the replication duties would leave the follower at the zero state AND (from
+/// L5.0) stall the client's responses, so the two observables now fail together rather than independently.
+/// Both are the order-sensitive running register values, so neither can be satisfied by a stub.
 #[test]
 fn a_leader_node_serves_a_client_and_replicates_to_a_follower() {
     let token = b"l4-node-token".to_vec();
@@ -263,7 +292,8 @@ fn a_leader_node_serves_a_client_and_replicates_to_a_follower() {
         expected,
         "the follower must reach the leader's byte-identical state via the composed LeaderNode"
     );
-    // The client's responses are the post-apply register values, in order (leader-local commit).
+    // The client's responses are the post-apply register values, in order. From L5.0 their ARRIVAL is
+    // also the proof that this honest follower's ack reached the quorum bag and raised the watermark.
     let mut ref_state = State::default();
     let expected_responses: Vec<u64> = commands
         .iter()
@@ -271,7 +301,9 @@ fn a_leader_node_serves_a_client_and_replicates_to_a_follower() {
         .collect();
     assert_eq!(
         responses, expected_responses,
-        "the client must receive every post-apply response (leader-local commit — never gated on the ack)"
+        "the client must receive every post-apply response, in order. Under L5 quorum commit each one is \
+         emitted only once a majority held that frame, so this ALSO proves the honest follower's ack \
+         completed its round trip and raised the leader's watermark"
     );
 }
 
@@ -321,37 +353,47 @@ fn follower_node_run_applies_a_buffered_stream_then_self_terminates_on_eof() {
 }
 
 /// PROVES (**L4.1a wiring**, the `LeaderNode::run` production loop): the leader's run loop serves a client
-/// to EOF — applying + responding to every command (leader-local commit) — and SELF-TERMINATES when the
-/// client connection closes. The client's CONNECT + commands + a write-half EOF are pre-buffered, so `run`
-/// drives itself to termination single-threaded (no thread, no sleep, no external stop). This exercises the
-/// production loop (`run`'s stop/close/idle wiring), complementing the service-cycle convergence proof above
-/// and the follower-side `run` proof. (The follower-stream convergence through the composed node is proven
-/// deterministically by the service-cycle test above; it is NOT re-asserted here because `run` terminates on
-/// the CLIENT's EOF regardless of a follower's join timing — asserting it against `run` would be racy.)
+/// — applying + responding to every command, now through the REAL L5 majority-commit path — and
+/// SELF-TERMINATES when the client connection closes. This exercises the production loop (`run`'s
+/// stop/close/idle wiring), complementing the service-cycle convergence proof above and the follower-side
+/// `run` proof.
 ///
-/// ANTI-FAKE: the client responses are the order-sensitive post-apply register values, drained to EOF after
-/// the leader closes — a `run` that applied out of order, dropped a command, or never terminated would fail
-/// (a non-terminating `run` hangs the test — a loud failure, never a silent pass).
+/// ★ FIXTURE STRENGTHENED AT L5.0 (SPEC v1.21 §10; the operator-ratified one-commit-rule fork). ★ The OLD
+/// fixture handed the leader a follower socket whose peer never JOINed, on the reasoning that "this test
+/// drives only the CLIENT path, so the leader never joins a follower". Under leader-local commit that was
+/// true. At L5 `LeaderNode::new` configures a TWO-member cluster (`k = 2`), and a link that never JOINed
+/// contributes `follower_durable = 0` to the quorum bag, so the watermark can never rise and the client is
+/// answered nothing. The ORIGINAL assertions — the ordered post-apply values, the SESSION_EVENT open, and
+/// self-termination on the client EOF — are all kept EXACTLY, and are now reached through a real majority:
+/// the peer is a real `FollowerNode` that JOINs and ACKs, so every response the client receives is one a
+/// majority of the configured cluster held. Weakening the assertions would have been the wrong move when
+/// strengthening the fixture keeps every one of them.
+///
+/// WHY THIS TEST NOW USES THREADS, and why that does not cost determinism. Under leader-local commit the
+/// client could pre-buffer `CONNECT + commands + EOF` and let `run` drive itself to termination
+/// single-threaded, because a command was applied in the very cycle it was appended. At L5 the response
+/// waits for a follower ack, while `run` returns the moment ingress reads the client's EOF — so a
+/// pre-buffered EOF would end the loop with the last responses still uncommitted. The client must
+/// therefore hold its write half open until it HAS its responses, which makes it concurrent with `run`.
+/// There is still NO sleep used as synchronization and NO timing assertion: the client blocks on a REAL
+/// condition (its own socket) under a deadline, so a leader that never answers is a LOUD failure rather
+/// than a hang, and the follower's `run` self-terminates on the leader's EOF.
+///
+/// ANTI-FAKE: the client responses are the order-sensitive post-apply register values — a `run` that
+/// applied out of order, dropped a command, or duplicated one would fail. `commit_position()` is asserted
+/// to have reached the append frontier, which is what proves the responses came from a MAJORITY rather
+/// than from a leader that answered on its own.
 #[test]
 fn leader_node_run_serves_a_client_to_eof_and_self_terminates() {
     let token = b"run-token".to_vec();
     let commands = [set_cmd(0, 500), add_cmd(0, 5), set_cmd(1, 9), add_cmd(0, 2)];
 
     let (mut client, node_client) = loopback_pair();
-    // The follower socket is required by the composition; this test drives only the CLIENT path, so the
-    // leader never joins a follower (its client-serving + termination is independent of the follower).
-    let (_peer_follower, node_follower) = loopback_pair();
+    let (node_follower, follower_end) = loopback_pair();
 
-    client.write_all(&encode_connect(&token)).expect("send CONNECT");
-    for (i, c) in commands.iter().enumerate() {
-        client
-            .write_all(&encode_command(1, (i + 1) as u64, c))
-            .expect("send COMMAND");
-    }
-    client
-        .shutdown(Shutdown::Write)
-        .expect("EOF the client after the commands");
-
+    // A REAL follower peer: it JOINs on construction and acks each boundary it applies, so the leader's
+    // majority-commit watermark can actually advance. Its own `run` self-terminates on the leader's EOF.
+    let mut follower = FollowerNode::new(follower_end, CAPACITY).expect("the follower connects + JOINs");
     let mut leader = LeaderNode::new(
         node_client,
         node_follower,
@@ -359,25 +401,46 @@ fn leader_node_run_serves_a_client_to_eof_and_self_terminates() {
         ConstantToken::new(token.clone()),
         FixedClock,
     );
-    let stop = AtomicBool::new(false);
-    leader.run(&stop); // serves the client to EOF, then self-terminates
+
+    let leader_stop = Arc::new(AtomicBool::new(false));
+    let follower_stop = Arc::new(AtomicBool::new(false));
+    let leader_thread = {
+        let stop = Arc::clone(&leader_stop);
+        thread::spawn(move || {
+            leader.run(&stop); // returns on the CLIENT close — the property under test
+            leader
+        })
+    };
+    let follower_thread = {
+        let stop = Arc::clone(&follower_stop);
+        thread::spawn(move || follower.run(&stop))
+    };
+
+    client.write_all(&encode_connect(&token)).expect("send CONNECT");
+    for (i, c) in commands.iter().enumerate() {
+        client
+            .write_all(&encode_command(1, (i + 1) as u64, c))
+            .expect("send COMMAND");
+    }
+
+    // Read until every response has arrived, THEN EOF the write half — the leader must not be told the
+    // client is finished while commands are still awaiting a majority.
+    let drained = read_until_responses(&mut client, commands.len());
+    if drained.is_err() {
+        // Never leave a spinning duty loop behind on the failure path.
+        leader_stop.store(true, Ordering::Release);
+        follower_stop.store(true, Ordering::Release);
+    }
+    let (opened, responses) = drained.unwrap_or_else(|error| panic!("{error}"));
+    client
+        .shutdown(Shutdown::Write)
+        .expect("EOF the client after its responses have arrived");
+
+    let leader = leader_thread.join().expect("the leader duty thread must not panic");
     assert!(
         leader.is_closed(),
         "run returns when the client connection closes (EOF)"
     );
-    drop(leader); // close the leader's client end so the client reads EOF after the buffered responses
-
-    // Blocking-drain the client to EOF: every response was written before the leader closed.
-    let mut recv = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match client.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => recv.extend_from_slice(&buf[..n]),
-            Err(e) => panic!("client read error: {e}"),
-        }
-    }
-    let (opened, responses) = parse_node_frames(&recv);
     assert!(opened, "the client must have received the SESSION_EVENT open");
     let mut ref_state = State::default();
     let expected_responses: Vec<u64> = commands
@@ -386,8 +449,53 @@ fn leader_node_run_serves_a_client_to_eof_and_self_terminates() {
         .collect();
     assert_eq!(
         responses, expected_responses,
-        "LeaderNode::run must respond to every command in order (leader-local commit)"
+        "LeaderNode::run must respond to every command in order"
     );
+    assert_eq!(
+        leader.commit_position(),
+        commands.len() as u64 * COMMAND_FRAME_BYTES,
+        "★ THE L5 HALF. ★ Every one of those responses is majority-committed: the watermark reached the \
+         append frontier, which at `k = 2` is only possible once the follower acked it"
+    );
+
+    drop(leader); // close the follower link so the follower's own run self-terminates on EOF
+    follower_stop.store(true, Ordering::Release);
+    follower_thread.join().expect("the follower duty thread must not panic");
+}
+
+/// Read the client socket until `wanted` `SESSION_RESPONSE` frames have arrived, returning whether the
+/// session opened and the ordered post-apply values. A BOUNDED condition wait on a real observable (the
+/// socket), never a sleep used as synchronization: the deadline is a read timeout, so a leader that stops
+/// answering is a loud `Err` rather than a hung suite.
+fn read_until_responses(client: &mut TcpStream, wanted: usize) -> Result<(bool, Vec<u64>), String> {
+    client
+        .set_read_timeout(Some(RESPONSE_DEADLINE))
+        .expect("client read timeout");
+    let mut recv = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let (opened, responses) = parse_node_frames(&recv);
+        if responses.len() >= wanted {
+            return Ok((opened, responses));
+        }
+        match client.read(&mut buf) {
+            Ok(0) => {
+                return Err(format!(
+                    "the node closed the connection after {} of {wanted} responses",
+                    responses.len()
+                ));
+            }
+            Ok(n) => recv.extend_from_slice(&buf[..n]),
+            Err(error) => {
+                return Err(format!(
+                    "the client received only {} of {wanted} responses within {RESPONSE_DEADLINE:?} \
+                     ({error}). Under L5 a response waits for a MAJORITY ack, so a leader whose follower \
+                     never joined — or whose quorum arithmetic never advances — stops here",
+                    responses.len()
+                ));
+            }
+        }
+    }
 }
 
 /// Parse every complete `SESSION_EVENT` / `SESSION_RESPONSE` frame from a COMPLETE node→client buffer,

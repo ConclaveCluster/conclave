@@ -50,6 +50,11 @@ use serde_json::Value;
 
 #[path = "common/mod.rs"]
 mod common;
+// Included for `process_tag` alone: it is the one place the L3.C suite's "a scratch root must be unique
+// per INVOCATION, and digit-free" rule is stated and implemented, and duplicating the encoder here is how
+// the two would silently diverge.
+#[path = "common/hostfacts.rs"]
+mod hostfacts;
 
 /// The single low-anchor rate the two SWEEPING tests here pin — one rate keeps every run short.
 ///
@@ -75,8 +80,15 @@ const N: &str = "5";
 /// How long a test waits for a spawned peer to announce its bound address.
 const LISTEN_LINE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// This binary's scratch directory, scoped to the PROCESS.
+///
+/// `CARGO_TARGET_TMPDIR` is package-shared and stable across invocations, so a fixed name here is the
+/// same path in two concurrent `cargo test` invocations — and these tests write FIXED file names into it
+/// (`session-default.json`, `tcp-peer.json`, and `never-written.json`, whose whole point is that it must
+/// NOT exist). A peer process writing those out from under a running assertion is a silent wrong answer;
+/// see `common/hostfacts.rs::process_tag` for the encoding and why it is digit-free.
 fn out_dir() -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("l3c-pod2pod");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-pod2pod-{}", hostfacts::process_tag()));
     std::fs::create_dir_all(&dir).expect("out dir");
     dir
 }
@@ -203,6 +215,15 @@ fn the_session_driver_binds_loopback_by_default_and_records_the_committed_metric
 /// address IT announced, which a fallback cannot satisfy.
 #[test]
 fn the_tcp_floor_measures_against_an_external_peer_that_it_did_not_spawn() {
+    // ★ ACQUIRE THE FLOOR SERIAL LOCK **BEFORE** SPAWNING THE PEER — the ordering is load-bearing. ★
+    // `tcp-echo` is spawned with a 30 s `--accept-timeout`, which is meant to bound the MEASURED window.
+    // `common::floor_serial()` (the DEBT-3 cross-binary lock) queues for up to `ACQUIRE_TIMEOUT` = 300 s
+    // (`bench/tests/common/mod.rs`). With the spawn first, the peer's 30 s deadline also had to cover the
+    // QUEUE WAIT, so under `cargo test --all` contention the echo hit its accept deadline and exited while
+    // this test was still waiting for the lock — `floor` then failed `Connection refused (os error 61)`
+    // against a peer that had already given up. A schedule-dependent failure, not a slow box: fixed by
+    // ordering, never by raising the peer's timeout (which would only widen the window it can lose in).
+    let _serial = common::floor_serial();
     let mut echo = Command::new(env!("CARGO_BIN_EXE_tcp-echo"))
         .args(["--listen", "127.0.0.1:0", "--accept-timeout", "30"])
         .stdout(Stdio::piped())
@@ -211,7 +232,6 @@ fn the_tcp_floor_measures_against_an_external_peer_that_it_did_not_spawn() {
     let addr = announced_addr(&mut echo, "tcp-echo");
 
     let out = out_dir().join("tcp-peer.json");
-    let _serial = common::floor_serial();
     let status = Command::new(env!("CARGO_BIN_EXE_floor"))
         .args([
             "--probe",

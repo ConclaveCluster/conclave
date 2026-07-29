@@ -1,12 +1,19 @@
 //! L4.1a-AC4 + AC5 — **the §9 determinism spine's FIRST cross-node assertion** (byte-identical state) and
-//! the leader-local commit invariant (SPEC §12 rung L4, §1/§6/§9; design §D21).
+//! the apply-limit invariant (SPEC §12 rung L4, §1/§6/§9; design §D21).
 //!
 //! AC4: an in-process leader (the SOURCE) and a `replication::Follower` (fed the leader's own log bytes
 //! via a direct byte-pipe — the composition the design allows) converge to BYTE-IDENTICAL serialized
 //! state; the follower's own log replays to the same state; interleaved reconnects don't change the
 //! projection; the follower is clock-free (its type takes no clock, and the applied state is invariant to
-//! delivery timing). AC5: the leader commits (responds) at `append_position` — the client path never waits
-//! for a follower ack.
+//! delivery timing).
+//!
+//! AC5 — ★ RE-SCOPED AT L5.0 (SPEC v1.21 §10). ★ It used to read *"the leader commits at
+//! `append_position`; the client path never waits for a follower ack"*, which L5's quorum commit
+//! supersedes and `l5_commit_gate.rs` now refuses. What these tests actually drive is `Log::poll_apply`
+//! directly, and what they actually prove is that the apply LIMIT alone decides what is answered — the
+//! property that lets L5 change the limit's VALUE without touching the apply path. See
+//! `the_apply_limit_alone_decides_what_is_answered_and_streaming_never_perturbs_it` for the full
+//! old-vs-new statement, including what it does NOT cover.
 //!
 //! INTENDED RED at HEAD: `Log::committed_bytes`, the `limit` parameter, and the `replication` module do
 //! not exist.
@@ -230,7 +237,7 @@ fn follower_convergence_requires_the_actual_received_stream() {
     );
 }
 
-// ─── AC5 — leader-local commit: the client path applies at append_position, never a follower ack ──────────
+// ─── AC5 — the apply LIMIT alone decides what is answered, and streaming never perturbs it ───────────────
 
 /// Apply every committed frame of `log` with the given `limit`, collecting the post-apply response values
 /// (the 8-byte register the client would receive), and return them in order.
@@ -264,18 +271,36 @@ fn drain_values(reader: &mut FrameReader, out: &mut Vec<u64>) {
     }
 }
 
-/// PROVES (**L4.1a-AC5**, leader-local commit): the leader commits (responds to) every appended command by
-/// applying up to its OWN `append_position` — it does NOT wait for a follower ack. Responding at
-/// `append_position` yields all responses; the counterfactual of gating on a follower-durable position that
-/// has NOT advanced (limit = 0, no ack yet) yields NONE — proving the client path must (and does) apply at
-/// `append_position`, never at `follower_durable`.
+/// ★ UPDATED AT L5.0 — a RATIFIED SEMANTIC CHANGE, not an assertion bent to match new output. ★
+///
+/// Authority: **SPEC v1.21 §10 (rung L5)** and the operator-ratified fork *"`new` / `with_link` /
+/// `with_links` ALL configure `n = links + 1`; a leader with one follower IS a 2-node cluster; do NOT
+/// introduce a second commit mode."*
+///
+/// THE OLD NAME AND CLAIM, and why they had to go. This test was
+/// `the_leader_commits_at_append_position_not_at_a_follower_ack`, and it claimed to prove *"the leader
+/// responds by applying up to its OWN `append_position` — it does NOT wait for a follower ack"*. At L5
+/// that is exactly what `l5_commit_gate.rs` REFUSES, so the tree carried two green tests with directly
+/// contradictory names. It stayed green only because it drives [`Log::poll_apply`] DIRECTLY and never
+/// constructs a `LeaderNode` — green for a reason unrelated to the contract it named. A test that passes
+/// for a reason other than its own claim is worse than a failing one.
+///
+/// PROVES (what it actually and always did): the apply LIMIT alone decides what is answered. Driving the
+/// same log at `limit == append_position` answers EVERY frame; at `limit == 0` it answers NONE; and the
+/// replicate duty's read of `committed_bytes` perturbs neither. `Log::poll_apply` is therefore a pure
+/// function of `(log bytes, limit)` — which is precisely what lets L5 change the VALUE of `limit` from the
+/// append cursor to the majority-acked watermark without touching the apply path or the determinism
+/// contract (design §2.8).
+///
+/// WHAT IT DELIBERATELY DOES NOT PROVE: **which** limit the leader passes. That is the whole L5 commit
+/// gate, and its oracle is `conclave-core/tests/l5_commit_gate.rs` (a real `LeaderNode` over real sockets
+/// with a follower that withholds its ack). Nothing here can substitute for it, and this docstring says so
+/// rather than leaving the next reader to infer a coverage that does not exist.
 ///
 /// ANTI-FAKE: the response values are the order-sensitive running register state (entangled with applied
-/// state, not an echo). The all-responses-at-append_position vs no-responses-at-a-zero-ack contrast is the
-/// observable that a leader gating commit on follower acks would fail — the client would hang with zero
-/// responses. This is the L4 "commit stays LEADER-LOCAL" invariant made observable.
+/// state, not an echo), so a stub that returns the right COUNT of responses fails on the value.
 #[test]
-fn the_leader_commits_at_append_position_not_at_a_follower_ack() {
+fn the_apply_limit_alone_decides_what_is_answered_and_streaming_never_perturbs_it() {
     let cmds = workload();
     let leader_ref = Leader::driven_by(&cmds);
 
@@ -294,8 +319,8 @@ fn the_leader_commits_at_append_position_not_at_a_follower_ack() {
     assert_eq!(
         responses.len(),
         cmds.len(),
-        "the leader must respond to EVERY command by committing at append_position (leader-local) — a \
-         leader that waited for a follower ack would respond to fewer / none"
+        "at `limit == append_position` EVERY appended frame is within the limit, so every one must be \
+         applied and answered — this is the upper half of the limit's control over the apply cursor"
     );
     // Entangle: the last response is the final register value the last command produced.
     let expected_last = {
@@ -313,13 +338,17 @@ fn the_leader_commits_at_append_position_not_at_a_follower_ack() {
         "the response value must be the POST-apply register (state-entangled), not an echo"
     );
 
-    // Counterfactual: a follower-durable position that never advanced (limit = 0) commits NOTHING.
+    // The lower half: the SAME log at limit = 0 (a watermark that has not advanced — a cluster whose
+    // members have acked nothing) applies NOTHING. Together the two halves show the limit is genuinely
+    // load-bearing rather than advisory, which is what makes it a safe place for L5 to put the quorum
+    // watermark.
     let mut log2 = build();
     let none = apply_collecting_responses(&mut log2, 0);
     assert!(
         none.is_empty(),
-        "IF the leader gated commit on a follower-durable position (limit = 0, no ack), the client would \
-         get ZERO responses — proving the leader must apply at append_position, never follower_durable"
+        "at `limit == 0` NO frame lies within the limit, so none may be applied and none answered. If \
+         `poll_apply` answered anyway, the limit would not bound the apply cursor at all and the L5 commit \
+         gate would have nothing to stand on"
     );
 
     // The apply-state projection is unchanged by streaming (reading committed_bytes cannot perturb it).

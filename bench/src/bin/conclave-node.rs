@@ -121,13 +121,19 @@ fn main() -> ExitCode {
     // ── L4.1b CELL 2 (design §4): the FOLLOWER LINK COMES FIRST, and that ORDERING is the whole point.
     //
     // "I passed `--follower-peer`" is a fact about the INVOCATION, not about whether replication
-    // streamed. The failure is directional in RC8's signature: the link dies at t=0, D17-L4 CORRECTLY
-    // keeps the client served, and the cell publishes a plausible `session-tcp-repl-rt` curve that
-    // measured a plain `SessionNode` — a null shaped exactly like the hypothesis. So this child dials box
-    // B, consumes its authenticated preamble, and pumps ONLY the follower link (never client ingress)
-    // until the `REPL_JOIN` handshake is in — BEFORE it connects back to its driver. It is a BENCH-CHILD
-    // MEASUREMENT SEAM: the `LeaderNode` PRODUCT still serves a client with a dead follower (D17-L4,
-    // asserted by the behavioural suite), and nothing about leader-local commit changes.
+    // streamed. The failure is directional in RC8's signature: the link dies at t=0, D17 CORRECTLY keeps
+    // the client CONNECTION alive, and the cell publishes a plausible `session-tcp-repl-rt` curve that
+    // measured something other than the hypothesis — a null shaped exactly like it. So this child dials
+    // box B, consumes its authenticated preamble, and pumps ONLY the follower link (never client ingress)
+    // until the `REPL_JOIN` handshake is in — BEFORE it connects back to its driver.
+    //
+    // It is a BENCH-CHILD MEASUREMENT SEAM, and it constrains the INSTRUMENT, not the product: the
+    // `LeaderNode` PRODUCT never CLOSES its client for a follower's death (D17 — it bends, it does not
+    // break; asserted by the behavioural suite). What L5.0 changed is the COMMIT rule — a 2-member
+    // cluster whose follower is gone has no majority, so it keeps ACCEPTING and APPENDING its client's
+    // commands, bounded at the in-flight ceiling, and stops ANSWERING them until a majority returns.
+    // Commit is no longer leader-local, so a dead link at t=0 would now measure a STALLED leader rather
+    // than an unreplicated one: a different wrong curve, refused here for the same reason.
     let leader = match cli.follower_peer {
         Some(peer) => match dial_and_join(peer, &cli) {
             Ok(leader) => Some(leader),
@@ -336,8 +342,10 @@ fn serve_leader(stream: TcpStream, leader: JoinedFollower, cli: Cli) -> ExitCode
 
     if link_closed {
         eprintln!(
-            "conclave-node: the follower link CLOSED mid-run — the client kept being served (D17-L4, \
-             correctly), but the `{metric}` label would be false, so this cell is REFUSED"
+            "conclave-node: the follower link CLOSED mid-run — the leader kept ACCEPTING its client's \
+             commands (D17: it bends, it does not break) but stopped ANSWERING them, because a 2-member \
+             cluster that lost its follower has no majority (L5). Either way the `{metric}` label would be \
+             false, so this cell is REFUSED"
         );
         return ExitCode::FAILURE;
     }

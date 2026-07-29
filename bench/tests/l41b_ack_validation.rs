@@ -19,9 +19,13 @@
 //! # The two guards, and why both are exercised here
 //!
 //! * **`FollowerLink::ack_poll`** (`conclave-core`) — the leader's own fail-closed check, mirroring
-//!   `validate_join`'s: `term == 0`, `position <= follower_sent`, `position >= follower_durable`. It is
-//!   O(1) by construction; re-walking the log for a frame boundary on every ack would be O(frames) on
-//!   the single-writer duty cycle, which is a forbidden cost on a measured hot path.
+//!   `validate_join`'s. It carried THREE clauses when this file was written — `term == 0`,
+//!   `position <= follower_sent`, `position >= follower_durable` — each O(1) by construction, because
+//!   re-walking the log for a frame boundary on every ack would be O(frames) on the single-writer duty
+//!   cycle, a forbidden cost on a measured hot path. **L5.0 added a FOURTH** (DEBT-22): the position must
+//!   be a frame BOUNDARY, walked forward from a per-link `validated_boundary` cursor seeded at the JOIN
+//!   position — which is O(1) AMORTIZED (each frame is walked at most once per link over the run), so the
+//!   cost objection above still holds and is why the cursor exists rather than a walk from zero.
 //! * **`ReplAckProbe::poll_completions`** (the rig) — an independent clamp against the leader's own
 //!   APPEND cursor. Defence in depth over a DIFFERENT bound (sent vs appended), so a regression that
 //!   fails either one open still cannot publish.
@@ -171,10 +175,23 @@ fn run_script(script: Vec<ScriptedAck>, n: u64) -> (Validity, u64) {
 /// | `replication.rs` position + term checks removed (rig clamp live) | **green** — the rig clamp refuses | the TERM arm (term is single-sourced here), and the REWIND arm (monotonicity is one of the removed checks) |
 /// | `repl.rs` clamp removed (link checks live) | **green** — the link refuses | none — all arms pass |
 /// | **BOTH removed** | **RED** | the FORWARD-ACK, TERM and REWIND arms; the truthful-ack control stays green |
-/// | `\|\| position < self.follower_durable` alone removed | green | the REWIND arm only |
+/// | `\|\| position < self.follower_durable` alone removed | green | **NONE — see the L5.0 update below** |
 ///
-/// That is why this test asserts the COMPOSED property. The TERM and REWIND halves below are isolable and
-/// are each mutation-proven on their own.
+/// ★ THE LAST ROW CHANGED AT L5.0, AND THE OLD ENTRY WAS THE KIND OF FALSE RATIONALE RULE 1 FORBIDS. ★ It
+/// read *"the REWIND arm only"*, which was true when written and is now false. L5.0's DEBT-22 closure
+/// added the fourth `ack_poll` clause — a forward-only boundary walk from a `validated_boundary` cursor
+/// SEEDED at the JOIN position — and `validated_boundary >= follower_durable` always holds (both advance
+/// together on every accepted ack; the cursor starts at the JOIN, the frontier at 0), so the walk refuses
+/// every rewind BEFORE the monotonicity clause is reached. **MEASURED, not reasoned:** deleting
+/// `|| position < self.follower_durable` and running both suites left THIS FILE 4/4 green and
+/// `conclave-core/tests/l5_ack_contract.rs` 5/5 green; the clause was then restored. It is KEPT (rule 1b:
+/// a guard that became redundant is not one you may delete) because it is O(1), because it keeps a rewind
+/// attributable to MONOTONICITY rather than to cursor geometry, and because the subsumption is
+/// CONDITIONAL on the cursor's JOIN seeding — change that seeding and the hole re-opens.
+///
+/// That is why this test asserts the COMPOSED property. The TERM half below is isolable and
+/// mutation-proven on its own; the REWIND half is now covered by two independent mechanisms, and its
+/// registry row (`deploy/l3c/guard-registry.json`) carries the same correction.
 #[test]
 fn a_follower_acking_a_position_the_leader_never_sent_invalidates_the_rate() {
     const N: u64 = 8;

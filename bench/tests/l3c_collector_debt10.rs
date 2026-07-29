@@ -21,6 +21,11 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+// Included for `process_tag` alone — the one place this suite's "a scratch root must be unique per
+// INVOCATION, and digit-free" rule is implemented; duplicating the encoder is how two would diverge.
+#[path = "common/hostfacts.rs"]
+mod hostfacts;
+
 use conclave_bench::hostfacts::HostFacts;
 
 const NS: &str = "default";
@@ -101,7 +106,10 @@ fn cid(prefix: &str) -> String {
 
 impl Host {
     fn new(tag: &str) -> Host {
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-debt10-{tag}"));
+        // Process-scoped for the reason `common/hostfacts.rs::process_tag` states: a package-shared
+        // CARGO_TARGET_TMPDIR plus a `remove_dir_all` is a cross-INVOCATION delete race.
+        let root =
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-debt10-{}-{tag}", hostfacts::process_tag()));
         let _ = std::fs::remove_dir_all(&root);
         let host = root.join("host");
         let facts = root.join("facts");

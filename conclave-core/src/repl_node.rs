@@ -1,27 +1,57 @@
-//! The L4 leader node composition (SPEC §12 rung L4, §9; §8 D20) — the client session path + replication.
+//! The leader node composition (SPEC §12 rungs L4/L5, §9; §8 D8/D20) — the client session path,
+//! replication, and the majority-commit watermark.
 //!
-//! A [`LeaderNode`] is the L4 leader runtime: ONE thread running the client-facing [`SessionNode`] duty
+//! A [`LeaderNode`] is the leader runtime: ONE thread running the client-facing [`SessionNode`] duty
 //! cycle (ingress → append → apply → respond — byte-for-byte L3.1a/L3.1b) PLUS the follower-facing
-//! [`FollowerLink`] duties (`replicate_poll` + `ack_poll`) over one follower connection. The client PATH
-//! gains nothing (no clock/alloc/lock/copy); the duty CYCLE gains two polls (design §D20). Commit stays
-//! LEADER-LOCAL: the client's commit + response never wait for the follower ack (`follower_durable` is
-//! OBSERVED, never read on the client path — its first PRODUCT consumer is L5's quorum, though the
-//! L4.1b measurement rig and the bench leader child read it today).
+//! [`FollowerLink`] duties (`replicate_poll` + `ack_poll`) over EVERY configured follower connection. The
+//! client PATH gains nothing per command (no clock/alloc/lock/copy); the duty CYCLE gains the two polls
+//! per link and one quorum computation over `<= N` plain `u64`s.
+//!
+//! **At L5 the client's response means "held by a majority", not "applied on one process"** (D8). Each
+//! cycle recomputes the quorum estimate — the `k`-th largest of the leader's own append position and the
+//! `follower_durable` of every link that has NOT failed closed, with `k` fixed at construction from the
+//! CONFIGURED cluster size ([`crate::quorum`]) — and raises the monotone commit watermark to it. That
+//! watermark is the apply bound the client path is threaded, so `follower_durable` — observed but never
+//! consumed since L4.1a — gains its first PRODUCT consumer here. At D7's weakest setting, "held by a
+//! majority" means IN MEMORY on a majority; L6 strengthens it.
 //!
 //! ```text
 //! loop {
-//!     let work = session.service_cycle()          // client: ingress + apply + egress + liveness
-//!              + link.replicate_poll(session.log())// stream the retained log to the follower
-//!              + link.ack_poll(session.log());     // consume the follower's JOIN handshake + ACKs
+//!     commit = max(commit, quorum(append_position ∪ open links' follower_durable, k))
+//!     let work = session.service_cycle(commit)   // client: ingress + apply-to-COMMIT + egress + liveness
+//!              + Σ link.replicate_poll(log)      // stream the retained log to each follower
+//!              + Σ link.ack_poll(log);           // consume each follower's JOIN handshake + ACKs
 //!     if stop { return; }
-//!     if session.is_closed() { return; }           // the client is gone/timed out — the leader's purpose
-//!     idle.idle(work);                             // D13: back off when there is no work
+//!     if session.is_closed() { return; }         // the client is gone/timed out — the leader's purpose
+//!     idle.idle(work);                           // D13: back off when there is no work
 //! }
 //! ```
 //!
-//! A DEAD follower does NOT stall the leader (D17-L4): [`FollowerLink`] closes on EOF and the client keeps
-//! serving UNIMPAIRED (the retained log IS the retransmit buffer, so a reconnecting follower catches up
-//! from its boundary with no separate machinery). The follower runtime is [`crate::replication::FollowerNode`].
+//! # A lost majority BENDS the leader; it never BREAKS it (D17)
+//!
+//! A dead follower link fails CLOSED and is EXCLUDED from the quorum bag — a frozen in-memory ack dies
+//! with its process, so it must stop counting toward NEW commits. With fewer than `k` positions left the
+//! estimate is 0, which cannot lower a monotone watermark, so commit STALLS: commands still reach the log,
+//! apply stops, the pending-seq FIFO stops draining, ingress ABORT/redelivers at its in-flight cap, and
+//! the client's own socket back-pressures. The CLIENT session is never closed for a follower's death, and
+//! no ACCEPTED command is lost — once a majority acks again, the backlog drains to full conservation.
+//! Exclusion lowers the ESTIMATE, never the WATERMARK: a regression is COUNTED (once per distinct
+//! backtrack) and never applied.
+//!
+//! **"Once a majority acks again" is deliberately not "on rejoin".** L5.0 ships no reconnect path: a
+//! [`FollowerLink`]'s closed flag is permanent, `links` is fixed at construction, and nothing re-accepts a
+//! follower connection. Recovery here means a still-open link whose acks resume (or, in a wider cluster,
+//! a different member's) — never a dead link coming back. Re-JOIN of a closed link lands with the
+//! reconnect path at L7.
+//!
+//! **Never closed INCLUDES the idle-timeout, and that takes a mechanism, not a hope.** A stall outlasting
+//! the session timeout is routine in a container (a rolling restart, a reschedule, a drain, a spot
+//! preemption), and the ingress ABORT above is the node REFUSING a frame it is holding — so it is reported
+//! as [`crate::connection::IngressActivity::BackPressured`] and refreshes the liveness deadline exactly as
+//! a dispatched frame does. Without that the leader would evict the very client it is back-pressuring,
+//! measuring its OWN inability to commit as its CLIENT's silence.
+//!
+//! The follower runtime is [`crate::replication::FollowerNode`].
 
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,35 +60,69 @@ use std::time::Duration;
 use crate::clock::Clock;
 use crate::idle::IdleStrategy;
 use crate::log::{Log, Position};
+use crate::quorum::{quorum_position, quorum_threshold};
 use crate::replication::FollowerLink;
 use crate::session::Authenticator;
-use crate::session_node::SessionNode;
+use crate::session_node::{CommitBound, SessionNode};
 
-/// The L4 leader runtime composition root (design §D20): a client-facing [`SessionNode`] + a follower-facing
-/// [`FollowerLink`] + an idle strategy, driven on ONE thread. The client path is byte-for-byte the L3.1a/
-/// L3.1b code (composed via [`SessionNode::service_cycle`]); the added replication duties run on the same
-/// cycle, bounded by `MAX_REPL_BURST` so they cannot starve the client duties.
+/// The leader runtime composition root (design §D20 + the L5 commit core): a client-facing
+/// [`SessionNode`] + one follower-facing [`FollowerLink`] per configured follower + the majority-commit
+/// watermark + an idle strategy, driven on ONE thread. The client path is byte-for-byte the L3.1a/L3.1b
+/// code (composed via [`SessionNode::service_cycle`]); the added replication duties run on the same cycle,
+/// bounded by `MAX_REPL_BURST` so they cannot starve the client duties.
 pub struct LeaderNode<A: Authenticator, C: Clock> {
     /// The client-facing session (owns the log the leader appends to, applies, and streams).
     session: SessionNode<A, C>,
-    /// The follower-facing replication duty over one follower connection.
-    link: FollowerLink,
+    /// The follower-facing replication duties, one per configured follower connection.
+    links: Vec<FollowerLink>,
+    /// The majority threshold `k`, fixed at construction from the CONFIGURED cluster size
+    /// (`links.len() + 1`). ★ NEVER recomputed from the links currently open ★ — see [`crate::quorum`]
+    /// for the defect that would be (a majority-dead cluster silently reverting to leader-local commit).
+    quorum_threshold: usize,
+    /// The quorum bag, reused every cycle: the leader's append position plus each OPEN link's
+    /// `follower_durable`. Pre-allocated to the configured cluster size, so the per-cycle refill is
+    /// `clear` + `push` with no heap traffic (SPEC §5 forbidden-pattern 1).
+    ///
+    /// Zero heap traffic here holds by INVARIANT, not by construction of the type — `push` on a `Vec`
+    /// emits a `RawVec::grow_one` call site whatever the capacity — so it rests on three things at once:
+    /// the capacity reserved at construction, `clear()` preserving it, and `links` being fixed. **Mechanism:**
+    /// `conclave-core/tests/l5_quorum_zero_alloc.rs` counts process-wide allocations across real
+    /// `service_cycle` calls in two regimes, cold and steady; its header carries the measured mutation
+    /// table. When membership change lands at L7 and a link can be appended at runtime, that is the guard
+    /// that sees it.
+    positions: Vec<Position>,
+    /// The descending ranked scratch the quorum computation ranks into — allocated ONCE here at
+    /// `quorum_threshold` slots and zeroed per call (Aeron's `rankedPositions`,
+    /// `ConsensusModuleAgent.java:241`), never per cycle.
+    ranked: Vec<Position>,
+    /// The MONOTONE commit watermark: the frontier a majority of the configured cluster holds, and the
+    /// apply bound the client path is threaded. Only ever raised.
+    commit: Position,
+    /// The commit position at which a quorum backtrack was last OBSERVED — Aeron's
+    /// `lastQuorumBacktrackCommitPosition` guard (`ConsensusModuleAgent.java:2853-2859`), which is what
+    /// makes [`quorum_backtracks`](LeaderNode::quorum_backtracks) count DISTINCT backtracks rather than
+    /// duty cycles spent in a backtracked state.
+    last_backtrack_commit: Position,
+    /// How many DISTINCT quorum backtracks have been observed. Reported, never applied.
+    quorum_backtracks: u64,
     /// How the duty loop waits when there is no work (D13). Defaults to [`IdleStrategy::backoff`].
     idle: IdleStrategy,
 }
 
 impl<A: Authenticator, C: Clock> LeaderNode<A, C> {
-    /// Assemble a leader node over a connected `client` stream, a connected `follower` stream, an
-    /// append-only `log`, an injected `authenticator` (the D15 seam), and an injected `clock` (the L3.1b
-    /// liveness source). The client session is built exactly as a standalone [`SessionNode`] (the client
-    /// path is unchanged); the follower link is set non-blocking internally. The idle strategy defaults to
-    /// the product-default [`IdleStrategy::backoff`] (override with [`with_idle`](LeaderNode::with_idle)).
+    /// Assemble a TWO-member leader node (this leader + one follower, so `k = 2`) over a connected
+    /// `client` stream, a connected `follower` stream, an append-only `log`, an injected `authenticator`
+    /// (the D15 seam), and an injected `clock` (the L3.1b liveness source). The client session is built
+    /// exactly as a standalone [`SessionNode`] (the client path is unchanged); the follower link is set
+    /// non-blocking internally. The idle strategy defaults to the product-default
+    /// [`IdleStrategy::backoff`] (override with [`with_idle`](LeaderNode::with_idle)).
     pub fn new(client: TcpStream, follower: TcpStream, log: Log, authenticator: A, clock: C) -> LeaderNode<A, C> {
         Self::with_link(client, FollowerLink::new(follower), log, authenticator, clock)
     }
 
-    /// Assemble a leader node over an ALREADY-CONSTRUCTED [`FollowerLink`] — the same composition as
-    /// [`new`](LeaderNode::new), for a caller that had to drive the link BEFORE the client existed.
+    /// Assemble a TWO-member leader node over an ALREADY-CONSTRUCTED [`FollowerLink`] — the same
+    /// composition as [`new`](LeaderNode::new), for a caller that had to drive the link BEFORE the client
+    /// existed.
     ///
     /// The bench leader child is exactly that caller: it must dial its follower and complete the JOIN
     /// handshake *before* it connects back to its driver (the L4.1b §4 measurement rendezvous — a cell
@@ -66,9 +130,75 @@ impl<A: Authenticator, C: Clock> LeaderNode<A, C> {
     /// plain [`SessionNode`]). Validating that JOIN needs the `log`, and the client stream does not exist
     /// yet, so the link is built and joined first and handed over here.
     pub fn with_link(client: TcpStream, link: FollowerLink, log: Log, authenticator: A, clock: C) -> LeaderNode<A, C> {
+        Self::with_links(client, vec![link], log, authenticator, clock)
+    }
+
+    /// Assemble a leader node over N ALREADY-CONSTRUCTED [`FollowerLink`]s — the general composition, and
+    /// the one the CONFIGURED cluster size comes from: `configured_members == links.len() + 1`, so
+    /// `k = quorum_threshold(links.len() + 1)` is fixed HERE, once, and never revised from how many links
+    /// are open at any later moment ([`crate::quorum`] works the defect that would be).
+    ///
+    /// The ranked scratch is allocated here too (Aeron allocates `rankedPositions` once at construction,
+    /// `ConsensusModuleAgent.java:241`), so the per-cycle commit computation touches the heap never.
+    ///
+    /// # ★ THIS IS THE DOOR TO n >= 3, AND TWO OBLIGATIONS ARE OWED BEFORE IT SHIPS (L5.3) ★
+    ///
+    /// The commit ARITHMETIC is general and exercised at n=3 by
+    /// `conclave-core/tests/l5_three_node_quorum.rs`. What is not yet general is the pair of properties
+    /// that hold at n=2 only because commit and the single follower's cursor COINCIDE there — and this
+    /// constructor is where a future composer passing three links first leaves that coincidence. Both are
+    /// stated at their own sites; they are pointed at from here because this is the call that reaches them:
+    ///
+    ///  * **[`crate::replication::FollowerLink::ack_poll`]'s work-count floor.** Work must follow a change
+    ///    in COMMIT, never one link's cursor. At n=2 those are the same quantity; at n >= 3 a laggard
+    ///    ratcheting strictly below the watermark reports work on every ack while moving commit not at all.
+    ///  * **[`crate::replication::walks_to_boundary`]'s per-call ceiling.** Self-bounding at n=2 (ingress
+    ///    caps `append − commit` at `MAX_IN_FLIGHT`); at n >= 3 commit is the *fastest* majority, so a
+    ///    laggard's gap is unbounded and its next ack walks all of it. A per-cycle cap plus a catch-up
+    ///    measurement cell are owed.
+    ///
+    /// Neither is reachable from production at L5.0 — the only production root is
+    /// [`with_link`](LeaderNode::with_link), n=2, and the leader DIALS, so there is no inbound follower
+    /// port — which is why no code change is owed yet and why the panic below is the current boundary.
+    ///
+    /// # Panics
+    /// Panics if `links` is EMPTY. A leader with no followers is a configured single-member cluster and
+    /// belongs in a standalone [`SessionNode`]; composing it here would read the apply frontier BEFORE
+    /// ingress and cost every command a duty cycle (see the assertion's comment).
+    pub fn with_links(
+        client: TcpStream,
+        links: Vec<FollowerLink>,
+        log: Log,
+        authenticator: A,
+        clock: C,
+    ) -> LeaderNode<A, C> {
+        // A leader with NO links is a configured SINGLE-member cluster, and it must be composed as a
+        // standalone `SessionNode` instead — not because the arithmetic breaks (k = 1 and the quorum IS
+        // the append position, which is correct), but because of WHEN this type reads it: the commit
+        // recompute runs BEFORE `session.service_cycle`, so a zero-link leader would hand the client path
+        // the PREVIOUS cycle's append cursor and re-introduce the one-cycle apply delay that
+        // `CommitBound::OwnAppend` exists to prevent (`session_node.rs`, and the oracle in
+        // `conclave-core/tests/l5_commit_read_order.rs`). For every MULTI-member cluster the read order is
+        // immaterial — the leader's append cursor is always the maximum of the offered positions and
+        // raising a maximum cannot change the k-th largest for k >= 2 — so the ordering is only wrong in
+        // exactly this configuration. A panic rather than a silent slow path: there is no production
+        // caller, and a caller that arrives should be told, not quietly penalised.
+        assert!(
+            !links.is_empty(),
+            "LeaderNode::with_links needs at least one follower link — a configured single-member cluster \
+             is a standalone SessionNode, whose apply frontier is read AFTER ingress"
+        );
+        let configured_members = links.len() + 1;
+        let threshold = quorum_threshold(configured_members);
         LeaderNode {
             session: SessionNode::new(client, log, authenticator, clock),
-            link,
+            links,
+            quorum_threshold: threshold,
+            positions: Vec::with_capacity(configured_members),
+            ranked: vec![0; threshold],
+            commit: 0,
+            last_backtrack_commit: 0,
+            quorum_backtracks: 0,
             idle: IdleStrategy::backoff(),
         }
     }
@@ -93,7 +223,9 @@ impl<A: Authenticator, C: Clock> LeaderNode<A, C> {
 
     /// Run the composed duty cycle until `stop` is set (Acquire) OR the CLIENT connection fails closed (a
     /// protocol violation, an idle-timeout, or client EOF — the leader's purpose is serving the client). A
-    /// dead FOLLOWER does not end the loop (D17-L4): [`FollowerLink`] closes and the client keeps serving.
+    /// dead FOLLOWER does not end the loop (D17): the link closes, the leader keeps consuming its client
+    /// and appending, and — once the surviving members are fewer than `k` — commit stalls until a majority
+    /// returns. It BENDS; it does not break.
     pub fn run(&mut self, stop: &AtomicBool) {
         loop {
             let work = self.service_cycle();
@@ -107,13 +239,21 @@ impl<A: Authenticator, C: Clock> LeaderNode<A, C> {
         }
     }
 
-    /// One iteration of the composed leader duty cycle (client `service_cycle` + `replicate_poll` +
-    /// `ack_poll`), returning the work count — WITHOUT the stop/idle wait. The client path is byte-for-byte
-    /// the L3.1a/L3.1b code; the two replication polls are the only additions to the cycle.
+    /// One iteration of the composed leader duty cycle — the commit recompute, the client `service_cycle`,
+    /// and `replicate_poll`/`ack_poll` on every link — returning the work count, WITHOUT the stop/idle
+    /// wait. The client path is byte-for-byte the L3.1a/L3.1b code; the commit recompute and the
+    /// replication polls are the only additions to the cycle.
+    ///
+    /// The ORDER is the shipped L4 order — the commit watermark is refreshed, then the client is served,
+    /// then the links are polled — so the leader still streams a frame in the very cycle it appended it
+    /// and the committed `session-tcp-repl-rt` streaming geometry is untouched. The acks consumed by this
+    /// cycle's `ack_poll` are therefore honoured by the NEXT cycle's watermark; the alternative order
+    /// (links first) merely moves that one cycle from the commit leg to the streaming leg, so it buys
+    /// nothing and perturbs a committed measurement.
     pub fn service_cycle(&mut self) -> usize {
-        self.session.service_cycle()
-            + self.link.replicate_poll(self.session.log())
-            + self.link.ack_poll(self.session.log())
+        self.recompute_commit();
+        let client = self.session.service_cycle(CommitBound::Quorum(self.commit));
+        client + self.replication_cycle()
     }
 
     /// Whether the CLIENT connection has failed closed (the signal [`run`](LeaderNode::run) exits on).
@@ -121,15 +261,28 @@ impl<A: Authenticator, C: Clock> LeaderNode<A, C> {
         self.session.is_closed()
     }
 
-    /// Whether the FOLLOWER connection has failed closed (EOF / a malformed control frame / a refused
-    /// JOIN). A closed follower link does NOT impair the client path (D17-L4).
+    /// Whether the FIRST follower connection has failed closed (EOF / a malformed control frame / a
+    /// refused JOIN) — the observation handle of the two-member [`new`](LeaderNode::new) /
+    /// [`with_link`](LeaderNode::with_link) composition, whose single link this is. A closed link never
+    /// impairs the client CONNECTION (D17); with fewer than `k` members left it does stall COMMIT, which
+    /// is the point of the rung. For a wider cluster use
+    /// [`closed_follower_links`](LeaderNode::closed_follower_links).
     pub fn follower_link_closed(&self) -> bool {
-        self.link.is_closed()
+        self.links.first().is_some_and(FollowerLink::is_closed)
     }
 
-    /// One iteration of the REPLICATION duties ONLY (`replicate_poll` + `ack_poll`) — the client path is
-    /// not touched. [`run`](LeaderNode::run) never calls it (its cycle already includes both polls); it
-    /// exists for a caller that must pump replication while the client is not being served.
+    /// How many of the configured follower links have failed CLOSED — the count of members EXCLUDED from
+    /// the quorum bag. The observation the fixed-`k` proofs poll: a dead-but-not-yet-excluded link merely
+    /// FREEZES its position, which stalls commit under a dynamic-`k` implementation too, so a stall is
+    /// only a majority-safety observation once the deaths have been OBSERVED.
+    pub fn closed_follower_links(&self) -> usize {
+        self.links.iter().filter(|link| link.is_closed()).count()
+    }
+
+    /// One iteration of the REPLICATION duties ONLY (`replicate_poll` + `ack_poll` on every link) — the
+    /// client path and the commit watermark are not touched. [`run`](LeaderNode::run) never calls it (its
+    /// cycle already includes both polls); it exists for a caller that must pump replication while the
+    /// client is not being served.
     ///
     /// The bench leader child uses it at EXIT: the client closes, the duty loop returns, and the acks for
     /// the last streamed frames are still in flight. Without a bounded post-run pump the child's report
@@ -140,21 +293,75 @@ impl<A: Authenticator, C: Clock> LeaderNode<A, C> {
     /// idle strategy, and this pump's only caller drains against a cursor and a deadline instead. Returning
     /// a count nobody reads would be a contract nothing holds.
     pub fn follower_cycle(&mut self) {
-        self.link.replicate_poll(self.session.log());
-        self.link.ack_poll(self.session.log());
+        self.replication_cycle();
     }
 
-    /// The last frame-boundary [`Position`] the follower has acked — the observation handle the bench
-    /// leader child's exit report publishes. OBSERVED, never read on the client path (leader-local
-    /// commit); its first PRODUCT consumer is L5's quorum, and this accessor is one of its two readers
-    /// today (the other is the L4.1b rig's completion frontier).
+    /// The last frame-boundary [`Position`] the FIRST follower link has acked — the observation handle the
+    /// bench leader child's exit report publishes, and the two-member composition's only link. It is a
+    /// PRODUCT input from L5 on: it is one of the positions the commit watermark is the k-th largest of.
     pub fn follower_durable(&self) -> Position {
-        self.link.follower_durable()
+        self.links.first().map_or(0, FollowerLink::follower_durable)
     }
 
     /// The leader's own append cursor — every byte its client's command stream committed. The exit
     /// report's denominator: `follower_durable` means nothing without the append it is chasing.
     pub fn append_position(&self) -> Position {
-        self.session.log().append_position()
+        self.session.append_position()
+    }
+
+    /// The MONOTONE majority-commit watermark: the frontier a quorum of the CONFIGURED cluster holds, and
+    /// the bound the client path applies (and therefore responds) to. Never regresses — a lowered estimate
+    /// is counted by [`quorum_backtracks`](LeaderNode::quorum_backtracks) and discarded.
+    pub fn commit_position(&self) -> Position {
+        self.commit
+    }
+
+    /// How many DISTINCT quorum backtracks have been OBSERVED — a lowered estimate (a member excluded, or
+    /// a majority lost entirely) while the watermark held. Counted ONCE per distinct backtrack, never once
+    /// per duty cycle: a per-cycle counter would be a spin-rate meter and could not tell one exclusion
+    /// from a hundred.
+    pub fn quorum_backtracks(&self) -> u64 {
+        self.quorum_backtracks
+    }
+
+    /// Recompute the quorum estimate from plain `u64` fields and raise the monotone watermark to it —
+    /// once per duty cycle, with NO clock, NO allocation, NO lock/CAS, NO syscall and NO copy (SPEC §5).
+    ///
+    /// `k` is the CONFIGURED majority, fixed at construction. The bag is this leader's append position
+    /// plus the `follower_durable` of every link that has not failed CLOSED — an in-memory ack dies with
+    /// its process, so a dead link's frozen position must stop counting toward NEW commits (the inherent
+    /// Branch-B window — ack, then die, after commit — is D7's priced risk, not this rung's bug).
+    /// Exclusion therefore lowers the ESTIMATE; it never lowers the WATERMARK, because a lowered watermark
+    /// would UN-COMMIT a command the client has already been answered for.
+    fn recompute_commit(&mut self) {
+        let append = self.session.append_position();
+        self.positions.clear();
+        self.positions.push(append);
+        for link in &self.links {
+            if !link.is_closed() {
+                self.positions.push(link.follower_durable());
+            }
+        }
+        let estimate = quorum_position(&self.positions, self.quorum_threshold, &mut self.ranked);
+        if estimate > self.commit {
+            self.commit = estimate;
+        } else if estimate < self.commit && self.commit > self.last_backtrack_commit {
+            // Aeron's `lastQuorumBacktrackCommitPosition` guard: report the regression ONCE for this
+            // watermark, then stay quiet until the watermark has moved on (`ConsensusModuleAgent.java:2853`).
+            self.last_backtrack_commit = self.commit;
+            self.quorum_backtracks += 1;
+        }
+    }
+
+    /// Drive `replicate_poll` + `ack_poll` on every configured link, returning the total work count. A
+    /// closed link's polls are no-ops, so a dead follower costs the cycle nothing.
+    fn replication_cycle(&mut self) -> usize {
+        let log = self.session.log();
+        let mut work = 0usize;
+        for link in self.links.iter_mut() {
+            work += link.replicate_poll(log);
+            work += link.ack_poll(log);
+        }
+        work
     }
 }

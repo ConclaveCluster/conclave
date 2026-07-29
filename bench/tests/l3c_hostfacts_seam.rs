@@ -44,7 +44,7 @@ use serde_json::Value;
 #[path = "common/hostfacts.rs"]
 mod hostfacts;
 
-use hostfacts::{Host, HostFixture, gvisor, throttled, unthrottled};
+use hostfacts::{Host, HostFixture, gvisor, process_tag, throttled, unthrottled};
 
 /// The pod UID every fixture here uses. `--expect-pod-uid` takes it from the CLUSTER, never from the
 /// document being authenticated — a check whose expectation is derived from its subject cannot fail.
@@ -145,7 +145,10 @@ fn verify_labelled(
 /// `cpu.stat` could have supplied.
 #[test]
 fn the_collector_emits_the_exact_host_facts_the_gate_consumes() {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("l3c-collector-emits");
+    // `process_tag()`: CARGO_TARGET_TMPDIR is package-shared, so a fixed root is the SAME path in two
+    // concurrent `cargo test` invocations — and the `remove_dir_all` below would wipe the other's tree
+    // mid-run (see `common/hostfacts.rs::process_tag`).
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-collector-emits-{}", process_tag()));
     let _ = std::fs::remove_dir_all(&root);
     let host = root.join("host");
     let facts = root.join("facts");
@@ -295,7 +298,9 @@ fn write_json(path: &Path, value: &Value) {
 /// assertion is that the evidence is still there.
 #[test]
 fn the_collector_polls_in_process_and_latches_the_identity_it_established() {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("l3c-latch");
+    // Process-scoped for the reason `common/hostfacts.rs::process_tag` states (a package-shared
+    // CARGO_TARGET_TMPDIR plus a `remove_dir_all` is a cross-invocation delete race).
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-latch-{}", process_tag()));
     let _ = std::fs::remove_dir_all(&root);
     let host = root.join("host");
     let facts = root.join("facts");

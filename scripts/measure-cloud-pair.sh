@@ -860,7 +860,17 @@ fi
 case "$CELL" in
   tcp-floor)    if [ "$ARM" = "same-az" ]; then EXPECT_METRIC="tcp-crossnode-rt"; else EXPECT_METRIC="tcp-crossaz-rt"; fi ;;
   repl-ack)     EXPECT_METRIC="repl-ack-rt" ;;
-  session-repl) EXPECT_METRIC="session-tcp-repl-rt" ;;
+  # ★ CHANGED AT L5.0: this cell's geometry is now COMMIT-GATED, so its id changed with it. ★
+  # `conclave-node --follower-peer` composes a `LeaderNode`, which from L5.0 is a configured 2-member
+  # cluster (k = (2>>1)+1 = 2), so the client edge waits for the follower's ack. The recorded
+  # `session-tcp-repl-rt` bytes were measured under LEADER-LOCAL commit and are NOT reproducible by this
+  # runner any more (ENVELOPE §1g note 6). The id is now DERIVED from the commit rule as well as the
+  # venue (`probes::repl::CommitRule`), so re-running this arm produces `session-tcp-repl-quorum-rt` and
+  # this cross-check REFUSES anything else — which is what stops a re-record from silently overwriting a
+  # committed baseline with a different geometry under the same name (rule-8 field infidelity: the label
+  # read must identify the THING, not just the path). Deliberately NOT `session-tcp-commit-rt` — that name
+  # is reserved for L5.2's own cell against its own recomposed basis (design §4 "Forward").
+  session-repl) EXPECT_METRIC="session-tcp-repl-quorum-rt" ;;
 esac
 for j in $(seq 1 "$RUNS"); do
   if ! grep -q "\"metric\": \"$EXPECT_METRIC\"" "$OUT/run-$j.json"; then

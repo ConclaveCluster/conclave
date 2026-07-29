@@ -69,6 +69,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
+// Included for `process_tag` alone — the one place this suite's "a scratch root must be unique per
+// INVOCATION, and digit-free" rule is implemented; duplicating the encoder is how two would diverge.
+#[path = "common/hostfacts.rs"]
+mod hostfacts;
+
 use conclave_bench::hostfacts::{
     CgroupCounters, CgroupSample, Fact, HOST_FACTS_SCHEMA_VERSION, HostFacts, ProcEvidence, WindowMark,
     window_mark_path,
@@ -255,7 +260,11 @@ impl Fixture {
     fn new(tag: &str) -> Fixture {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-verify-streaming-{tag}-{n}"));
+        // `n` is a PROCESS-LOCAL counter restarting at 0 in every process, so it makes this root unique
+        // among THIS process's fixtures and nothing more; the pid supplies the per-INVOCATION uniqueness
+        // that the package-shared CARGO_TARGET_TMPDIR plus the `remove_dir_all` below actually require.
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("l3c-verify-streaming-{}-{tag}-{n}", hostfacts::process_tag()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("marks")).expect("create the marks dir");
         fs::create_dir_all(root.join("facts")).expect("create the facts dir");

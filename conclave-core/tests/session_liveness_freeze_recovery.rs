@@ -392,11 +392,13 @@ fn a_silent_preauth_squatter_across_a_node_freeze_is_still_evicted() {
 /// squatter sends 4 bytes — less than the 8-byte frame header — while the node is off-CPU. On resume the
 /// node READS those bytes (they are real ingress traffic at the socket) but can DISPATCH nothing: the
 /// frame is incomplete, so the ingress duty reports `IngressActivity::None`. A fix that re-anchors the
-/// liveness deadline whenever the connection received bytes (rather than when a client FRAME was
-/// dispatched) keeps this squatter alive forever on the single session slot — a trivially cheap DoS: one
+/// liveness deadline whenever the connection received bytes (rather than when a complete client FRAME was
+/// validated) keeps this squatter alive forever on the single session slot — a trivially cheap DoS: one
 /// byte per timeout window, never a valid frame, never authenticated. It FAILS here. The correct fix —
-/// re-anchor only on a dispatched `IngressActivity::Command`/`Keepalive` — closes it. The observable is
-/// the client's EOF.
+/// re-anchor only on a COMPLETE, VALID, AUTHENTICATED frame — closes it. (L5.0 widened that set by one:
+/// `IngressActivity::BackPressured`, a fully validated command the node is REFUSING under back-pressure,
+/// which this squatter equally cannot produce — it never gets past `classify`.) The observable is the
+/// client's EOF.
 #[test]
 fn a_partial_frame_squatter_across_a_node_freeze_is_still_evicted() {
     let (mut node, clock) = start_freezable();

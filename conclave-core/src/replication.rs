@@ -1,10 +1,11 @@
 //! The L4 replication layer — leader → one follower log streaming (SPEC §12 rung L4, §9; §8 D20/D21/D22).
 //!
-//! The FIRST inter-node replication in the project: the leader streams its RETAINED log bytes to ONE
+//! The FIRST inter-node replication in the project: the leader streams its RETAINED log bytes to a
 //! follower over a bidirectional connection, the follower records + applies them to BYTE-IDENTICAL state
 //! (the §9 determinism spine's first cross-node assertion) and acks a durable frame-boundary [`Position`],
-//! and the leader tracks follower-match. **Commit stays LEADER-LOCAL** (quorum is L5): the client-visible
-//! commit + response never wait for the follower.
+//! and the leader tracks follower-match. From **L5** those acked positions are the quorum bag
+//! [`crate::repl_node::LeaderNode`]'s majority-commit watermark is computed from, so an ack is a PRODUCT
+//! input and every field of it is validated fail-closed ([`FollowerLink::ack_poll`]).
 //!
 //! # The wire (design §D20)
 //!
@@ -63,12 +64,22 @@ pub const REPL_JOIN_FRAME_LEN: usize = REPL_CONTROL_FRAME_LEN;
 /// A full `REPL_ACK` frame length (header + `{term, position}` = 24 bytes).
 pub const REPL_ACK_FRAME_LEN: usize = REPL_CONTROL_FRAME_LEN;
 
-/// The maximum bytes the leader's [`FollowerLink::replicate_poll`] streams in ONE duty cycle — the named
-/// const that bounds replication's cycle share so it cannot starve the client duties on the shared node
-/// thread (Aeron `Sender` ratio-scheduling). The retained log IS the retransmit buffer, so a laggard just
-/// leaves the cursor behind and catch-up is the SAME path with a bigger range. Its VALUE is a
+/// The maximum bytes ONE [`FollowerLink::replicate_poll`] streams in ONE duty cycle — a **PER-LINK**
+/// bound on replication's cycle share, so no single link can monopolize the shared node thread and starve
+/// the client duties (Aeron `Sender` ratio-scheduling). The retained log IS the retransmit buffer, so a
+/// laggard just leaves the cursor behind and catch-up is the SAME path with a bigger range. Its VALUE is a
 /// gate-arbitrated default (the L4.1b `session-tcp-repl-rt` cell measures the client-tail cost of the
 /// added duty); a documented default, not a product knob.
+///
+/// **It is per-link, so the CYCLE's replication share scales with N.**
+/// [`crate::repl_node::LeaderNode`] drives every open link each cycle, so a configured cluster of `N`
+/// followers can issue up to `N x MAX_REPL_BURST` streamed bytes and `N` control-channel `read`s per
+/// cycle (`ack_poll` reads unconditionally on an open link). Read this constant as the per-link ration it
+/// is, never as a per-cycle total — the L4.1b `session-tcp-repl-rt` measurement that arbitrated its value
+/// was recorded at N=1, where the two coincide, and a wider cluster's client-tail cost is L5.2's to
+/// measure. A GLOBAL per-cycle budget is deliberately NOT imposed: it would ration a laggard behind a
+/// fast follower, and under quorum commit the laggard is precisely the member whose ack the cluster is
+/// waiting for.
 pub const MAX_REPL_BURST: usize = 64 * 1024;
 
 /// The follower's discard response ring capacity (bytes, a power of two): the follower has no client, so
@@ -223,15 +234,82 @@ pub fn validate_join(term: u64, position: u64, log: &Log) -> Result<Position, Jo
 /// the walk lands on it exactly. `position <= append_position` is the caller's precondition (checked in
 /// [`validate_join`]), so the walk terminates within the committed bytes.
 fn is_frame_boundary(log: &Log, position: Position) -> bool {
-    let bytes = log.committed_bytes();
-    let target = position as usize;
-    let mut pos = 0usize;
+    walks_to_boundary(log.committed_bytes(), 0, position)
+}
+
+/// Whether walking the self-parsing length-prefixed frames of `bytes` FORWARD from `from` lands EXACTLY
+/// on `target`. `from` must itself be a known boundary — the JOIN handshake position, or the last position
+/// this walk already accepted — which is what lets the leader validate an ack in O(1) AMORTIZED time: each
+/// frame is walked at most once per link over the run, instead of `O(frames)` from zero on every ack.
+///
+/// ★ AMORTIZED IS NOT PER-CYCLE, AND THE ORIGINAL WORDING HERE CONFLATED THEM. ★ *(Step-4.5 finding; the
+/// struck claim was "the same order of work the send duty performs" — the send duty is bounded PER CYCLE by
+/// [`MAX_REPL_BURST`] (64 KiB/link), and this walk is NOT.)* Its per-call ceiling is
+/// `follower_sent − validated_boundary`, i.e. in principle the whole retained log. Scoped honestly:
+///  * **At a configured n=2 it is SELF-BOUNDING** — commit is that one follower's `follower_durable`, and
+///    ingress caps `append − commit` at `MAX_IN_FLIGHT` frames, so the gap this walk can ever cover is
+///    ~256 frames (asserted as an EQUALITY by `conclave-core/tests/l5_bend_not_break.rs`). Sub-µs.
+///  * **At n >= 3 the bound DISAPPEARS** — commit is the *fastest* majority, so a LAGGARD's
+///    `follower_durable` is not capped by the in-flight window: its gap can grow toward the retained log
+///    while the fast follower keeps commit moving, and that laggard's next ack then walks the whole gap in
+///    ONE duty cycle, in front of the client's response. Not adversarial-only — a CFS-quota throttle stall
+///    (ENVELOPE §1d: ~50–89 ms at `cpu=0.5`) is exactly the mechanism that pauses a follower for many
+///    cycles and makes it resume with a large jump.
+///
+/// ★ "An adversary gets only ONE such walk" — **MEASURED FALSE at the Step-4.6 seat; the claim held only
+/// for the REJECTED walk.** ★ A *rejected* walk does close the link ([`FollowerLink::ack_poll`] sets
+/// `closed`, and every later poll short-circuits), so that arm is one-shot. But the **ACCEPTED** walk is
+/// REPEATABLE with no reconnect and no refusal: with an honest partner keeping commit moving, the laggard's
+/// gap re-accumulates as fast as the leader streams. Reproduced three consecutive times on one open link at
+/// a configured n=3 — gap ~**469×** the `MAX_IN_FLIGHT` window each time, `closed_follower_links = 0`
+/// throughout, slowest single duty cycle ~277 µs; and ~**1.04 ms** in one `ack_poll` for a full 8 MiB
+/// default log (~3 ns per walked frame).
+///
+/// ★ **THOSE FOUR FIGURES ARE AN UNARCHIVED IN-PROCESS OBSERVATION ON THE DEV BOX — MAGNITUDE ONLY.** ★
+/// No harness, environment or run artifact is named because none was kept and none exists under `deploy/`
+/// (D3 / SPEC §5 forbidden-pattern 8). What this row's obligation needs is the DIRECTION and the ORDER of
+/// magnitude, and both survive the weaker label; the digits parameterise nothing shipped. What is NOT
+/// merely observed is the per-cycle unboundedness itself — that is structural, and reasoned from
+/// [`MAX_REPL_BURST`] bounding the send duty while this walk has no per-cycle bound at all.
+///
+/// For scale, the one figure here that IS artifact-backed: a COMMITTED 320 ns idle cycle (ENVELOPE §1d;
+/// anchored re-measurement of the 9 `runc-cpumax` `cadence-spin` executions in
+/// `deploy/l3c/evidence/d16-floorlogs/` gives 318-338, modal 320 — an earlier draft said "~282 ns", which
+/// appears nowhere in that corpus).
+///
+/// Total work stays amortized O(1) per
+/// frame — that claim is true — but the **DISTRIBUTION is peer-chosen and there is no per-cycle bound at
+/// all.** **The per-cycle CAP (carry a partial cursor + a pending, still-unaccepted ack across cycles — the
+/// shape `ctl_len` already uses for a partial control frame, so fail-closed is preserved and an overshoot
+/// still closes the link) plus a catch-up measurement cell are owed at L5.3, where n >= 3 first ships**
+/// (PLAN, the L5.3 row).
+///
+/// FAIL-CLOSED in every direction: a `target` BELOW `from` (a frontier below the follower's own stated
+/// starting point), a partial header before the target, a length word BELOW a bare `FRAME_HEADER_LEN`
+/// (the same lower bound `decode_apply_one` applies — a shorter one would `align_up` to 8 and step the
+/// cursor into a real frame's PAYLOAD, after which payload bytes are read as a header), or a walk that
+/// steps OVER the target all return `false`. It never reads a length word it has not first bounded
+/// against `bytes.len()`, so an untrusted position cannot walk it out of the committed range.
+fn walks_to_boundary(bytes: &[u8], from: Position, target: Position) -> bool {
+    if target < from {
+        return false; // a forward-only walk can never reach a position behind its cursor
+    }
+    let target = target as usize;
+    let mut pos = from as usize;
     while pos < target {
         if pos + FRAME_HEADER_LEN > bytes.len() {
             return false; // a partial header before the target — not a boundary
         }
         let raw_len = frame::read_len(&bytes[pos..pos + FRAME_HEADER_LEN]);
-        if raw_len <= 0 {
+        // The SAME lower bound `decode_apply_one` applies (`log.rs`): a length word below a bare header
+        // is MALFORMED, not a short frame. Without it a `raw_len` in `1..=7` passes `> 0`, `align_up`s to
+        // 8, and steps the cursor INTO a real frame's PAYLOAD — after which the walk reads payload bytes
+        // as a header. That is exactly the field infidelity the claim register rejected the O(1)
+        // `read_len(region[P])` sniff for, and it would be reintroduced here by omission. Unreachable
+        // today (this walks the LEADER's own log, which only ever writes well-formed frames) — but it
+        // goes live the moment L7 points this at bytes a peer produced, and a bound that must be added
+        // later under pressure is one that will not be.
+        if raw_len < FRAME_HEADER_LEN as i32 {
             return false;
         }
         pos += align_up(raw_len as usize, FRAME_ALIGNMENT);
@@ -427,12 +505,12 @@ impl Follower {
 // ─── The leader-side follower link: replicate + ack duties over one follower connection (design §D20) ────
 
 /// The leader-side replication duty over ONE follower connection — composable into the node loop
-/// (design §D20). Holds the follower socket + two plain node-thread cursors: `follower_sent` (bytes
-/// streamed) and `follower_durable` (last acked frame-boundary — **OBSERVED, never read on the client
-/// path**; its first PRODUCT consumer is L5 quorum, though the L4.1b measurement rig and the bench
-/// leader child read it today). It reads the follower's `REPL_JOIN` handshake (validated
-/// against the log), streams `[follower_sent, min(append_position, follower_sent + MAX_REPL_BURST))` per
-/// cycle, and consumes `REPL_ACK`s. NO clock, no lock/CAS (single-writer `&mut`).
+/// (design §D20). Holds the follower socket + three plain node-thread cursors: `follower_sent` (bytes
+/// streamed), `follower_durable` (the last acked frame-boundary — a POSITION IN THE L5 QUORUM BAG), and
+/// `validated_boundary` (the O(1)-amortized ack-boundary cursor). It reads the follower's `REPL_JOIN`
+/// handshake (validated against the log), streams
+/// `[follower_sent, min(append_position, follower_sent + MAX_REPL_BURST))` per cycle, and consumes
+/// `REPL_ACK`s. NO clock, no lock/CAS (single-writer `&mut`).
 pub struct FollowerLink {
     /// The non-blocking follower connection: leader→follower carries raw log bytes, follower→leader carries
     /// control frames (JOIN then ACKs).
@@ -441,19 +519,62 @@ pub struct FollowerLink {
     /// after it, so the leader honors the follower's stated start position).
     joined: bool,
     /// Bytes streamed to the follower — a cursor into [`Log::committed_bytes`]; the retained log IS the
-    /// retransmit buffer, so this holds no extra resource for a laggard (D17-L4).
+    /// retransmit buffer, so this holds no extra resource for a laggard (D17 — a retention property, and
+    /// one L5's commit rule does not touch).
     follower_sent: Position,
-    /// The last acked frame-boundary position. OBSERVED (a getter), NEVER read on the client path — the
-    /// leader-local commit invariant. Its first PRODUCT consumer is L5's quorum; its first readers of any
-    /// kind are the L4.1b measurement rig and the bench leader child, which is why the ack that advances
-    /// it is validated fail-closed in [`FollowerLink::ack_poll`] rather than at L5 (DEBT-22, NARROWED).
+    /// The last acked frame-boundary position — a PRODUCT input from L5 on: it is one of the positions
+    /// [`crate::repl_node::LeaderNode`]'s majority-commit watermark is the k-th largest of, so the client's
+    /// response now depends on it and every ack that advances it is validated fail-closed in
+    /// [`FollowerLink::ack_poll`] (DEBT-22, CLOSED at L5.0). Its other readers are the L4.1b measurement
+    /// rig and the bench leader child's exit report.
     follower_durable: Position,
+    /// The last position VALIDATED as a frame BOUNDARY of the leader's log — seeded at the JOIN position
+    /// (already boundary-checked by [`validate_join`]) and advanced only by an ACCEPTED ack.
+    ///
+    /// ★ THE ASYMMETRY WITH `follower_durable`, WHICH THE SAME HANDSHAKE LEAVES AT 0 — AND WHAT AN
+    /// UNTRUSTED PEER CAN DO WITH IT. ★ A link that JOINs at `J > 0` states on the wire that it already
+    /// holds `J` bytes, and this cursor believes it, while `follower_durable` stays 0 until the first ACK.
+    ///
+    /// **An earlier version of this note called that "CONSERVATIVE (it can only under-commit, never
+    /// over-commit) and unreachable today". BOTH HALVES ARE MEASURABLY FALSE, and the struck claim is kept
+    /// so the false rationale stays auditable (rule 1).** Measured with the JOIN position as the only
+    /// variable: control `join_at = 0` ⇒ commit 0, the peer received 240 bytes, the client got 0
+    /// responses. Attack `join_at = 240` (the LIVE `append_position`) ⇒ **commit 240, the peer received
+    /// ZERO bytes, and 10 client commands were answered as "held by a majority"**. Cost: two 24-byte
+    /// control frames — 48 bytes — with `link_closed = false` throughout. So the seeding OVER-commits, and
+    /// it is reachable by any peer that can complete a handshake.
+    ///
+    /// "Unreachable today" was the wrong KIND of argument: it reasoned from our own [`FollowerNode`]'s
+    /// BEHAVIOUR rather than from a check — fail-open reasoning at a boundary D18 itself names
+    /// untrusted-in-future. ~~The narrower "no PRODUCTION path composes a non-zero JOIN"~~ **is the SAME
+    /// kind of argument and is struck for the same reason** — it is still a statement about what our code
+    /// happens to send.
+    ///
+    /// The defensible form is TOPOLOGICAL, a property of the deployment rather than of a peer's
+    /// behaviour: **the leader DIALS its followers and exposes NO INBOUND FOLLOWER PORT**, so reaching
+    /// [`FollowerLink::ack_poll`] at all requires occupying the configured `--follower-peer` address or
+    /// sitting on-path. That is checkable from the code, not inferred from good manners — and it names
+    /// its own expiry: **the property EVAPORATES the moment L7 adds accept-side reconnect.** Recorded as
+    /// an L7 obligation (PLAN, (v-b)) with the measured attack attached, rather than narrowed here: L7's
+    /// reconnect needs a non-zero JOIN by construction, so refusing one now would be churn against a
+    /// hazard the current topology excludes. **It becomes a BLOCKER at the first slice admitting an
+    /// untrusted inter-node peer.**
+    ///
+    /// It is the
+    /// cursor [`walks_to_boundary`] starts from, which is what makes the boundary check O(1) AMORTIZED
+    /// rather than an `O(frames)` re-walk from zero on every ack — an unjustified cost on the
+    /// single-writer duty cycle, and a peer contract with no floor (a walk from zero would accept a
+    /// frontier BELOW the position the follower itself said it already held).
+    validated_boundary: Position,
     /// Accumulates ONE inbound control frame (JOIN or ACK) across partial reads — bounded to one frame.
     ctl_buf: [u8; REPL_CONTROL_FRAME_LEN],
     /// Buffered bytes of the in-progress inbound control frame (`0..REPL_CONTROL_FRAME_LEN`).
     ctl_len: usize,
     /// Set once the follower connection failed closed (EOF, a malformed control frame, or a refused JOIN);
-    /// the node stops driving this link (and the client keeps serving UNIMPAIRED — D17-L4).
+    /// the node stops driving this link, and the client CONNECTION is never impaired by it (D17 — it bends,
+    /// it does not break). What a close DOES affect from L5.0 on is COMMIT: this link is excluded from the
+    /// quorum bag, so if fewer than `k` members remain the watermark stalls and the client's commands are
+    /// still accepted and appended but no longer ANSWERED ([`crate::repl_node::LeaderNode`]).
     closed: bool,
 }
 
@@ -476,6 +597,7 @@ impl FollowerLink {
             joined: false,
             follower_sent: 0,
             follower_durable: 0,
+            validated_boundary: 0,
             ctl_buf: [0u8; REPL_CONTROL_FRAME_LEN],
             ctl_len: 0,
             closed: false,
@@ -520,7 +642,13 @@ impl FollowerLink {
     /// `log`; on acceptance `follower_sent` is set to the stated start position (idempotence by
     /// restart-at-position) and streaming begins. Every subsequent frame is a `REPL_ACK` advancing
     /// `follower_durable` (the observed durable frontier). A malformed frame, a refused JOIN, or EOF fails
-    /// the link closed — NEVER a skip. Returns `1` if a control frame was processed, `0` otherwise.
+    /// the link closed — NEVER a skip.
+    ///
+    /// Returns `1` only for FORWARD PROGRESS — a JOIN accepted, or an ack that ADVANCED
+    /// `follower_durable`. An accepted-but-non-advancing ack (a repeat, which is what a heartbeat ack is)
+    /// returns `0`: the count feeds `idle.idle(work)`, so anything else would let a peer hold this node
+    /// off its D13 idle strategy at a rate of its own choosing. See the accepted-ack arm for the observed
+    /// acceleration that motivated it, and for why this floor suffices at n=2 and does NOT at n >= 3.
     pub fn ack_poll(&mut self, log: &Log) -> usize {
         if self.closed {
             return 0;
@@ -556,6 +684,10 @@ impl FollowerLink {
             match validate_join(term, position, log) {
                 Ok(start) => {
                     self.follower_sent = start;
+                    // The JOIN position was just boundary-validated, so it SEEDS the ack cursor: every
+                    // later ack is validated by walking FORWARD from here, and a position below it — a
+                    // frontier below the follower's own stated starting point — is refused.
+                    self.validated_boundary = start;
                     self.joined = true;
                     1
                 }
@@ -569,29 +701,96 @@ impl FollowerLink {
             match decode_repl_ack(&frame) {
                 Ok((term, position)) => {
                     // ★ VALIDATE THE ACK'S SEMANTICS, not merely its STRUCTURE. ★ `decode_repl_ack`
-                    // checks the frame's shape; these three checks are the ack's analogue of
-                    // [`validate_join`]'s, and they are load-bearing now that the frontier is CONSUMED
-                    // (the L4.1b rig completes samples on it, and the leader child gates a paid cell on
-                    // it). A FORWARD ack completes every pending sample instantly and manufactures an
-                    // impossibly fast curve — and the drift gate is ONE-SIDED (D4 fails a curve that is
-                    // too slow, never one that is too fast), so nothing downstream would refuse it.
+                    // checks the frame's shape; these four checks are the ack's analogue of
+                    // [`validate_join`]'s, and they are load-bearing because the frontier is CONSUMED:
+                    // from L5 it is a POSITION IN THE QUORUM BAG, so a forged ack does not merely
+                    // mis-report a measurement — it commits, and answers a client for, a command no
+                    // majority holds. (It also completes every pending L4.1b sample instantly and
+                    // manufactures an impossibly fast curve, which the ONE-SIDED drift gate would never
+                    // refuse: D4 fails a curve that is too slow, never one that is too fast.)
                     //
-                    //  * `term == 0` — L4 builds no term logic; a non-zero term is the L5 seam and is
+                    //  * `term == 0` — L5.0 builds no term logic; a non-zero term is the L7 seam and is
                     //    refused here exactly as [`JoinRefusal::NonZeroTerm`] refuses it at the JOIN.
                     //  * `position <= follower_sent` — the follower cannot have recorded a byte the
-                    //    leader never wrote. This is TIGHTER than `<= append_position` and it is O(1);
-                    //    re-walking the log for a frame boundary on every ack would be O(frames) on the
-                    //    single-writer duty cycle, i.e. an unjustified cost on a measured hot path.
+                    //    leader never wrote. TIGHTER than `<= append_position`, and O(1).
                     //  * `position >= follower_durable` — the durable watermark is monotonic by
                     //    definition; a rewind is either corruption or a stale duplicate, never a fact.
+                    //    ★ MEASURED at L5.0, and recorded because a false rationale is worse than no
+                    //    check: this clause is now REDUNDANT. `validated_boundary >= follower_durable`
+                    //    always (they are set together on every accepted ack, and the cursor starts at
+                    //    the JOIN position while the frontier starts at 0), so the forward-only walk below
+                    //    already refuses every rewind. Deleting this clause was tried and left BOTH
+                    //    `l41b_ack_validation.rs` and `l5_ack_contract.rs` fully green. It is KEPT anyway
+                    //    (rule 1b: a guard that became redundant is not a guard you may delete) — it is
+                    //    O(1), it keeps a rewind attributable to monotonicity rather than to geometry, and
+                    //    it survives any future change to the cursor's seeding.
+                    //  * a FRAME BOUNDARY, walked forward from `validated_boundary` (DEBT-22). Stated
+                    //    honestly: a mid-frame ack is a CONTRACT violation, not a commit-safety hazard —
+                    //    `poll_apply(limit)` applies only frames WHOLLY within the limit, so a mid-frame
+                    //    commit UNDER-commits (conservative) and can never over-commit. The check's value
+                    //    is fail-closed peer discipline plus the premise that makes majority-of-BYTE-
+                    //    positions equal majority-of-entry-indices: acks land on the one cluster-wide
+                    //    strictly-monotone boundary sequence. The opposite rationale would be a FALSE one.
                     //
-                    // Any of the three ⇒ fail-closed close, NEVER a skip (§9: a skip forks byte-identity).
+                    // Any of the four ⇒ fail-closed close, NEVER a skip (§9: a skip forks byte-identity).
+                    // The three O(1) clauses are checked BEFORE the walk so each refusal stays
+                    // attributable to one cause, and so a garbage position costs no walk at all.
                     if term != 0 || position > self.follower_sent || position < self.follower_durable {
                         self.closed = true;
                         return 0;
                     }
+                    if !walks_to_boundary(log.committed_bytes(), self.validated_boundary, position) {
+                        self.closed = true;
+                        return 0;
+                    }
+                    // ★ WORK IS FORWARD PROGRESS, NOT A FRAME HANDLED — otherwise the PEER owns this
+                    // node's duty-cycle rate. ★ A repeat ack (`position == follower_durable`) is ACCEPTED
+                    // by design: the monotonicity clause above is `<`, not `<=`, and a repeat is exactly
+                    // what a HEARTBEAT ack is — one that advances nothing, which `L5.1` ships
+                    // deliberately. But the returned count feeds `idle.idle(work)`
+                    // (`crate::repl_node::LeaderNode::replication_cycle`), so reporting `1` for it lets a
+                    // peer reset the D13 backoff ladder every cycle and hold the leader off its idle
+                    // strategy forever. OBSERVED: a JOINed peer flooding duplicate acks accelerated the
+                    // leader's cycle rate by ~3 ORDERS OF MAGNITUDE, with `link_closed=false` and nothing
+                    // malformed on the wire — enough to burn `MAX_STALLED_ABORT_CYCLES` in minutes rather
+                    // than the ~32 h its disclosure assumes, restoring the round-1 eviction on a peer's
+                    // schedule against a client that was keep-aliving throughout. (D3: an UNARCHIVED
+                    // in-process observation on the dev box, MAGNITUDE ONLY — no harness, environment or
+                    // run artifact is named because none was kept, and the argument needs only the
+                    // direction and the order of magnitude. The BEHAVIOUR has a real oracle:
+                    // `l5_bend_not_break::a_peer_flooding_non_advancing_acks_…` asserts the work count
+                    // itself and is registry-guarded.)
+                    //
+                    // So the accepted-but-non-advancing ack reports ZERO. This is the SAME rule
+                    // `crate::connection::IngressActivity::work_count` already applies to a back-pressure
+                    // ABORT — "it consumed nothing and mutated nothing, so counting it as work would keep
+                    // the duty loop off its idle strategy" — which the codebase had and had not carried
+                    // across the two duties.
+                    //
+                    // ★ AT A CONFIGURED n=2 this closes the channel PROVABLY rather than by degree: to
+                    // manufacture work a peer must ADVANCE its frontier, and at k=2 the commit watermark
+                    // IS that frontier, so advancing it is real progress that resets the stall budget
+                    // anyway. ★ **That qualification is load-bearing, and an earlier draft stated the
+                    // sentence UNQUALIFIED.** At n >= 3 it is FALSE by arithmetic: `commit` is the k-th
+                    // largest, so a LAGGARD ratcheting strictly BELOW the watermark advances its own
+                    // cursor, reports work on every ack, and moves `commit` not at all — peer-chosen work
+                    // with no progress, the same channel one level up. (Observed at the round-4 security
+                    // seat at ~20x, supply-limited rather than rate-limited, commit unchanged, both links
+                    // open — same D3 label as above.)
+                    //
+                    // THE GENERAL INVARIANT, which is what a future reader needs rather than either
+                    // figure: **work must follow a change in the quantity the budget's DENOMINATOR
+                    // depends on — COMMIT — never one link's cursor.** At n=2 the two coincide, which is
+                    // exactly why this floor suffices here and stops sufficing the moment a third member
+                    // exists. Not composable in production at L5.0 (the only production root is
+                    // `with_link`, n=2, and the leader DIALS — there is no inbound follower port), so no
+                    // code change is owed now; the n >= 3 shape (`advanced && position > commit_before`,
+                    // or DEBT-17's arrival-aware wait, which dissolves this and the backoff reclaim
+                    // asymmetry together) is owed at L5.3, where n >= 3 first ships.
+                    let advanced = position > self.follower_durable;
+                    self.validated_boundary = position;
                     self.follower_durable = position;
-                    1
+                    advanced as usize
                 }
                 Err(_) => {
                     self.closed = true; // a malformed ack fails the link closed (never a skip)
@@ -601,17 +800,20 @@ impl FollowerLink {
         }
     }
 
-    /// The last acked frame-boundary position — OBSERVED, never read on the client path (leader-local
-    /// commit). Its first PRODUCT consumer is L5's quorum; at L4 it is a measurement/observation handle,
-    /// and it IS consumed — by the L4.1b rig's completion frontier and the bench leader child's exit
-    /// gate — which is why [`FollowerLink::ack_poll`] validates the ack that advances it.
+    /// The last acked frame-boundary position — this member's contribution to the L5 quorum bag, and
+    /// therefore a PRODUCT input to the client's response (`crate::repl_node::LeaderNode`). Also read by
+    /// the L4.1b rig's completion frontier and the bench leader child's exit gate. Every ack that advances
+    /// it is validated fail-closed in [`FollowerLink::ack_poll`].
     pub fn follower_durable(&self) -> Position {
         self.follower_durable
     }
 
     /// Whether the follower's `REPL_JOIN` handshake has been received + validated, so streaming has
-    /// begun. An OBSERVATION handle: nothing on the client path reads it (a leader serves its client
-    /// with or without a joined follower — D17-L4). It exists because "I was pointed at a follower" and
+    /// begun. An OBSERVATION handle: nothing on the client path reads it — a leader ACCEPTS and APPENDS
+    /// its client's commands with or without a joined follower (D17). From L5.0 on it does not ANSWER
+    /// them until a majority holds them, and an un-joined link contributes no position to the quorum bag,
+    /// so a leader whose links have not joined yet appends without applying (design §2.3, cold boot). It
+    /// exists because "I was pointed at a follower" and
     /// "the follower joined" are two different facts, and only the second one means replication is
     /// streaming — the bench leader child gates its MEASUREMENT rendezvous on it (L4.1b §4).
     pub fn is_joined(&self) -> bool {
@@ -619,7 +821,11 @@ impl FollowerLink {
     }
 
     /// Whether the follower connection has failed closed (EOF, a malformed control frame, or a refused
-    /// JOIN). A closed link does NOT impair the client path (D17-L4): the node keeps serving its client.
+    /// JOIN). A closed link never closes the client CONNECTION (D17 — it bends, it does not break): the
+    /// node keeps consuming and appending its client's commands. From L5.0 on it is also EXCLUDED from
+    /// the quorum bag, so once fewer than `k` of the configured members remain, commit STALLS and those
+    /// accepted commands stop being ANSWERED until a majority returns
+    /// ([`crate::repl_node::LeaderNode::commit_position`]).
     pub fn is_closed(&self) -> bool {
         self.closed
     }

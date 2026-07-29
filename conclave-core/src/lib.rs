@@ -27,6 +27,15 @@
 //! code, composed with the [`replication::FollowerLink`] duties into the [`repl_node::LeaderNode`]
 //! runtime; the follower runtime is [`replication::FollowerNode`]. The follower reads NO clock.
 //!
+//! L5.0 turns the leader's client-visible commit from LEADER-LOCAL into MAJORITY-ACKED (D8): the
+//! majority-commit rule is two pure functions ([`quorum`]), the leader composition
+//! ([`repl_node::LeaderNode`]) owns N follower links plus a monotone commit watermark recomputed once per
+//! duty cycle, and that watermark — not the node's own append cursor — is the apply bound the client path
+//! is threaded ([`session_node::SessionNode::service_cycle`]). A standalone [`session_node::SessionNode`]
+//! is a configured SINGLE-member cluster, whose quorum IS its own append position, so its behavior is
+//! unchanged. `limit` bounds WHEN a frame applies, never WHAT applies or in what order, so the apply path
+//! — and byte-identical replay with it — is untouched.
+//!
 //! Pure `std` (D9): the register file is `[u64; 8]`, so no dependency exists. The two spine
 //! invariants bind here: get-out-the-way (single-writer `&mut`, zero per-op alloc, one thread for
 //! both duties) and determinism (no wall-clock/RNG/`HashMap`/float on the apply path; the retained
@@ -41,6 +50,7 @@ pub mod idle;
 pub mod liveness;
 pub mod log;
 pub mod node;
+pub mod quorum;
 pub mod repl_node;
 pub mod replication;
 pub mod session;

@@ -577,6 +577,41 @@ job. A 1.05× that is measured is worth more than a 1.00× that is assumed.
 5. **NOT measured here:** the grid brackets the floor's committed rates and does **not** push past the
    ceiling, so the **D17 at/beyond-saturation characterisation and claim 7's pipelined stream ceiling are
    ABSENT from this data.** Claim 7 remains a `hypothesis` with no number (D3).
+6. **★ `session-tcp-repl-rt`'s HARNESS CHANGED AT L5.0 — the cell is no longer re-runnable as recorded.
+   The recorded NUMBERS are untouched and remain valid. ★** D3 requires every recorded figure to name its
+   harness, and cell 2's harness stopped existing when the quorum-commit core landed. `conclave-node
+   --follower-peer` composes a `LeaderNode`, and from L5.0 that is a **configured TWO-member cluster**
+   (`k = quorum_threshold(2) = 2`): the client's response now waits for the follower's `REPL_ACK` instead
+   of being emitted at the leader's own `append_position`. Re-running the cell today therefore measures the
+   **commit-gated** client edge — which is precisely what **L5.2's `session-tcp-commit-rt`** exists to
+   measure — and not the quantity the committed curve holds.
+   * **The committed bytes are UNTOUCHED**, and that is executable rather than asserted:
+     `bench/tests/l5_committed_baselines_untouched.rs` pins a whole-file digest of every baseline and
+     re-runs every `drift-gate` invocation the `ci:` recipe names, including this one, plus a
+     doctored-candidate arm proving the gate still has teeth.
+   * **It remains valid as L5.2's D4 basis.** A D4 basis is a *historical measurement of the prior layer*,
+     and the prior layer genuinely had leader-local commit; that is exactly the thing L5.2's candidate must
+     be diffed against (with `repl-ack-rt`, per the L5 design's claim-register row 8 — the commit gate puts
+     a full replication leg inside the client round trip, so the raw `session-tcp-rt` basis would fail on
+     physics the prior layer already priced).
+   * **Cell 1 (`repl-ack-rt`) — the COMMIT BOUND does not touch it, but something else in this slice DOES,
+     and the honest statement is a RATIO, not "not affected."** Its rig is deliberately not a `LeaderNode`,
+     has no client stream and runs no `poll_apply` (`bench/src/probes/repl.rs`), so no commit bound reaches
+     it and its geometry is re-runnable unchanged — **but that ground is ORTHOGONAL to the change that
+     actually landed inside its measured window.** `FollowerLink::ack_poll` gained the DEBT-22
+     `walks_to_boundary` call, and `ReplAckProbe::poll_completions` calls `ack_poll`, so the walk sits
+     INSIDE the append→ack completion path this cell measures. **Writing the ratio (rule 1), rather than
+     asserting non-affectedness on a ground that does not cover it:** the rig acks ON-ADVANCE, so the walk
+     covers ~1 frame per ack; at the Step-4.6-measured ~3 ns/frame that is ~3 ns against this cell's
+     committed p99 of 40,927 ns ⇒ **≈7 × 10⁻⁵ (0.007%)**. The conclusion survives — but *"NOT affected"* and
+     *"affected by 0.007%"* are different facts and only the second is checkable. Same class and equally
+     sub-noise: `FollowerLink` grew 8 bytes (`validated_boundary`), i.e. the DEBT-23 struct-relayout
+     residual applied to this cell. **The drift gate is the arbiter on any future re-run** — these are
+     disclosed as sub-noise BY INSPECTION, not measured. *(Corrected at the Step-4.5 round-2 review, which
+     caught that the original clause was right for the wrong reason.)*
+   * **What this does NOT mean:** it is not a re-record obligation. A re-record is a paid, two-stage
+     N=7×M=3 event with its own provenance, never a side effect of a code change — and there is nothing to
+     re-record, because the *new* geometry gets its own metric id at L5.2 rather than overwriting this one.
 
 ## 2. The composition model (3-node leader-based replicated commit)
 
@@ -595,6 +630,40 @@ R_repl     replication majority: one cross-node RTT +  floor: **tcp-crossnode-rt
            TBM term until L4 measures the whole leg;     since a commit is one ack round trip); the DISCLOSED cross-AZ
            the leader's own fsync runs in parallel       arm **tcp-crossaz-rt** p99.9 ≈ 427–433 µs (physical inter-AZ
            with the send)                                distance; ~11× the same-AZ floor — the D7/L6 correlated-failure cost)
+W_wait     ★ ADDED AT L5.0 (Step-4.7 round 2) — the    NO FLOOR EXISTS AND NONE IS SCHEDULED. Inputs are both already
+           DUTY-CYCLE TRAVERSAL of the zero-work        measured: C = duty-cycle cost (§1d cadence: **320 ns runc vs
+           window the commit gate opens INSIDE every    3592–15236 ns gVisor**, an 11–24× runtime split) and R = the
+           client round trip, at BOTH ends. Until       R_repl leg above. Under `--idle spin` the window is crossed
+           L5.0 this term was ZERO and the model        one duty cycle at a time: **cycles ≈ R/C ≈ 109–269 (runc,
+                                                       C = 320 ns); ≈ 2–24 under gVisor, where each cycle costs 11–24×
+                                                       more — the row offers TWO values of C, so the arm must be named
+                                                       or a reader checking the ratio gets a different answer half the
+                                                       time.** Note the gVisor arm is the one where the CPU consequence
+                                                       is LARGEST despite the smaller cycle count, since each cycle is
+                                                       far more expensive. i.e.
+           was a pure sum of NETWORK floors — which     ~218–538 extra non-blocking `read`s per command at N=1 (vs ~4
+           is exactly why it had no row. It is NOT      total at L4). Under `backoff` the leader's own arrival-blind
+           the park's latency alone: `IdleStrategy`     park adds granularity of up to its 1 ms cap, IN SERIES with the
+           RESETS on reported work, and L5.0 splits     follower's. **DERIVED, NOT MEASURED — no number here is a
+           one command's work into TWO reporting        measurement (D3); it is arithmetic over two committed inputs.**
+           events either side of the window, so the     ★ THE REASON THIS TERM IS DANGEROUS TO OMIT: on the dedicated
+           ladder's 10-spin + 20-`sched_yield`          D10 box SPIN IS THE FASTEST ARM, so baselines get recorded
+           prefix is paid ONCE MORE PER COMMAND.        under it; in a container it is the MOST EXPENSIVE one (§1d:
+                                                       gVisor's cost is syscall-CONFINED at 0.79–1.05× on pure
+                                                       compute, and spin's p99 is 45–726× Backoff's under a quota).
+                                                       A gated spin-vs-spin diff is therefore not merely BLIND to the
+                                                       product regime — it is ANTI-CORRELATED with it on the axis a
+                                                       container meters. **Owed at L5.2: record CPU-per-command
+                                                       (cgroup `usage_usec`/wall — the L3.C rig already reads it) on
+                                                       the DISCLOSED product-default arm, varying the two ends
+                                                       INDEPENDENTLY ({spin,spin} gated + {backoff,backoff},
+                                                       {spin,backoff}, {backoff,spin} disclosed), since two parks in
+                                                       series with different remedies cannot be attributed by an arm
+                                                       that moves both together.** The structural remedy is one
+                                                       `poll(2)`/`epoll_wait` over {client fd} ∪ {link fds}, which
+                                                       collapses the window into ONE blocking syscall and yields the
+                                                       quota — the same remedy DEBT-17's arrival-aware wait names, so
+                                                       the two are ONE obligation and one cell answers both.
 F_dur      durability barrier before ack — D7 fork:    floor: fdatasync-page-write (Branch A only)
            Branch A = fsync-before-ack (+1 barrier,
            the follower's, in series after the RTT)
@@ -617,6 +686,13 @@ same-AZ value for a co-located quorum and the cross-AZ value for a failure-indep
 
 Committed terms only; `+ RTT_x` marks the one TBM term.
 
+> **★ THIS TABLE IS A SUM OF HARDWARE FLOORS AND IS NOT THE WHOLE STORY FROM L5.0. ★** Quorum commit adds
+> `W_wait` (§2) — the duty-cycle traversal of the zero-work window a peer's ack opens inside the client's
+> round trip, at BOTH ends. It is layer OVERHEAD rather than a floor, so it correctly does **not** appear in
+> this composed-floor sum — but under the product-default idle strategy it is a real term in the measured
+> client tail, and the arm the drift gate consumes (`--idle spin`) is structurally blind to it. **See §4 H5
+> before reading these figures as "what to expect" from a product deployment.**
+
 | percentile | composed floor — **Branch B** (replication-durable) | composed floor — **Branch A** (fsync-before-ack) | envelope ceiling (≤3× floor, gated) |
 |---|---|---|---|
 | p99 | ~11–12 µs + RTT_x | ~1.05–1.07 ms + RTT_x | 3× the composed floor |
@@ -630,6 +706,8 @@ pair (a per-connection proxy, not a NIC/pps limit) · **fdatasync 100 barriers/s
 (Branch A's per-command governor — see headline H1).
 
 ## 4. Standing headlines (surprises pre-registered, not discovered)
+
+- **H5 — ★ THE PRODUCT-DEFAULT WAIT MACHINERY IS A REAL TERM IN THE CLIENT'S ROUND TRIP FROM L5.0, IT IS UNMODELLED IN §3, AND THE ARM THE GATE CONSUMES IS STRUCTURALLY BLIND TO IT. ★** *(Added at L5.0; §5's update protocol says projection drift is raised at the rung it appears, and this is that rung.)* Quorum commit puts a peer's ack inside the client's round trip, which opens a ZERO-WORK window at BOTH ends — and the cost is not only the park's latency: `IdleStrategy` **resets on reported work**, and L5.0 splits one command's work into TWO reporting events either side of that window, so the ladder's 10-spin + 20-`sched_yield` prefix is paid **once more per command**. Under `--idle spin` the window is crossed one duty cycle at a time (`W_wait`, §2): ≈109–269 cycles at the runc coefficient ⇒ **~218–538 extra non-blocking `read`s per command**, against ~4 total at L4. **The trap that makes this a headline rather than a footnote: on the dedicated D10 box SPIN IS THE FASTEST ARM — which is why both replication baselines and L5.2's GATED arm use it — while in a container it is the MOST EXPENSIVE one** (§1d: gVisor's overhead is syscall-CONFINED at 0.79–1.05× on pure compute, and spin's p99 is 45–726× Backoff's under a quota). So the gated arm is not merely blind to the product regime, it is **ANTI-CORRELATED** with it on the axis a container meters. **`W_wait` is layer OVERHEAD, not a hardware floor, so it deliberately does NOT enter §3's composed-floor sum** — §3 stays a sum of floors, and this headline is where a §3 reader is told a product-default term exists outside it. **Owed at L5.2:** the four independent arms (`{spin,spin}` gated + `{backoff,backoff}`/`{spin,backoff}`/`{backoff,spin}` disclosed — two parks in series with different remedies cannot be attributed by an arm that moves both) and CPU-per-command from cgroup `usage_usec`, **and peak `pending` depth on the `{backoff,backoff}` arm** — the in-flight cap (`MAX_IN_FLIGHT` 256) binds at **3 of the 4** pre-registered anchors on a quota'd or sandboxed venue (time-to-cap `256/R` = 256 ms @1k · 85 ms @3k · 43 ms @6k · 26 ms @10k, against a measured 50–89 ms CFS-throttle window and 167–224 ms gVisor spin tails; §1d), so the ABORT/redeliver path is a routine container operating mode rather than an overload-only regime. Worst case is the **heterogeneous fast-leader/slow-follower pair** — the leader's own throttle largely cancels, a follower-side stall does not. Zero extra fleet: it rides the arm this list already owes. *(Added at Step-4.7 round 5. It had lived only in `deploy/l5/L5-LAYER-DESIGN.md` row 9 — a claim-register cell, which is none of the three homes CLAUDE.md names for a forward obligation, and row 8c's sibling obligations from round 2 WERE mirrored here while row 9's were not.)* **DERIVED, NOT MEASURED (D3)** — see §2's `W_wait` row for the inputs and their committed sources.
 
 - **H1 — D7 is a ms-scale-vs-µs-scale latency fork AND a throughput cliff.**
   Branch A pins the ack tail to the EBS barrier — ~1.4–1.6 ms p99.9, **~99% of

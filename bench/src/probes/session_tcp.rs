@@ -65,7 +65,10 @@ use conclave_core::session::{
 };
 
 use crate::harness::{Probe, ProbeError, samples_for_rate};
-use crate::probes::repl::{FOLLOWER_JOIN_TIMEOUT, derive_venue, parse_peer_identity_line, session_repl_metric};
+use crate::probes::repl::{
+    CELL2_CONFIGURED_MEMBERS, CommitRule, FOLLOWER_JOIN_TIMEOUT, derive_venue, parse_peer_identity_line,
+    session_repl_metric,
+};
 use crate::probes::tcp::{IDENTITY_PREAMBLE_TIMEOUT, canonical_ip, is_wildcard};
 
 /// The metric id the LOOPBACK session layer records under — the artifact `metric` and the drift baseline
@@ -423,7 +426,8 @@ impl SessionTcpProbe {
     ///
     /// This is what carries the child's refusal out to the launcher. The child exits non-zero when its
     /// follower link closed mid-sweep or its durable frontier never advanced — a run whose product
-    /// behaved CORRECTLY (D17-L4 keeps the client served with a dead follower) but whose
+    /// behaved CORRECTLY (D17: a dead follower never closes the client connection; from L5.0 a 2-member
+    /// cluster that lost it also stops ANSWERING until a majority returns) but whose
     /// `session-tcp-repl-rt` LABEL would be false. Without this the driver would happily publish that
     /// curve. A no-op for every non-cell-2 geometry (no leader child ⇒ nothing to reap here; `Drop` still
     /// retires an ordinary spawned node).
@@ -462,8 +466,10 @@ impl SessionTcpProbe {
         }
         Err(format!(
             "the cell-2 leader child exited {:?}: its follower link closed mid-sweep, or the follower \
-             never acked a byte. The product kept serving its client (D17-L4, correctly), but this cell's \
-             replication label would be FALSE — refusing to publish it. Child report:\n{report}",
+             never acked a byte. The product behaved correctly (D17: a dead follower never closes the \
+             client connection; a 2-member cluster that lost it keeps ACCEPTING commands and stops \
+             ANSWERING them until a majority returns), but this cell's replication label would be FALSE \
+             — refusing to publish it. Child report:\n{report}",
             status.code()
         ))
     }
@@ -703,7 +709,14 @@ fn read_child_venue(stdout: &mut BufReader<ChildStdout>, peer: SocketAddr) -> io
         ));
     }
     let peer_identity = parse_peer_identity_line(&line)?;
-    derive_venue(peer, &peer_identity, session_repl_metric)
+    // The SECOND axis of the cell-2 id, derived — not asserted — from the cluster the child composes:
+    // `--follower-peer` hands `LeaderNode::with_link` exactly one link, so the configured size is
+    // `CELL2_CONFIGURED_MEMBERS` and the rule follows from `(n >> 1) + 1`. Without it the venue alone
+    // names the curve, and a commit-gated re-run would wear the leader-local baseline's id (`CommitRule`).
+    let rule = CommitRule::for_configured_members(CELL2_CONFIGURED_MEMBERS);
+    derive_venue(peer, &peer_identity, |local, peer| {
+        session_repl_metric(local, peer, rule)
+    })
 }
 
 /// Set the accepted stream blocking, anti-Nagle (`TCP_NODELAY`), and a bounded read timeout so a

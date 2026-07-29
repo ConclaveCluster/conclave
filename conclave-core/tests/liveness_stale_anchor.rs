@@ -231,10 +231,13 @@ fn a_backlog_drained_after_a_node_freeze_is_not_evicted_by_a_stale_anchor() {
 ///
 /// ANTI-FAKE: it is the same rig, the same freeze span and the same clock jump as the RED test above —
 /// the ONLY difference is that no client frame is dispatched in the window since the previous clock
-/// sample. So the two tests together pin the fix's discriminator EXACTLY: "was there dispatched client
-/// traffic in this window?", not "did this session ever have traffic" (the session HAD pre-freeze
-/// traffic here and must still be evicted), and not "always re-anchor" (that never times out and fails
-/// here). Every lazy fix that passes the RED test by simply never closing a session — an unconditional
+/// sample. So the two tests together pin the fix's discriminator EXACTLY: "was there client traffic in
+/// this window?", not "did this session ever have traffic" (the session HAD pre-freeze traffic here and
+/// must still be evicted), and not "always re-anchor" (that never times out and fails here). (L5.0
+/// widened "client traffic" by one variant — `IngressActivity::BackPressured`, a fully validated command
+/// the node is REFUSING under back-pressure — which changes nothing for these two tests: neither feeds
+/// it, and a session that produced one is by construction not silent.) Every lazy fix that passes the RED
+/// test by simply never closing a session — an unconditional
 /// re-anchor on the cadence, an anchor refreshed every cycle, a removed timeout check — fails HERE. The
 /// observable is the duty's `Timeout` verdict, which is exactly what makes `SessionNode` close the
 /// connection (`session_node.rs`'s run loop); its wire-level twin asserts the client's EOF directly.

@@ -25,6 +25,10 @@ use conclave_bench::hostfacts::HostFacts;
 
 #[path = "common/mod.rs"]
 mod common;
+// Included for `process_tag` alone — the one place this suite's "a scratch root must be unique per
+// INVOCATION, and digit-free" rule is implemented; duplicating the encoder is how two would diverge.
+#[path = "common/hostfacts.rs"]
+mod hostfacts;
 
 // ─── A synthetic EKS host tree the real collector reads ────────────────────────────────────────────────
 
@@ -92,7 +96,11 @@ impl Drop for Host {
 
 impl Host {
     fn new(tag: &str) -> Host {
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-finder-{tag}"));
+        // Process-scoped: `CARGO_TARGET_TMPDIR` is package-shared and `tag` is per-process STABLE, so two
+        // concurrent `cargo test` invocations would share this root and `remove_dir_all` each other's
+        // fixtures (`common/hostfacts.rs::process_tag` carries the rule and the digit-free encoding).
+        let root =
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-finder-{}-{tag}", hostfacts::process_tag()));
         let _ = std::fs::remove_dir_all(&root);
         let host = root.join("host");
         let facts = root.join("facts");

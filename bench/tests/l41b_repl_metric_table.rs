@@ -7,13 +7,20 @@
 //! the pre-L4.0 `tcp-pod2pod-rt` collapsed-bucket hazard, and the fix is that BOTH cells' metric ids come
 //! out of the already-audited `venue_metric` derivation. This file binds the whole table:
 //!
-//! | authenticated venue      | cell 1 (`repl_ack_metric`) | cell 2 (`session_repl_metric`) |
-//! |--------------------------|----------------------------|--------------------------------|
-//! | same instance            | REFUSE (positive control)  | REFUSE                         |
-//! | diff instance, same AZ   | `repl-ack-rt`              | `session-tcp-repl-rt`          |
-//! | diff instance, diff AZ   | `repl-ack-crossaz-rt`      | REFUSE (`CrossAzUnsupported`)  |
-//! | any IMDS `LookupFailed`  | REFUSE                     | REFUSE                         |
-//! | both ends loopback       | `repl-ack-loopback-rt`     | `session-tcp-repl-loopback-rt` |
+//! | authenticated venue      | cell 1 (`repl_ack_metric`) | cell 2, leader-local commit    | cell 2, QUORUM commit |
+//! |--------------------------|----------------------------|--------------------------------|-----------------------|
+//! | same instance            | REFUSE (positive control)  | REFUSE                         | REFUSE |
+//! | diff instance, same AZ   | `repl-ack-rt`              | `session-tcp-repl-rt`          | `session-tcp-repl-quorum-rt` |
+//! | diff instance, diff AZ   | `repl-ack-crossaz-rt`      | REFUSE (`CrossAzUnsupported`)  | REFUSE (`CrossAzUnsupported`) |
+//! | any IMDS `LookupFailed`  | REFUSE                     | REFUSE                         | REFUSE |
+//! | both ends loopback       | `repl-ack-loopback-rt`     | `session-tcp-repl-loopback-rt` | `session-tcp-repl-quorum-loopback-rt` |
+//!
+//! ★ THE COMMIT-RULE COLUMN IS L5.0 (round-2 drift finding F3). ★ Cell 2's id has TWO axes, not one: the
+//! venue AND the `CommitRule` its composed cluster derives to. Every `--follower-peer` geometry this tree
+//! can compose is a 2-member cluster, so the QUORUM column is the one a real child produces and the
+//! leader-local column is the name the committed L4.1b baseline wears. Without the second axis a
+//! commit-gated re-run would record under that baseline's id, and the launcher's `EXPECT_METRIC` grep —
+//! comparing the recorded id against a constant the probe also hard-coded — would print OK.
 //!
 //! # The contract these tests IMPOSE on the implementer
 //!
@@ -25,6 +32,8 @@
 //! pub const REPL_ACK_CROSSAZ_METRIC: &str    = "repl-ack-crossaz-rt";   // NAME RESERVED (design §F4)
 //! pub const SESSION_REPL_METRIC: &str          = "session-tcp-repl-rt";
 //! pub const SESSION_REPL_LOOPBACK_METRIC: &str = "session-tcp-repl-loopback-rt";
+//! pub const SESSION_REPL_QUORUM_METRIC: &str          = "session-tcp-repl-quorum-rt";
+//! pub const SESSION_REPL_QUORUM_LOOPBACK_METRIC: &str = "session-tcp-repl-quorum-loopback-rt";
 //!
 //! /// Why a repl venue was refused. A NEW error type rather than a new `VenueRefusal` variant: the L4.0
 //! /// enum is frozen and matched exhaustively by `l4_crossnode_venue.rs`.
@@ -33,8 +42,8 @@
 //!
 //! pub fn repl_ack_metric(local: &VenueIdentity, peer: &VenueIdentity)
 //!     -> Result<&'static str, ReplVenueRefusal>;
-//! pub fn session_repl_metric(local: &VenueIdentity, peer: &VenueIdentity)
-//!     -> Result<&'static str, ReplVenueRefusal>;
+//! pub fn session_repl_metric(local: &VenueIdentity, peer: &VenueIdentity, rule: CommitRule)
+//!     -> Result<&'static str, ReplVenueRefusal>;   // `rule` added at L5.0 (finding F3)
 //! ```
 //!
 //! Both DERIVE from `venue_metric` — they map an authenticated venue onto the layer's name; they must
@@ -63,8 +72,9 @@ use std::process::Command;
 
 use conclave_bench::drift::{CurvePoint, Provenance, RunArtifact};
 use conclave_bench::probes::repl::{
-    REPL_ACK_CROSSAZ_METRIC, REPL_ACK_LOOPBACK_METRIC, REPL_ACK_METRIC, ReplVenueRefusal, SESSION_REPL_LOOPBACK_METRIC,
-    SESSION_REPL_METRIC, repl_ack_metric, session_repl_metric,
+    CELL2_CONFIGURED_MEMBERS, CommitRule, REPL_ACK_CROSSAZ_METRIC, REPL_ACK_LOOPBACK_METRIC, REPL_ACK_METRIC,
+    ReplVenueRefusal, SESSION_REPL_LOOPBACK_METRIC, SESSION_REPL_METRIC, SESSION_REPL_QUORUM_LOOPBACK_METRIC,
+    SESSION_REPL_QUORUM_METRIC, repl_ack_metric, session_repl_metric,
 };
 use conclave_bench::probes::session_tcp::SESSION_TCP_METRIC;
 use conclave_bench::probes::tcp::{
@@ -168,6 +178,13 @@ fn the_cell_one_repl_ack_metric_is_derived_from_the_authenticated_venue() {
     }
 }
 
+/// The commit rule a cell-2 child actually composes, DERIVED the way the probe derives it — never a
+/// literal. If `--follower-peer` ever stopped configuring a 2-member cluster, this helper and the probe
+/// would move together, which is the point of deriving it in both places from the same named size.
+fn quorum_rule() -> CommitRule {
+    CommitRule::for_configured_members(CELL2_CONFIGURED_MEMBERS)
+}
+
 /// PROVES (**AC5**, the cell-2 differential INCLUDING the ratified cross-AZ refusal): `session_repl_metric`
 /// derives the loopback and same-AZ client-edge names, and REFUSES a cross-AZ venue — the design's table
 /// row "diff AZ ⇒ child refuses".
@@ -175,22 +192,27 @@ fn the_cell_one_repl_ack_metric_is_derived_from_the_authenticated_venue() {
 /// ANTI-FAKE: cell 2's cross-AZ row is the one place the two cells DIVERGE (cell 1 derives a reserved
 /// name there, cell 2 refuses), so a single shared mapping used for both cells reds here. The exact
 /// refusal variant is asserted, ruling out a refusal that fired for an unrelated reason.
+///
+/// ★ THE COMMIT RULE IS THE SECOND AXIS (L5.0). ★ Every arm here derives its rule from the configured
+/// cluster size rather than naming one, so what is asserted is the id a REAL cell-2 child produces. The
+/// leader-local ids are exercised in
+/// [`the_commit_rule_decides_the_cell_two_id_so_a_quorum_rerun_cannot_wear_the_committed_name`].
 #[test]
 fn the_cell_two_session_repl_metric_is_derived_and_refuses_a_cross_az_venue() {
     assert_metric(
-        session_repl_metric(&loopback_end(), &loopback_end()),
-        SESSION_REPL_LOOPBACK_METRIC,
+        session_repl_metric(&loopback_end(), &loopback_end(), quorum_rule()),
+        SESSION_REPL_QUORUM_LOOPBACK_METRIC,
         "session_repl_metric",
         "both-ends-loopback",
     );
     assert_metric(
-        session_repl_metric(&box_a(), &box_b_same_az()),
-        SESSION_REPL_METRIC,
+        session_repl_metric(&box_a(), &box_b_same_az(), quorum_rule()),
+        SESSION_REPL_QUORUM_METRIC,
         "session_repl_metric",
         "diff-instance same-AZ",
     );
 
-    match session_repl_metric(&box_a(), &box_b_other_az()) {
+    match session_repl_metric(&box_a(), &box_b_other_az(), quorum_rule()) {
         Err(ReplVenueRefusal::CrossAzUnsupported) => {}
         Ok(metric) => panic!(
             "the client-edge cell has NO cross-AZ arm at L4.1b (design §F4: 'child refuses'), so a \
@@ -200,10 +222,83 @@ fn the_cell_two_session_repl_metric_is_derived_and_refuses_a_cross_az_venue() {
         Err(other) => panic!("the cross-AZ cell-2 refusal must be CrossAzUnsupported; got {other:?}"),
     }
 
-    match session_repl_metric(&box_a(), &box_a()) {
+    match session_repl_metric(&box_a(), &box_a(), quorum_rule()) {
         Err(ReplVenueRefusal::Venue(VenueRefusal::SameInstance)) => {}
         other => panic!("a same-instance cell-2 venue must be refused as SameInstance; got {other:?}"),
     }
+}
+
+/// PROVES (round-2 drift finding F3 — the COMMIT RULE is part of a cell-2 curve's identity): the same
+/// venue derives DIFFERENT ids under the two commit rules, and the rule a real cell-2 child composes is
+/// the QUORUM one — so a re-run of the session-repl arm can no longer produce the id the committed
+/// leader-local baseline wears.
+///
+/// # The hazard this closes, worked
+///
+/// `bench/baselines/session-tcp-repl-rt.json` was recorded at L4.1b under leader-local commit. L5.0 gates
+/// every response on a majority ack, so the SAME invocation over the SAME wire now measures a round trip
+/// with a replication leg inside it. Before this axis existed the id came from the venue alone, so the
+/// re-run wore the old name — and `scripts/measure-cloud-pair.sh`'s `EXPECT_METRIC` grep compared it
+/// against a constant the probe ALSO hard-coded, so the cross-check printed OK. A `just record-baseline`
+/// / `assemble-baseline` pass would then have overwritten the committed bytes with a different geometry
+/// under the same name, corrupting the basis L5.2's own D4 diff is recomposed from.
+/// `l5_committed_baselines_untouched.rs` pins the FILE, so it fires only AFTER that overwrite.
+///
+/// ANTI-FAKE, and this is the load-bearing part: the last assertion derives the rule from
+/// `CELL2_CONFIGURED_MEMBERS` exactly as the probe does, rather than asserting `CommitRule::Quorum`
+/// directly. A test that named the rule would pass even if the probe's derivation drifted away from the
+/// geometry — which is the field infidelity (rule 8) the whole finding is about. The leader-local arms
+/// keep a derivation for the committed baseline's name, so that id is still REACHABLE and its meaning
+/// stays written down, rather than becoming an orphan string.
+#[test]
+fn the_commit_rule_decides_the_cell_two_id_so_a_quorum_rerun_cannot_wear_the_committed_name() {
+    // Same venue, both rules — the id must differ, or the rule is not an input at all.
+    for (venue, local, peer, leader_local, quorum) in [
+        (
+            "both-ends-loopback",
+            loopback_end(),
+            loopback_end(),
+            SESSION_REPL_LOOPBACK_METRIC,
+            SESSION_REPL_QUORUM_LOOPBACK_METRIC,
+        ),
+        (
+            "diff-instance same-AZ",
+            box_a(),
+            box_b_same_az(),
+            SESSION_REPL_METRIC,
+            SESSION_REPL_QUORUM_METRIC,
+        ),
+    ] {
+        assert_metric(
+            session_repl_metric(&local, &peer, CommitRule::LeaderLocal),
+            leader_local,
+            "session_repl_metric",
+            venue,
+        );
+        assert_metric(
+            session_repl_metric(&local, &peer, CommitRule::Quorum),
+            quorum,
+            "session_repl_metric",
+            venue,
+        );
+    }
+
+    // And the rule a REAL cell-2 child composes is the quorum one — derived from the configured cluster
+    // size, never named. This is what makes the committed leader-local id unreachable by a re-run.
+    assert_eq!(
+        CommitRule::for_configured_members(CELL2_CONFIGURED_MEMBERS),
+        CommitRule::Quorum,
+        "a `--follower-peer` child hands `LeaderNode::with_link` ONE link, so it configures \
+         {CELL2_CONFIGURED_MEMBERS} members and `k = (n >> 1) + 1 = 2` — its client's response waits for \
+         a follower ack. If this ever derived LeaderLocal, a commit-gated curve would again be recorded \
+         under `{SESSION_REPL_METRIC}`, whose committed baseline measured a geometry that no longer exists"
+    );
+    assert_metric(
+        session_repl_metric(&box_a(), &box_b_same_az(), quorum_rule()),
+        SESSION_REPL_QUORUM_METRIC,
+        "session_repl_metric",
+        "the geometry a real cell-2 child composes",
+    );
 }
 
 /// PROVES (**AC5**, rule 5 four-position fail-closed): a `LookupFailed` in ANY of the four IMDS fields
@@ -240,7 +335,7 @@ fn any_failed_imds_read_refuses_both_repl_cells() {
                  hole is never a benign default); got {other:?}"
             ),
         }
-        match session_repl_metric(&local, &peer) {
+        match session_repl_metric(&local, &peer, quorum_rule()) {
             Err(ReplVenueRefusal::Venue(VenueRefusal::LookupFailed)) => {}
             other => panic!(
                 "a failed IMDS read in the {position} position must REFUSE the client-edge cell; got \
@@ -295,6 +390,8 @@ fn the_repl_metric_ids_are_distinct_from_each_other_and_from_every_committed_met
         REPL_ACK_CROSSAZ_METRIC,
         SESSION_REPL_METRIC,
         SESSION_REPL_LOOPBACK_METRIC,
+        SESSION_REPL_QUORUM_METRIC,
+        SESSION_REPL_QUORUM_LOOPBACK_METRIC,
     ];
     for (i, left) in repl.iter().enumerate() {
         for right in repl.iter().skip(i + 1) {
@@ -318,6 +415,11 @@ fn the_repl_metric_ids_are_distinct_from_each_other_and_from_every_committed_met
     assert_eq!(REPL_ACK_CROSSAZ_METRIC, "repl-ack-crossaz-rt");
     assert_eq!(SESSION_REPL_METRIC, "session-tcp-repl-rt");
     assert_eq!(SESSION_REPL_LOOPBACK_METRIC, "session-tcp-repl-loopback-rt");
+    assert_eq!(SESSION_REPL_QUORUM_METRIC, "session-tcp-repl-quorum-rt");
+    assert_eq!(
+        SESSION_REPL_QUORUM_LOOPBACK_METRIC,
+        "session-tcp-repl-quorum-loopback-rt"
+    );
 }
 
 // ─── AC5 — the MANDATORY NEGATIVE, through the REAL drift-gate binary ────────────────────────────────────

@@ -119,7 +119,7 @@ mod common;
 #[path = "common/hostfacts.rs"]
 mod hostfacts;
 
-use hostfacts::{Host, HostFixture, gvisor, unique_tag};
+use hostfacts::{Host, HostFixture, gvisor, process_tag, unique_tag};
 
 /// The scaffolding sweep every `floor` cell in this file pins (`--n SCAFFOLD_N --rates SCAFFOLD_RATE`).
 ///
@@ -1073,7 +1073,9 @@ fn l3c_verify_fails_closed_on_an_incomplete_label_missing_host_facts_or_an_unrea
 #[test]
 fn floor_writes_the_facts_l3c_verify_reaches_its_verdict_from() {
     const CELL: &str = "l3c-1-pipeline";
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("l3c-pipeline-env");
+    // Process-scoped for the reason `common/hostfacts.rs::process_tag` states (a package-shared
+    // CARGO_TARGET_TMPDIR plus a `remove_dir_all` is a cross-invocation delete race).
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-pipeline-env-{}", process_tag()));
     let _ = std::fs::remove_dir_all(&root);
     let cgroup = root.join("sys/fs/cgroup");
     let proc_dir = root.join("proc");
@@ -1096,7 +1098,7 @@ fn floor_writes_the_facts_l3c_verify_reaches_its_verdict_from() {
     // binary: if the flag were accepted-and-ignored, `write_around_stamped_marks` below finds no marks and
     // this test dies — and the gate would have had nothing to bracket its counter samples against.
     let host = HostFixture::new(&unique_tag());
-    let cell = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("l3c-pipeline.json");
+    let cell = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("l3c-pipeline-{}.json", process_tag()));
     let floor_ok = {
         let _serial = common::floor_serial();
         Command::new(env!("CARGO_BIN_EXE_floor"))

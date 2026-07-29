@@ -47,7 +47,7 @@
 //! | **BOTH fail-open** | **RED** | nothing refuses; the cell publishes an unauthenticated venue |
 //!
 //! MEASURED, not reasoned (orchestrator Step-3.5 mutation-proof): with both guards fail-open, `floor`
-//! exits 0 and prints `SUMMARY metric=session-tcp-repl-loopback-rt valid=true points=2` for a run whose
+//! exits 0 and prints `SUMMARY metric=session-tcp-repl-…-loopback-rt valid=true points=2` for a run whose
 //! venue was never authenticated — design §F4's REFUSE row silently inverted. That is the RC8 shape
 //! exactly: the failure is DIRECTIONAL, a null (no authenticatable identity) defaults to a plausible
 //! LABEL, and the wrong DECISION (this cell is publishable) propagates.

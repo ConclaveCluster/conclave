@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use conclave_bench::drift;
 use conclave_bench::harness::samples_for_rate;
 use conclave_bench::probes::repl::{
-    SESSION_REPL_LOOPBACK_METRIC, render_capacity_preamble, repl_log_capacity_for_sweep,
+    SESSION_REPL_QUORUM_LOOPBACK_METRIC, render_capacity_preamble, repl_log_capacity_for_sweep,
 };
 use conclave_bench::probes::session_tcp::{SESSION_TCP_METRIC, session_log_capacity_for_sweep};
 use conclave_bench::probes::tcp::{ImdsField, VenueIdentity, identity_preamble_line};
@@ -157,9 +157,19 @@ fn text(output: &Output) -> String {
     )
 }
 
-/// PROVES (design §F2/§F4): the SAME loopback invocation records `session-tcp-repl-loopback-rt` WITH
+/// PROVES (design §F2/§F4): the SAME loopback invocation records the DERIVED replication id WITH
 /// `--follower-peer` and the committed `session-tcp-rt` WITHOUT it — and the cell-2 run relays the
 /// leader child's `REPL …` exit report, whose `append=` equals the sweep's own command stream.
+///
+/// ★ UPDATED AT L5.0 — a RATIFIED CHANGE TO THE DERIVED ID, not an assertion bent to match new output. ★
+/// The replicating arm now derives `session-tcp-repl-quorum-loopback-rt` rather than
+/// `session-tcp-repl-loopback-rt`, because the id gained a SECOND axis: the commit rule
+/// (`probes::repl::CommitRule`, round-2 drift finding F3). A `--follower-peer` child configures a
+/// 2-member cluster, so from L5.0 its client's response waits for a majority ack — a materially
+/// different measurement from the leader-local one the committed L4.1b baseline holds, and one that must
+/// not be able to wear that baseline's name. **Every assertion in this test is kept exactly**, including
+/// the differential and the relayed-report checks; only the expected id moved, and it moved because the
+/// geometry did.
 ///
 /// ANTI-FAKE: a DIFFERENTIAL over one flag, from one box, so neither id can be hard-coded. The relayed
 /// report's `append=` is derived HERE from the public per-rate sample budget, so a constant or a
@@ -187,7 +197,7 @@ fn the_cell_two_driver_derives_its_metric_and_relays_the_leader_childs_report() 
         panic!("the cell-2 sweep must write an artifact that loads through the gate's own loader: {error:?}\n{replicated_text}")
     });
     assert_eq!(
-        artifact.metric, SESSION_REPL_LOOPBACK_METRIC,
+        artifact.metric, SESSION_REPL_QUORUM_LOOPBACK_METRIC,
         "a client edge measured WHILE the leader replicates is a DIFFERENT layer, so it must wear the \
          DERIVED replication id — never the committed `{SESSION_TCP_METRIC}` name, which the differ would \
          diff against a curve recorded with no replication at all.\n{replicated_text}"
@@ -347,9 +357,10 @@ fn a_cell_two_run_whose_follower_dies_mid_sweep_is_refused_by_the_driver() {
 
     assert!(
         !output.status.success(),
-        "a cell-2 run whose follower link died MID-SWEEP must FAIL: the product kept serving its client \
-         (D17-L4, correctly), but the `session-tcp-repl-…` label would be false, so the cell is refused. \
-         floor exited {:?}.\n{output_text}",
+        "a cell-2 run whose follower link died MID-SWEEP must FAIL: the product behaved correctly (D17 — \
+         a dead follower never closes the client connection; from L5.0 a 2-member cluster that lost it \
+         also stops ANSWERING until a majority returns), but the `session-tcp-repl-…` label would be \
+         false, so the cell is refused. floor exited {:?}.\n{output_text}",
         output.status.code()
     );
     let report = output_text

@@ -208,13 +208,16 @@ impl Log {
     /// is at `limit`, OR the next frame is only PARTIALLY within it — is a no-op WAIT ([`ApplyPoll::Idle`],
     /// design §D21).
     ///
-    /// `limit` is the apply frontier: the LEADER passes its own [`append_position`](Log::append_position)
-    /// (leader-local commit — unchanged L2 behavior, since frames tile the log to that boundary so no
-    /// frame is ever partial); the L4 FOLLOWER passes its received frontier ([`append_position`](
-    /// Log::append_position) after [`receive`](Log::receive)), so a frame whose payload has not all
-    /// arrived is a WAIT rather than a trap-applied zero-payload command (design §D21, claim 2 — the
-    /// partial-frame apply trap). At L5 the commit-position dissemination changes the VALUE of `limit`,
-    /// not the code shape.
+    /// `limit` is the apply frontier, and it is only ever a BOUND ON WHEN a frame applies — never an input
+    /// to WHAT applies or in what order, which is what keeps the applied state a pure function of the log
+    /// bytes (SPEC §1). A configured SINGLE-member node passes its own [`append_position`](
+    /// Log::append_position) (unchanged L2 behavior, since frames tile the log to that boundary so no
+    /// frame is ever partial); an **L5 LEADER passes its majority-acked commit watermark**
+    /// ([`crate::repl_node::LeaderNode::commit_position`]) — the VALUE of `limit` changed at L5, exactly as
+    /// this comment anticipated, and the code shape did not; the L4 FOLLOWER passes its received frontier
+    /// ([`append_position`](Log::append_position) after [`receive`](Log::receive)), so a frame whose
+    /// payload has not all arrived is a WAIT rather than a trap-applied zero-payload command (design §D21,
+    /// claim 2 — the partial-frame apply trap).
     pub fn poll_apply(&mut self, state: &mut State, response_writer: &mut FrameWriter, limit: Position) -> ApplyPoll {
         // Bounded frontier check: apply only within `[applied_position, limit)`. At `>= limit` there is
         // nothing to apply here (the cursor reached the frontier).
@@ -242,10 +245,11 @@ impl Log {
         }
     }
 
-    /// The writer cursor: the next free byte offset (the total bytes in the log). For a leader this is the
-    /// committed frontier the client applies to (leader-local commit); for the L4 follower this is the
-    /// received frontier (raw bytes spliced by [`receive`](Log::receive), which may land mid-frame). A
-    /// getter for the leader-local `poll_apply` limit and the replication byte range (SPEC §9).
+    /// The writer cursor: the next free byte offset (the total bytes in the log). For a node it is the
+    /// APPENDED frontier — which for a configured single-member cluster is also its apply frontier, and for
+    /// an L5 leader is the upper bound its commit watermark chases; for the L4 follower it is the RECEIVED
+    /// frontier (raw bytes spliced by [`receive`](Log::receive), which may land mid-frame). A getter for
+    /// the `poll_apply` limit and the replication byte range (SPEC §9).
     pub fn append_position(&self) -> Position {
         self.append_position
     }
@@ -320,6 +324,28 @@ impl Log {
     /// # Panics
     /// Panics if `boundary > append_position` (a rewind can only move the received frontier BACKWARD to a
     /// boundary the follower already holds) — a documented precondition, like the other cursor invariants.
+    ///
+    /// There is deliberately NO lower bound against [`applied_position`](Log::applied_position), and a
+    /// `boundary` BELOW the apply cursor is a supported, exercised case (`replication_resilience.rs`).
+    /// Work it: with `applied = A` and a rewind to `B < A`, `poll_apply(limit = B)` returns
+    /// [`Idle`](ApplyPoll::Idle) at its first check (`applied_position >= limit`), so nothing in `[B, A)`
+    /// is re-applied; the resumed stream is byte-identical (one deterministic leader log), so overwriting
+    /// `[B, A)` in place changes no byte; and once the received frontier grows back past `A` the cursor
+    /// resumes exactly where it stopped. That IS idempotence by restart-at-position, and it is what the
+    /// [`crate::replication::Follower::rejoin_at`] contract promises in words.
+    ///
+    /// ★ An L5.0 draft added `applied_position <= boundary` and it was REVERTED — because **DEBT-22's
+    /// TRIGGER CONDITION IS UNMET**, not because the tightening is wrong. ★ DEBT-22 asks for exactly that
+    /// precondition *"WHEN L5 WIRES A REAL SOCKET RECONNECT"*. L5.0 wires none: it builds quorum commit,
+    /// and `rejoin_at` still has NO production caller (only tests). Landing the obligation early bought
+    /// nothing and broke a ratified L4 oracle. The hazard it guards is REAL and is recorded here so
+    /// whoever lands it inherits the reasoning rather than re-deriving it: while `B < A` the follower's
+    /// [`applied_position`](Log::applied_position) exceeds its received frontier, which contradicts
+    /// [`crate::replication::Follower::acked_position`]'s documented *"always `<= received_position`"* and
+    /// makes `replay_serialized()` transiently disagree with `state_serialized()` — the forever-
+    /// re-auditable half of SPEC §1. Unreachable under D20 today (a real follower JOINs at its own
+    /// `acked_position`, i.e. `B == A` exactly), and a leader would refuse an ack from that window anyway
+    /// (`position <= follower_sent`). It becomes live the moment a reconnect path exists.
     pub fn rewind_received_to(&mut self, boundary: Position) {
         assert!(
             boundary <= self.append_position,

@@ -40,7 +40,10 @@ impl StreamingLeader {
         }
     }
 
-    /// Client path (leader-local): append + apply one command, recording the resulting state.
+    /// The client path of this IN-PROCESS test double: append + apply one command, recording the
+    /// resulting state. It is not a `LeaderNode` and has no commit rule of its own — the subject of these
+    /// tests is the RETAINED LOG (does a laggard cost the leader anything, does a rejoin re-stream), which
+    /// L5's quorum commit does not touch.
     fn submit(&mut self, cmd: &[u8; 16]) {
         self.log.append(cmd).expect("leader capacity");
         self.state
@@ -65,10 +68,12 @@ impl StreamingLeader {
     }
 }
 
-/// PROVES (**L4.1a-AC6 / D17-L4**, the retained log is the retransmit buffer — a laggard holds NO extra
-/// leader resource): the leader keeps committing client commands (leader-local) while a follower is GONE;
-/// every frame stays retained; the reconnecting follower catches up from its last boundary — via the SAME
-/// ordinary stream, a bigger range — to byte-identical state.
+/// PROVES (**L4.1a-AC6 / D17**, the retained log is the retransmit buffer — a laggard holds NO extra
+/// leader resource): the leader keeps APPENDING client commands while a follower is GONE; every frame
+/// stays retained; the reconnecting follower catches up from its last boundary — via the SAME ordinary
+/// stream, a bigger range — to byte-identical state. The subject is RETENTION, not the commit rule: this
+/// rig is an in-process double with no quorum, so L5's change to WHEN a frame is answered leaves every
+/// assertion here untouched (whether the leader may ANSWER during the outage is `l5_bend_not_break.rs`).
 ///
 /// ANTI-FAKE: the follower is fed a PREFIX, then "dies" (stops being fed) while the leader appends MANY
 /// more commands, then reconnects at its own boundary and is fed the retained tail. If the leader had
@@ -94,7 +99,9 @@ fn a_reconnecting_follower_catches_up_from_the_retained_log_to_byte_identical_st
         "the follower holds the first 5 frames"
     );
 
-    // Phase 2: the follower is GONE. The leader keeps serving its client (leader-local commit) — 20 more.
+    // Phase 2: the follower is GONE. The leader keeps ACCEPTING and APPENDING its client's commands — 20
+    // more. (In the product a lost majority would stop it ANSWERING them; this double has no quorum, and
+    // retention is what is under test here either way.)
     for i in 0..20u64 {
         leader.submit(&set_cmd((i % 8) as u8, 0x100 + i));
     }

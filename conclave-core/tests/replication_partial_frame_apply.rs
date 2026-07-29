@@ -36,7 +36,9 @@ fn drain(reader: &mut FrameReader) {
 
 /// PROVES (**L4.1a-AC2**): `poll_apply(state, writer, limit)` applies ONLY frames in `[applied, limit)` —
 /// a `limit` strictly below `append_position` withholds the tail, and `limit == append_position` matches
-/// today's unbounded behavior (the leader's leader-local commit, unchanged).
+/// the L2 unbounded behavior. The subject is the LIMIT's control over the apply cursor, never which limit
+/// a leader passes; L5.0 changed the latter (to the majority-acked watermark, `l5_commit_gate.rs`) and
+/// nothing here.
 ///
 /// ANTI-FAKE: three DIFFERENT `limit` values are driven against the SAME log of three appended frames, and
 /// each must apply a DIFFERENT prefix — a `poll_apply` that ignored `limit` (the L2 code, whose frontier is
@@ -88,8 +90,8 @@ fn poll_apply_applies_only_frames_strictly_below_the_limit() {
     assert_eq!(
         apply_to(3 * COMMAND_FRAME_BYTES),
         leader.final_state(),
-        "limit = append_position must match today's UNBOUNDED behavior (reg[0]=112) — the leader passes \
-         `append_position` (leader-local commit, unchanged)"
+        "limit = append_position must match the L2 UNBOUNDED behavior (reg[0]=112): with every frame \
+         inside the limit, the bounded apply and the unbounded one agree"
     );
 }
 
