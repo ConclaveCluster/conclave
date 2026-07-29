@@ -23,8 +23,70 @@ exclusion mechanism was working perfectly the whole time:
 
 ```
 --exclude=./target --exclude=./.git --exclude=./deploy/l3c/results --exclude=./deploy/l3c/smoke-results
-    →  8.5 MiB   (from 7.6 GiB — ~900x)
+    du -sk  →  8.47 MiB      ← allocated blocks: WHAT THE VOLUME HOLDS (use this for a disk check)
+    tar|wc  →  9.26 MiB      ← stream bytes: 512 B header + padding × 902 files (use this for transfer)
+    ~840x reduction, stated tar-to-tar (7.56 GiB → 9.26 MiB) — the ONLY apples-to-apples pair measured
 ```
+
+**★ AND THE FIRST VERSION OF THIS BLOCK SAID "8.5 MiB … ~900x", WHICH WAS A RATIO BETWEEN TWO DIFFERENT
+INSTRUMENTS. ★** A reviewing seat filed it as NON-REPRODUCING (it measured 9.2 MiB by `tar` against my 8.5 by
+`du`) and was right to; reconciled on one tree, **both numbers are correct and they measure different
+things.** A `du` numerator over a `tar` denominator is not a ratio. **So: A NUMBER IN A DURABLE ARTIFACT
+CARRIES THE COMMAND THAT PRODUCED IT** — otherwise the next reader cannot tell a disagreement from a
+different question. *(This is the same rule as `df` keying on `Avail`, and it was violated in the same
+document that stated it.)*
+
+**★ A BROKEN INSTRUMENT FOUND WHILE RECONCILING — AND ITS FIRST TWO DIAGNOSES WERE BOTH WRONG. ★** A `tar`
+run returned **10.15 GiB** with four `--exclude` flags set.
+
+- ~~*"bsdtar silently ignored the exclusion; it returned more than the unexcluded baseline"*~~ — **MINE,
+  STRUCK.** The comparison was itself instrument-mixing: a **no-exclude** total against a
+  **`target`+`.git`-excluded** total. Same error as the `~900×` ratio three paragraphs up, committed in the
+  very edit that withdrew it.
+- *"excludes placed AFTER the path operand are silently ignored"* — filed by **`l50-process-r5`** (named,
+  because provenance is the evidential weight of the sentence). **TRUE of bsdtar — I reproduced it — and NOT
+  the cause here.** Kept as its own caveat.
+- **★ THE MEASURED CAUSE IS THE SHELL, NOT THE ARCHIVER. `zsh` DOES NOT WORD-SPLIT UNQUOTED PARAMETER
+  EXPANSIONS. ★** `EXC="--exclude=a --exclude=b …"; tar $EXC .` passes bsdtar **ONE** argument — the whole
+  string as a single pattern, matching nothing — so **zero** exclusions apply, silently.
+
+```
+positive control, zsh 5.9:   V="a b c"
+  unquoted $V                 -> argc = 1        (bash/POSIX sh would give 3)
+  setopt SH_WORD_SPLIT; $V    -> argc = 3        <- the control that proves the mechanism
+  "${arr[@]}"                 -> correct always  <- the idiom to use
+
+measured on the repo:
+  no exclude                       10389.18 MiB
+  4 excludes, LITERAL                  9.23 MiB
+  4 excludes, via unquoted $VAR    10389.18 MiB  <- identical to no-exclude, to two decimals
+```
+
+**In `zsh`, build argument lists as ARRAYS and expand them `"${arr[@]}"` — never as a space-joined string.**
+Second zsh-specific instrument trap in this slice; the other clobbered `PATH` via a `read` loop whose
+variable was named `path`.
+
+**THE DURABLE HALF, WHICH SURVIVED ALL THREE DIAGNOSES:** an exclusion that does not fire produces a
+**plausible large number, never an error** — so **verify an exclusion by DIFFERENCING AGAINST THE NO-EXCLUDE
+TOTAL**, never by trusting the flag.
+
+**And the meta-lesson, which is why all three are recorded instead of just the right one: three plausible
+diagnoses of one observation, and TWO WERE TRUE STATEMENTS ABOUT THE TOOL THAT SIMPLY DID NOT CAUSE IT.** A
+mechanism that would explain the symptom is not thereby the mechanism. **Reproduce it with a control that
+actually exercises the failing property** — the synthetic control I ran first passed only because it carried
+ONE exclude in the variable, so it never exercised word-splitting at all. A control constructed without the
+failing property is the same shape as a snapshot fixture that cannot re-derive its own generation
+condition.
+
+**★ AND WHAT SURVIVES A WITHDRAWAL IS NOT NOTHING — SEPARATE THE DIGITS FROM THE DIRECTION. ★** The `~900x`
+digits died with the instrument mix. The **direction** — *the arena cost was two excludes away, not inherent
+to the source* — survives because **it never rested on the ratio**: it is carried by the one VALID
+(tar-to-tar) ratio **and independently by `du -sh deploy/*`**, which locates **7.5 G of a 9.3 G tree in two
+nameable directories**. That second support is **not a ratio at all** — it is a **locality fact**, which is
+precisely why the instrument mix could not touch it. **Restate a withdrawn figure at the WEAKEST LABEL ITS
+EVIDENCE STILL SUPPORTS instead of deleting the finding** — the `MAGNITUDE ONLY` move this repo already
+makes elsewhere. **Deleting a true, actionable direction because its digits failed loses a real result to a
+measurement error.**
 
 **THE LESSON UNDERNEATH BOTH:** a null result (*"excluding X changed nothing"*) invites a sweeping conclusion
 (*"then nothing can be excluded"*) when the real cause is that **X was not where the bytes were**. One
@@ -32,8 +94,18 @@ exclusion mechanism was working perfectly the whole time:
 measure WHERE the quantity actually lives.** Same shape as an unaimed probe: the mutation was applied
 somewhere the mechanism does not look.
 
-**The operational rule:** `du -sh <repo>/*` first, exclude the heavy DATA corpora by name, then `du -sh` the
-arena you actually made. Never carry a remembered figure — both of the numbers above decayed within a day.
+**The operational rule:** `du -sh <repo>/*` first to find where the bytes live, ~~exclude the heavy DATA
+corpora by name~~ — **STRUCK: naming them is NECESSARY AND NOT SUFFICIENT.** The unquoted-`$VAR` run above
+named all four corpora and excluded **nothing**, to two decimals. **Build the exclude list as an ARRAY and
+expand `"${arr[@]}"`**, put the flags **before** the path operand, then **`du -sh` the arena you actually
+made and difference it against the no-exclude total.** Never carry a remembered figure — both of the numbers
+above decayed within a day.
+
+*(★ AND THE SWEEP LESSON, WHICH COST THREE INSTANCES TO LEARN: each correction in this file repaired the
+sentence that **stated** the wrong thing and left standing the sentence that **acted** on it. **Correcting a
+diagnosis and leaving its prescription standing is the more dangerous half, because the prescription is what
+gets followed** — and a reader skims to the bolded imperative, which is what bolding is for. **When you
+retract a finding, sweep for its IMPERATIVES, not just its claims.**)*
 
 So the discipline that bounds this is **not** "copy less" or "exclude more". It is **delete the arena when its
 arm reports.** Every arena I kept was kept because it felt momentarily reusable; **not one was reused after
@@ -72,8 +144,13 @@ keeping one is the feeling that it might be useful — which is not the same as 
    outside the scratchpad before `rm -rf`.
 4. **Scratch cleanup does not need a freeze exemption** — quiescence binds the *tree*. But say what you
    deleted and confirm the tree digest is unchanged, so nobody has to wonder.
-5. **Check the disk before starting a multi-arm campaign**, not after. `df -g` is one line and eight arenas
-   is 62 GiB.
+5. **Check the disk before starting a multi-arm campaign, AND again before a full run inside an existing
+   arena.** Two arrival times, two checks: an ENOSPC that voided a gate at L5.0 struck during `cargo test`
+   **inside an arena that already existed**, so a spawn-time check alone would have passed it through.
+   **And probe the PATH YOU ARE WRITING, reading `Avail` — never `df /`, never the percentage:** on macOS
+   `/` is the sealed read-only system volume and its `Capacity` read **88%** while the volume actually being
+   filled was at **100%**. `Avail` is shared and true across an APFS container; the percentage is per-volume
+   and lies by ~29 points at exhaustion.
 
 Links [[to-attribute-a-failure-on-a-shared-tree-build-the-counterfactual-OUTSIDE-it-never-mutate-it]] ·
 [[a-scratch-root-keyed-on-a-process-local-counter-collides-across-concurrent-cargo-test-runs]]
