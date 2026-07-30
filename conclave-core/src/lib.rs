@@ -25,7 +25,7 @@
 //! [`log::Log::poll_apply`] `limit` frontier that fixes the partial-frame apply trap) and acks a durable
 //! frame-boundary position. Commit stays LEADER-LOCAL — the client path is byte-for-byte the L3.1a/L3.1b
 //! code, composed with the [`replication::FollowerLink`] duties into the [`repl_node::LeaderNode`]
-//! runtime; the follower runtime is [`replication::FollowerNode`]. The follower reads NO clock.
+//! runtime; the follower runtime is [`replication::FollowerNode`]. The follower reads NO clock at L4.
 //!
 //! L5.0 turns the leader's client-visible commit from LEADER-LOCAL into MAJORITY-ACKED (D8): the
 //! majority-commit rule is two pure functions ([`quorum`]), the leader composition
@@ -35,6 +35,14 @@
 //! is a configured SINGLE-member cluster, whose quorum IS its own append position, so its behavior is
 //! unchanged. `limit` bounds WHEN a frame applies, never WHAT applies or in what order, so the apply path
 //! — and byte-identical replay with it — is untouched.
+//!
+//! L5.1 makes that majority LIVE rather than merely counted: [`replication::FollowerLink`] records that a
+//! control frame ARRIVED (the observation L5.0's work-count fix could no longer carry), the
+//! [`replication::FollowerNode`] gains its first clock and re-sends its latest boundary once per
+//! [`liveness::HEARTBEAT_INTERVAL`] with no advance, and the leader drops a link that has sent NOTHING for
+//! [`liveness::LINK_PROGRESS_TIMEOUT`] out of the quorum bag — while a link that is merely THROTTLED, and
+//! still heartbeating at a stale position, stays. Both clocks are read on the existing bounded
+//! [`liveness::CLOCK_REFRESH_CYCLES`] cadence, so no command or received frame pays for either.
 //!
 //! Pure `std` (D9): the register file is `[u64; 8]`, so no dependency exists. The two spine
 //! invariants bind here: get-out-the-way (single-writer `&mut`, zero per-op alloc, one thread for

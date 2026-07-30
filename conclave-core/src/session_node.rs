@@ -56,7 +56,7 @@ use crate::connection::{ClientConnection, MAX_IN_FLIGHT};
 use crate::frame::FRAME_HEADER_LEN;
 use crate::framing::{FrameReader, FrameRing, FrameWriter};
 use crate::idle::IdleStrategy;
-use crate::liveness::{DEFAULT_SESSION_TIMEOUT, LivenessAction, SessionLiveness, StalledAbortBudget};
+use crate::liveness::{ClockEpoch, DEFAULT_SESSION_TIMEOUT, LivenessAction, SessionLiveness, StalledAbortBudget};
 use crate::log::{Log, Position};
 use crate::session::Authenticator;
 
@@ -283,6 +283,17 @@ impl<A: Authenticator, C: Clock> SessionNode<A, C> {
     /// (`conclave-core/tests/l5_commit_read_order.rs`).
     pub fn append_position(&self) -> Position {
         self.log.append_position()
+    }
+
+    /// This node's current [`ClockEpoch`] — the cached clock reading and the count of samples that
+    /// produced it (L5.1).
+    ///
+    /// The leader's per-link progress timeout ([`crate::repl_node::LeaderNode`]) evaluates its deadlines
+    /// against THIS, rather than reading the clock itself, which is what keeps L5.1's cost at zero
+    /// additional `clock_gettime`s on the duty cycle the REUSED `session-tcp-rt` / `session-tcp-repl-rt`
+    /// curves priced. A plain field load — no clock, no syscall, no allocation.
+    pub(crate) fn clock_epoch(&self) -> ClockEpoch {
+        self.liveness.epoch()
     }
 
     /// The append-only log this session appends client commands to and applies from. The L4

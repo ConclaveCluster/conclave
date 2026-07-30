@@ -46,6 +46,7 @@ use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::time::{Duration, Instant};
 
+use conclave_core::clock::SystemClock;
 use conclave_core::command::ADD_OPCODE;
 use conclave_core::frame::FRAME_HEADER_LEN;
 use conclave_core::idle::IdleStrategy;
@@ -655,10 +656,20 @@ pub fn follower_listen(
 ///
 /// The loop is the harness's rather than [`FollowerNode::run`]'s for two reasons, both measurement
 /// properties the product must not carry: the wait REGIME is an injected variable (see
-/// [`follower_listen`]), and the liveness BOUND needs a clock the follower is forbidden to read
-/// (D20/D21 — the follower is clock-free on the replication path). The duties themselves are the
-/// product's, unchanged: [`FollowerNode::service_cycle`] is the exact body `run` loops.
-fn serve_one_connection(follower: &mut FollowerNode, idle_timeout: Duration, idle: FollowerIdle) -> io::Result<()> {
+/// [`follower_listen`]), and this per-connection DEADLINE is a harness bound — the follower's own clock
+/// (L5.1) serves the heartbeat arm and nothing else, and a product follower must never abandon a leader
+/// that has merely gone quiet. The duties themselves are the product's, unchanged:
+/// [`FollowerNode::service_cycle`] is the exact body `run` loops.
+///
+/// ★ The deadline survives L5.1's heartbeat arm because a heartbeat flush reports ZERO work ★ — a
+/// self-timed frame is not this loop keeping up with anything, so it cannot re-arm the bound below. Were
+/// it counted, this guard could never fire again and a wedged or half-open leader connection would hold
+/// this peer open until TCP keepalive noticed.
+fn serve_one_connection(
+    follower: &mut FollowerNode<SystemClock>,
+    idle_timeout: Duration,
+    idle: FollowerIdle,
+) -> io::Result<()> {
     let mut idle = idle.strategy();
     let mut last_work = Instant::now();
     loop {
@@ -824,20 +835,36 @@ pub fn join_follower_link(link: &mut FollowerLink, log: &Log, timeout: Duration)
 mod peer_liveness_tests {
     //! The box-B peer's per-connection LIVENESS BOUND (fix round W8 / FIND-2-4).
     //!
-    //! The bound is a MEASUREMENT property, not a product one — `FollowerNode` is clock-free on the
-    //! replication path by design (D20/D21), so the deadline lives in this harness. It is unit-tested
-    //! HERE rather than through the binary because the shipped `CONNECTION_IDLE_TIMEOUT` is 120 s: a
-    //! process-level test would either take two minutes or need a flag invented purely for the test.
+    //! The bound is a MEASUREMENT property, not a product one — a product follower must never abandon a
+    //! leader that has merely gone quiet — so the deadline lives in this harness. (`FollowerNode` does own
+    //! a clock from L5.1, but it serves the heartbeat arm alone; a heartbeat flush reports ZERO work, so
+    //! it cannot re-arm the deadline this module tests.) It is unit-tested HERE rather than through the
+    //! binary because the shipped `CONNECTION_IDLE_TIMEOUT` is 120 s: a process-level test would either
+    //! take two minutes or need a flag invented purely for the test.
 
     use super::*;
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
 
     /// A short deadline for the test, so the bound is exercised in milliseconds rather than minutes.
+    ///
+    /// ★ IT IS DELIBERATELY BELOW `HEARTBEAT_INTERVAL`, WHICH IS EXACTLY WHY IT CANNOT SEE THE L5.1
+    /// HAZARD. ★ At 300 ms the deadline fires before the follower's first heartbeat is even due, so these
+    /// two arms would pass whether or not a heartbeat counts as work. The SHIPPED configuration is the
+    /// opposite way round (a 120 s `CONNECTION_IDLE_TIMEOUT` against a 500 ms interval), and
+    /// [`a_deadline_longer_than_the_heartbeat_interval_still_fires`] is the arm that covers it.
     const TEST_IDLE_TIMEOUT: Duration = Duration::from_millis(300);
 
+    /// A deadline LONGER than [`conclave_core::liveness::HEARTBEAT_INTERVAL`] — the shipped relation, at a
+    /// test's timescale.
+    const LONG_IDLE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+    /// The bound on the long-deadline arm's wait. It exists ONLY so the defect it hunts fails LOUDLY
+    /// rather than hanging the suite: a peer whose deadline can never fire spins forever.
+    const LONG_ARM_BOUND: Duration = Duration::from_secs(8);
+
     /// A connected loopback pair: (the LEADER end, a `FollowerNode` over the other end).
-    fn connected_follower() -> (TcpStream, FollowerNode) {
+    fn connected_follower() -> (TcpStream, FollowerNode<SystemClock>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
         let leader = TcpStream::connect(addr).expect("connect loopback");
@@ -873,6 +900,59 @@ mod peer_liveness_tests {
         );
         assert!(
             elapsed >= TEST_IDLE_TIMEOUT,
+            "the peer must have WAITED the deadline before giving up; it returned after {elapsed:?}"
+        );
+    }
+
+    /// PROVES (**W8 at the SHIPPED relation, and the L5.1 hazard the two arms around it cannot see**): a
+    /// per-connection deadline LONGER than the follower's heartbeat interval still fires on a silent
+    /// leader — because a heartbeat flush reports ZERO work and therefore cannot re-arm it.
+    ///
+    /// ANTI-FAKE — ★ WRITE THE SCHEDULE, NOT THE INTENT. ★ The sibling arms run at a 300 ms deadline,
+    /// which is BELOW `HEARTBEAT_INTERVAL` (500 ms): they fire before the first heartbeat is due, so they
+    /// pass identically whether or not a heartbeat counts as work, and the shipped
+    /// `CONNECTION_IDLE_TIMEOUT` (120 s) is on the other side of that relation. MEASURED, one variable, in
+    /// a throwaway copy of this tree: with the flush reporting `1` this call did NOT return within 8 s (the
+    /// deadline is re-armed every interval and can never fire again); with the shipped `0` it returned
+    /// `TimedOut` after 1.500 s. That is the difference between a wedged or half-open leader connection
+    /// being reclaimed and box B being held open until TCP keepalive notices, ~2 h later — past the
+    /// launcher's `wait` and past the cloud-init self-destruct backstop.
+    ///
+    /// The call runs on its own thread against a BOUNDED wait so the defect is a LOUD failure rather than
+    /// a hung suite; the leader end is held alive inside that thread, so what the peer sees is silence and
+    /// never EOF.
+    #[test]
+    fn a_deadline_longer_than_the_heartbeat_interval_still_fires() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // `_leader` is held for the whole call: dropping it would deliver EOF and end the connection
+            // for a reason that has nothing to do with the deadline under test.
+            let (_leader, mut follower) = connected_follower();
+            let started = Instant::now();
+            let outcome = serve_one_connection(&mut follower, LONG_IDLE_TIMEOUT, FollowerIdle::Spin);
+            let _ = sender.send((
+                outcome.map_or_else(|error| error.kind(), |()| io::ErrorKind::Other),
+                started.elapsed(),
+            ));
+        });
+
+        let (kind, elapsed) = receiver.recv_timeout(LONG_ARM_BOUND).unwrap_or_else(|_| {
+            panic!(
+                "★ THE PEER'S IDLE DEADLINE CAN NEVER FIRE. ★ A silent leader held this connection for \
+                 more than {LONG_ARM_BOUND:?} against a {LONG_IDLE_TIMEOUT:?} deadline. The follower \
+                 heartbeats every HEARTBEAT_INTERVAL, so a heartbeat flush that reports WORK re-arms this \
+                 deadline on the follower's own schedule and the guard is disarmed for good — at the \
+                 shipped 120 s CONNECTION_IDLE_TIMEOUT it would hold box B open until TCP keepalive \
+                 noticed. A self-timed frame is not this loop keeping up with anything"
+            )
+        });
+        assert_eq!(
+            kind,
+            io::ErrorKind::TimedOut,
+            "the refusal must name the idle deadline as its cause"
+        );
+        assert!(
+            elapsed >= LONG_IDLE_TIMEOUT,
             "the peer must have WAITED the deadline before giving up; it returned after {elapsed:?}"
         );
     }

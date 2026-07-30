@@ -1,5 +1,10 @@
-//! The thin-client LIVENESS duty — the cached-clock session-timeout manager (SPEC §12 rung L3.1b, §9;
-//! L3.1b design §5).
+//! The node's LIVENESS duties — the cached-clock session-timeout manager (SPEC §12 rung L3.1b, §9;
+//! L3.1b design §5) and, from L5.1, the two LEADERSHIP-liveness constants ([`HEARTBEAT_INTERVAL`],
+//! [`LINK_PROGRESS_TIMEOUT`]) plus the [`ClockEpoch`] that lets a second duty ride this one's cadence.
+//!
+//! Both L5.1 mechanisms live where their DERIVATION's inputs already live: `CLOCK_REFRESH_CYCLES` is the
+//! observation cadence both constants are derived against, and the timeout's subject-is-the-peer's-silence
+//! rule is the same v1.17 invariant this module states below for the client's session.
 //!
 //! The composable management duty (Aeron's conductor/slow-tick liveness, single-thread realization),
 //! owned by [`crate::session_node::SessionNode`] and polled once per duty-cycle iteration. It keeps the
@@ -245,6 +250,145 @@ pub const CLOCK_REFRESH_CYCLES: u64 = 1024;
 /// itself against the real API, where the full budget is reachable.
 pub const MAX_STALLED_ABORT_CYCLES: u64 = 100_000_000;
 
+/// `I` — the FOLLOWER's heartbeat interval (SPEC §10 L5.1-AC2): with no advance for this long, the
+/// follower RE-SENDS its latest boundary, so a member that is alive but not progressing keeps proving it
+/// exists (Aeron's on-advance-OR-heartbeat shape). It is what gives the follower its first clock, and
+/// [`crate::replication::FollowerNode`] reads it on the SAME cached-clock cadence this module already
+/// runs — never per received frame.
+///
+/// # ★ THE DERIVATION — from the terms SPEC §10 records as MEASURED, never imported ★
+///
+/// The executable form is `conclave-core/tests/l51_derivation.rs`; this is the argument behind it.
+/// Aeron's own 200 ms heartbeat interval is deliberately NOT imported: it is not the dominant term here.
+///
+///  * **Floor (physics, GATED).** `I` must exceed the SENDER's own duty-cycle resolution — the follower
+///    runs a hard-wired [`crate::idle::IdleStrategy::backoff`] whose park caps at 1 ms — or the ladder,
+///    not this constant, sets the heartbeat rate.
+///  * **★ THE GOVERNING TERM, AND IT IS OURS: the sender's own OBSERVATION WINDOW, not the network. ★**
+///    The follower samples its clock once per [`CLOCK_REFRESH_CYCLES`] duty cycles, and BOTH sides of the
+///    comparison are cached values written at a sample (`cached_nanos` moves only there, and
+///    `last_beat_nanos` is always assigned from it), so the elapsed span it can ever see is a whole number
+///    of windows and the beat period it can actually HOLD is `ceil(I / window) × window`.
+///
+///    Two consequences, and the SECOND one is the finding:
+///    (a) an `I` ABOVE one window ALIASES to two — a 1 s interval would beat every ~2 s;
+///    (b) **every `I` in `(0, window]` emits at EXACTLY one beat per window, so on the product `backoff`
+///    default `I = 100 ms` and `I = 500 ms` are BEHAVIOURALLY IDENTICAL on an idle link.** `I` cannot buy
+///    detection speed there at all — **the WINDOW is the term to attack**, which is the same conclusion
+///    the ≈4.6× ordering reaches from the detector's side: if detection latency disappoints, the fix is
+///    our idle strategy (a D13 question the drift gate arbitrates), never the network.
+///
+///    One window is **≈985 ms DERIVED** from the shipped ladder and **1.08 s at its longest COMMITTED
+///    measurement** (ENVELOPE §1d's runc/gVisor container venues, n=9 per arm). *(The macOS dev box
+///    observes 1.29–1.32 s, but D10 excludes it as a venue and D3 records no artifact for it, so it is an
+///    OBSERVATION — magnitude only — and parameterises nothing here.)*
+///  * **Why 500 ms, then.** It is at or below the SMALLEST of those three windows, so on every venue an
+///    idle follower beats at EVERY sample it takes — the finest cadence the ladder allows — and the 2×
+///    margin under the derived window is what keeps that true when a window is SHORTENED by work.
+///  * **The rung's OPEN question, and the REGIME its answer is scoped to** (NOT gated — rule 6: a guard on
+///    the hypothesis deletes the finding). The L5 consult's opening `I ≈ 100 ms` was questioned because it
+///    sits below both measured network floors — the Tail Loss Probe (~208–213 ms, the earliest a loss can
+///    be probed for) and the RTO (~210–215 ms, the timeout that governs the repair) — so a heartbeat lost
+///    in transit cannot be replaced any faster whatever `I` is.
+///
+///    ★ **THAT ARGUMENT OPERATES ONLY IN THE SHORT-WINDOW REGIME, and saying so is the point.** ★ It needs
+///    `I` to govern the EMITTED rate, which the clause above says it does only when a window is short: a
+///    SPINNING follower (the bench measurement peer, ~0.33 ms per window) or a busy-but-not-advancing
+///    link. Under the product `backoff` default there is one beat per ~1 s window and a lost heartbeat is
+///    repaired long before the next is due, so no loss can stack and the network floor is not the binding
+///    term. ~~"A second heartbeat is due before the first has been repaired"~~ and ~~"nine of every ten
+///    such frames could not change any verdict"~~ are **STRUCK**: both assume a beat rate that follows `I`,
+///    which this constant's own ceiling clause forbids — the false rationale is kept struck rather than
+///    deleted so it stays auditable (rule 1).
+///
+///    And the second one was backwards as well as inapplicable: [`crate::replication::FollowerLink`]
+///    re-anchors on ANY arrival in a window, so extra beats inside one are **loss TOLERANCE**, not waste.
+///    `I = 500 ms` is chosen for the window argument above; in the short-window regime it additionally
+///    clears the measured RTO floor by 2.3×, which is where the consult's concern genuinely applies.
+///
+/// Cost on an idle link: one 24-byte control frame per WINDOW per link (~24 B/s under `backoff`), and zero
+/// on the measured path — the check is a compare against a cached `u64`.
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
+
+/// `T` — the LEADER's per-link progress timeout (SPEC §10 L5.1-AC3): a link from which no control frame
+/// has ARRIVED for this long leaves the quorum bag ([`crate::repl_node::LeaderNode`]). Its subject is the
+/// PEER's silence — never this node's own unavailability (the v1.17 re-anchor rule, generalized to a peer
+/// deadline in [`crate::replication::FollowerLink::close_progress_window`]).
+///
+/// # ★ THE DERIVATION ★
+///
+/// A `T` below the measured repair floor MANUFACTURES the failures it detects — one dropped segment would
+/// evict a healthy follower, and at n ≥ 3 that is a self-inflicted majority loss. So the margin is
+/// derived, not chosen, and every term NAMES THE EVENT it rests on:
+///
+/// | term | value | what it is |
+/// |---|---|---|
+/// | `2 × window` | 2 × 1.08 s = **2.16 s** | the sender's beat and the detector's observation ride the SAME [`CLOCK_REFRESH_CYCLES`] window and are INDEPENDENTLY PHASED, so a perfectly healthy IDLE peer's observed beat gap runs to two windows. A `T` below it falsely excludes EVERY idle member at once. Taken at the longest **COMMITTED, CITABLE** window — ENVELOPE §1d's container venues via `max_read_gap_ns`, n=9 per arm, quota-invariant to <0.4% because the loop is park-dominated — never at the derived 985 ms, because under-stating this term evicts a healthy member while over-stating it only delays a verdict |
+/// | `+ RTO` | **215 ms** | a heartbeat lost in transit is PROBED for at the Tail Loss Probe and GOVERNED by the retransmit timeout. The bound rests on the **RTO**, never on the TLP: the probe can itself be lost, and the RTO is both the governing and the SLOWER mechanism, so deriving against the TLP would shave the margin. Worst (largest) end across the two captures: `max(215, 210) = 215 ms` |
+/// | `+ 2 × RTO` | **430 ms** | …and if that repair is lost too, the next attempt is one DOUBLING away — the ×2 ladder the captures authenticate (`215 → 418`, `210 → 407`), taken at its worst end. **The two rows together are the GEOMETRIC sum `RTO + 2·RTO = 645 ms`, not two attempts at 215 ms**; writing it as `2 × RTO` alone would forget the very doubling this rung measured |
+/// | **sum** | **2.805 s** | ratified at **4 s** — leaving **1.195 s** (≈30% of `T`) of headroom |
+///
+/// ★ **THE `2 × window` TERM IS WHAT DRIVES THIS NUMBER.** ★ The other two terms are the network's and
+/// total 645 ms; this one is OURS and is 3.3× larger. It is why the rung's headline holds at the sender's
+/// side as well as the detector's: if detection latency disappoints, the thing to attack is our idle
+/// strategy (a D13 question the drift gate arbitrates), not the network.
+///
+/// ~~*"`l51_derivation.rs` gates `T >= cadence + RTO = 1.2 s`, weaker than this derivation by 2.7× — read
+/// it as a floor under the floor."*~~ **STRUCK (FIND-4-4): that was true when written and the repair
+/// retired it.** The AC5 clause now gates `T >= 2 × WORST_REFRESH_WINDOW + 3 × RTO_FLOOR` — the SAME shape
+/// and the same terms as the table above, so the parameter is BOUND rather than merely disclosed. A
+/// disclosure of a weakness has to be retired when the weakness is; leaving it would understate a
+/// load-bearing test, which is the doc-vs-code divergence class in the direction nobody looks.
+///
+/// **Where the two still differ, and why this constant is the stricter of them:** the test's clause and
+/// this table now take the same window figure. An earlier revision of this table took `2 × 1.32 s` from
+/// the macOS dev box — **D10-excluded as a venue and D3-unrecorded as a number, so it could not
+/// parameterise a shipped constant** (the same defect the suite repaired on its own side, arriving here
+/// from the other direction). Re-based, the derivation is 2.805 s and `T = 4 s` clears it by 30%; it also
+/// clears the dev box's own observed healthy gap (`2 × 1.32 = 2.64 s`, an OBSERVATION, magnitude only),
+/// which is the venue these tests actually run on.
+///
+/// ★ **THE TWO RECOVERY MECHANISMS ARE NOT THE SAME QUANTITY, and *"first retransmit"* is NOT *"RTO
+/// elapsed"*.** ★ Kernel counters separate them exactly (`TcpExtTCPLossProbes` 0→1 and `TcpExtTCPTimeouts`
+/// 0→4 against 5 observed retransmits — `1 + 4 = 5`, no residual): the EARLIEST recovery attempt is a
+/// **Tail Loss Probe** and the first true **RTO** is the one behind it. They land within ~2 ms of each
+/// other on the measured loopback venue ONLY because its SRTT is microseconds, so each falls on its own
+/// floor; that they would still agree on a larger-SRTT venue is a PREDICTION nobody has measured, and this
+/// derivation gates on neither it nor the TLP.
+///
+/// # What a modest `T` costs, and why it is safe
+///
+/// Exclusion is REVOCABLE and it is not a close: the link keeps its socket, keeps being streamed to, and
+/// re-enters the bag at the first sample after a frame arrives again. Worst-case detection latency for a
+/// genuinely dead member is `T` + one window ≈ 5.3 s — inside [`DEFAULT_SESSION_TIMEOUT`]'s scale, and
+/// far inside the ~50–89 ms CFS / 167–224 ms gVisor transients the rung exists to SURVIVE rather than
+/// detect.
+pub const LINK_PROGRESS_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// [`HEARTBEAT_INTERVAL`] in nanoseconds — the comparison the follower's duty cycle actually makes,
+/// folded at compile time so no `Duration` arithmetic lands on a duty cycle.
+pub(crate) const HEARTBEAT_INTERVAL_NANOS: u64 = HEARTBEAT_INTERVAL.as_nanos() as u64;
+
+/// [`LINK_PROGRESS_TIMEOUT`] in nanoseconds — the same, for the leader's per-link deadline.
+pub(crate) const LINK_PROGRESS_TIMEOUT_NANOS: u64 = LINK_PROGRESS_TIMEOUT.as_nanos() as u64;
+
+/// One reading of the node's CACHED clock, plus the count of samples that produced it (L5.1).
+///
+/// The two are carried TOGETHER because either alone is unusable: the reading says WHAT time the node
+/// believes it is, and the count says WHETHER a window closed — and with a clock that has not moved (a
+/// throttled node, a manual clock in a test) the reading cannot answer the second question. A duty that
+/// keyed a deadline on the reading alone would silently stop evaluating deadlines whenever time appeared
+/// to stand still.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClockEpoch {
+    /// How many real-clock samples this node has taken — monotone. A CHANGE means a cadence window (or a
+    /// keep-alive's fresh read) CLOSED, which is the only moment a deadline may be evaluated.
+    pub(crate) samples: u64,
+    /// The cached reading the most recent sample installed. Read by a deadline instead of the real clock,
+    /// which is what keeps `clock_gettime` off the duty cycle (SPEC §5 forbidden-pattern-2/6).
+    pub(crate) nanos: u64,
+}
+
 /// The bounded no-progress budget on the back-pressure activity signal (round-2 finding FIND-4.6-5).
 ///
 /// [`IngressActivity::BackPressured`] means "we are holding a complete, authenticated frame we refused",
@@ -340,6 +484,12 @@ pub struct SessionLiveness {
     /// syscall, no allocation, no lock/CAS); cleared by every sample, which re-anchors the deadline to
     /// its fresh reading when it was set.
     client_frame_since_sample: bool,
+    /// How many real-clock samples have been taken (the construction seed is sample 1). Monotone, and
+    /// published through [`epoch`](SessionLiveness::epoch) so a SECOND duty — the leader's per-link
+    /// progress timeout — can ride this cadence instead of reading the clock again (L5.1 AC4: the slice
+    /// REUSES the `session-tcp-rt` / `session-tcp-repl-rt` curves rather than re-recording them, so it may
+    /// not add a clock read to the duty cycle they priced).
+    samples: u64,
 }
 
 impl SessionLiveness {
@@ -359,6 +509,19 @@ impl SessionLiveness {
             timeout_nanos: timeout.as_nanos() as u64,
             cycles_since_sample: 0,
             client_frame_since_sample: false,
+            samples: 1, // the construction read above IS a sample
+        }
+    }
+
+    /// This node's current [`ClockEpoch`] — the cached reading and the sample count that produced it.
+    ///
+    /// It exists so the leader's per-link progress timeout can ride the cadence this duty already runs
+    /// ([`crate::repl_node::LeaderNode`]), which is what makes that timeout cost ZERO additional clock
+    /// reads. A plain two-field load: no clock, no syscall, no allocation.
+    pub(crate) fn epoch(&self) -> ClockEpoch {
+        ClockEpoch {
+            samples: self.samples,
+            nanos: self.cached_nanos,
         }
     }
 
@@ -464,6 +627,7 @@ impl SessionLiveness {
     fn sample(&mut self, clock: &impl Clock) {
         self.cached_nanos = clock.now_nanos();
         self.cycles_since_sample = 0;
+        self.samples += 1;
         if self.client_frame_since_sample {
             self.last_activity_nanos = self.cached_nanos;
             self.client_frame_since_sample = false;

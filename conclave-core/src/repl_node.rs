@@ -17,15 +17,27 @@
 //!
 //! ```text
 //! loop {
-//!     commit = max(commit, quorum(append_position ∪ open links' follower_durable, k))
+//!     commit = max(commit, quorum(append_position ∪ counting links' follower_durable, k))
 //!     let work = session.service_cycle(commit)   // client: ingress + apply-to-COMMIT + egress + liveness
 //!              + Σ link.replicate_poll(log)      // stream the retained log to each follower
 //!              + Σ link.ack_poll(log);           // consume each follower's JOIN handshake + ACKs
+//!     link_progress_cycle();                     // L5.1: per-link deadlines, AFTER the acks (AC3/AC4)
 //!     if stop { return; }
 //!     if session.is_closed() { return; }         // the client is gone/timed out — the leader's purpose
 //!     idle.idle(work);                           // D13: back off when there is no work
 //! }
 //! ```
+//!
+//! # L5.1: a link stops counting when its FRAMES stop — not when its POSITION stops
+//!
+//! "Counting links" above is L5.1's addition. A link leaves the quorum bag for two DIFFERENT reasons: it
+//! failed CLOSED (EOF / a malformed frame / a refused JOIN — permanent), or no control frame has ARRIVED
+//! from it for [`crate::liveness::LINK_PROGRESS_TIMEOUT`] (revocable). The discriminator is the ARRIVAL
+//! ([`FollowerLink::frames_arrived`]) and never the work count, because since L5.0 a heartbeat ack and
+//! total silence report the same `0` work — so a detector keyed on work (or on the frontier advancing, or
+//! on commit moving) would evict exactly the members a container routinely makes unresponsive-but-alive.
+//! **A live-but-throttled member stays in the bag at its stale position; at n ≥ 3 excluding it is a
+//! self-inflicted majority loss.**
 //!
 //! # A lost majority BENDS the leader; it never BREAKS it (D17)
 //!
@@ -59,6 +71,7 @@ use std::time::Duration;
 
 use crate::clock::Clock;
 use crate::idle::IdleStrategy;
+use crate::liveness::LINK_PROGRESS_TIMEOUT_NANOS;
 use crate::log::{Log, Position};
 use crate::quorum::{quorum_position, quorum_threshold};
 use crate::replication::FollowerLink;
@@ -105,6 +118,11 @@ pub struct LeaderNode<A: Authenticator, C: Clock> {
     last_backtrack_commit: Position,
     /// How many DISTINCT quorum backtracks have been observed. Reported, never applied.
     quorum_backtracks: u64,
+    /// The client session's clock SAMPLE COUNT as of the previous duty cycle. A change means a cadence
+    /// window closed, which is the only moment the per-link progress deadlines are evaluated (L5.1) — so
+    /// the whole timeout costs a busy cycle one `u64` load and one compare, and costs the node ZERO
+    /// additional clock reads (it rides the sample the session liveness duty already takes).
+    last_clock_samples: u64,
     /// How the duty loop waits when there is no work (D13). Defaults to [`IdleStrategy::backoff`].
     idle: IdleStrategy,
 }
@@ -167,7 +185,7 @@ impl<A: Authenticator, C: Clock> LeaderNode<A, C> {
     /// ingress and cost every command a duty cycle (see the assertion's comment).
     pub fn with_links(
         client: TcpStream,
-        links: Vec<FollowerLink>,
+        mut links: Vec<FollowerLink>,
         log: Log,
         authenticator: A,
         clock: C,
@@ -190,8 +208,18 @@ impl<A: Authenticator, C: Clock> LeaderNode<A, C> {
         );
         let configured_members = links.len() + 1;
         let threshold = quorum_threshold(configured_members);
+        let session = SessionNode::new(client, log, authenticator, clock);
+        // Seed every link's progress deadline from the session's CONSTRUCTION sample (L5.1) — no extra
+        // clock read. Without it the anchors would sit at the clock's zero while the cache holds "now",
+        // and a link built and JOINed BEFORE its leader (the bench leader child's measurement rendezvous
+        // dials and hand-shakes its follower before the client stream exists) would be counted as silent
+        // for time that passed before this leader began serving at all.
+        let epoch = session.clock_epoch();
+        for link in links.iter_mut() {
+            link.seed_progress_anchor(epoch.nanos);
+        }
         LeaderNode {
-            session: SessionNode::new(client, log, authenticator, clock),
+            session,
             links,
             quorum_threshold: threshold,
             positions: Vec::with_capacity(configured_members),
@@ -199,6 +227,7 @@ impl<A: Authenticator, C: Clock> LeaderNode<A, C> {
             commit: 0,
             last_backtrack_commit: 0,
             quorum_backtracks: 0,
+            last_clock_samples: epoch.samples,
             idle: IdleStrategy::backoff(),
         }
     }
@@ -253,7 +282,20 @@ impl<A: Authenticator, C: Clock> LeaderNode<A, C> {
     pub fn service_cycle(&mut self) -> usize {
         self.recompute_commit();
         let client = self.session.service_cycle(CommitBound::Quorum(self.commit));
-        client + self.replication_cycle()
+        let work = client + self.replication_cycle();
+        // ★ THE LIVENESS TICK RUNS AFTER THE ACKS ARE CONSUMED, AND THE ORDER IS THE LOAD-BEARING PART
+        // (L5.1 AC4). ★ A leader recovering from its OWN freeze resumes holding a stale cached clock, and
+        // the very first cycle can be the one whose cadence sample closes a window: if the deadlines were
+        // evaluated BEFORE `replication_cycle`, that sample would install a reading that leapt by the
+        // whole frozen span and compare it against anchors stamped pre-freeze, while the peers' frames sat
+        // unread in this node's own receive buffer — evicting every live peer in one cycle, which at
+        // n >= 3 is a self-inflicted total loss of quorum. Consuming first means those frames are OBSERVED
+        // in the window the sample closes, so the v1.17 re-anchor rule fires and the deadline goes on
+        // measuring the PEER's silence. Crediting an arrival consumed in this cycle to the window this
+        // cycle's sample closed can only DELAY a timeout by at most one window — the conservative
+        // direction, and the same one the client's cached-clock duty already takes.
+        self.link_progress_cycle();
+        work
     }
 
     /// Whether the CLIENT connection has failed closed (the signal [`run`](LeaderNode::run) exits on).
@@ -338,7 +380,12 @@ impl<A: Authenticator, C: Clock> LeaderNode<A, C> {
         self.positions.clear();
         self.positions.push(append);
         for link in &self.links {
-            if !link.is_closed() {
+            // Two reasons a member's position leaves the bag, and they are DIFFERENT facts: the link
+            // FAILED CLOSED (EOF / malformed / refused JOIN — permanent), or no control frame has ARRIVED
+            // from it for `LINK_PROGRESS_TIMEOUT` (L5.1 AC3 — revocable the moment its frames resume). A
+            // member that is merely THROTTLED is neither: it heartbeats at its stale position and stays,
+            // because excluding it at n >= 3 is a self-inflicted majority loss.
+            if !link.is_closed() && !link.is_progress_stalled() {
                 self.positions.push(link.follower_durable());
             }
         }
@@ -350,6 +397,30 @@ impl<A: Authenticator, C: Clock> LeaderNode<A, C> {
             // watermark, then stay quiet until the watermark has moved on (`ConsensusModuleAgent.java:2853`).
             self.last_backtrack_commit = self.commit;
             self.quorum_backtracks += 1;
+        }
+    }
+
+    /// Advance the per-link PROGRESS deadlines (L5.1 AC3/AC4) — but only on a cycle whose clock sample
+    /// CLOSED a window, which is the only moment a cached-clock deadline may be evaluated at all.
+    ///
+    /// The cost on every other cycle is one `u64` load and one compare, and the cost on a sampling cycle
+    /// is one compare per configured link. **Zero clock reads either way**: the reading comes from the
+    /// session liveness duty's existing cadence, which is what lets this slice REUSE the `session-tcp-rt`
+    /// / `session-tcp-repl-rt` curves instead of paying to re-record them (a baseline reused over a
+    /// changed hot path is a fabricated number). The oracle is
+    /// `conclave-core/tests/l51_reanchor.rs::the_per_link_progress_timeout_adds_no_clock_read_to_the_client_command_path`.
+    ///
+    /// Keying on the SAMPLE COUNT rather than on the reading is deliberate: a node whose clock has not
+    /// moved (a manual clock, a stopped VM) still closes windows, and a duty that keyed on the reading
+    /// would silently stop evaluating deadlines exactly when time appears to stand still.
+    fn link_progress_cycle(&mut self) {
+        let epoch = self.session.clock_epoch();
+        if epoch.samples == self.last_clock_samples {
+            return; // the window is still open — nothing to decide
+        }
+        self.last_clock_samples = epoch.samples;
+        for link in self.links.iter_mut() {
+            link.close_progress_window(epoch.nanos, LINK_PROGRESS_TIMEOUT_NANOS);
         }
     }
 

@@ -35,17 +35,38 @@
 //! frontier ([`Follower::received_position`]), DISTINCT from the complete-frame frontier it applies + acks
 //! ([`Follower::acked_position`]), and applies only frames WHOLLY within the received frontier
 //! ([`Log::poll_apply`] with `limit = received`). A wholly-received but MALFORMED frame is fail-closed
-//! (close-and-rejoin), NEVER a skip (a skip silently forks byte-identity, §9). The follower reads NO clock
-//! (its state is a pure function of the bytes).
+//! (close-and-rejoin), NEVER a skip (a skip silently forks byte-identity, §9). The [`Follower`] STATE
+//! MACHINE reads NO clock (its state is a pure function of the bytes) — still true at L5.1, which gives
+//! the RUNTIME around it ([`FollowerNode`]) a clock and the state machine none.
+//!
+//! # L5.1 — leadership liveness: an ARRIVAL observation, a heartbeat arm, a per-link deadline
+//!
+//! L4 shipped no heartbeat: a dead follower was TCP EOF, and nothing consumed leader-side liveness. L5.0
+//! made `follower_durable` a PRODUCT input (the quorum bag), and its security fix made
+//! [`FollowerLink::ack_poll`]'s work count follow the STATE CHANGE — which collapsed *"the peer
+//! heartbeated at a stale position"* and *"the peer sent nothing"* into the same `0`. L5.1 repairs that
+//! collapse and closes the loop, in three pieces:
+//!
+//!  * [`FollowerLink::frames_arrived`] — the ARRIVAL observation, BUILT rather than inferred (AC1).
+//!  * [`FollowerNode`]'s heartbeat arm — with no advance for
+//!    [`HEARTBEAT_INTERVAL`](crate::liveness::HEARTBEAT_INTERVAL), re-send the latest boundary, so a
+//!    live-but-throttled member keeps proving it exists (AC2). This is the follower's FIRST clock:
+//!    injected, and read only on the [`CLOCK_REFRESH_CYCLES`](crate::liveness::CLOCK_REFRESH_CYCLES)
+//!    cadence.
+//!  * [`FollowerLink::close_progress_window`] — the leader's per-link progress deadline, keyed on the
+//!    ARRIVAL and re-anchored by the v1.17 rule, so it measures the PEER's silence and never the
+//!    DETECTOR's own unavailability (AC3/AC4). Its consumer is [`crate::repl_node::LeaderNode`].
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::clock::{Clock, SystemClock};
 use crate::command::{STATE_SERIALIZED_LEN, State};
 use crate::frame::{self, FRAME_ALIGNMENT, FRAME_HEADER_LEN, FRAME_VERSION, align_up};
 use crate::framing::{FrameReader, FrameRing, FrameWriter, PollOutcome};
 use crate::idle::IdleStrategy;
+use crate::liveness::{CLOCK_REFRESH_CYCLES, HEARTBEAT_INTERVAL_NANOS};
 use crate::log::{ApplyPoll, Log, Position};
 
 /// Wire typ: `REPL_JOIN` (follower→leader) — the replication handshake, `{term, position}` (design §D20).
@@ -510,7 +531,23 @@ impl Follower {
 /// `validated_boundary` (the O(1)-amortized ack-boundary cursor). It reads the follower's `REPL_JOIN`
 /// handshake (validated against the log), streams
 /// `[follower_sent, min(append_position, follower_sent + MAX_REPL_BURST))` per cycle, and consumes
-/// `REPL_ACK`s. NO clock, no lock/CAS (single-writer `&mut`).
+/// `REPL_ACK`s. No lock/CAS (single-writer `&mut`).
+///
+/// It READS no clock, at L5.1 as at L4: the link records that a frame ARRIVED
+/// ([`frames_arrived`](FollowerLink::frames_arrived)) and the LEADER — which already owns an injected
+/// [`Clock`] — hands it a CACHED reading once per closed window
+/// ([`close_progress_window`](FollowerLink::close_progress_window)). So the link's behaviour stays a pure
+/// function of the bytes plus one number it is given, and the timeout costs the duty cycle no syscall.
+///
+/// # DISCLOSED: L5.1's four fields took this struct past one cache line (64 → 88 bytes)
+///
+/// Measured, not estimated — `size_of` at HEAD and on this tree: **64 → 88 bytes**, alignment 8. So a link
+/// no longer fits one 64-byte line and `closed` now sits on the second. **Immaterial at the shipped n=1**
+/// (one link, single-writer `&mut`, no sharing and no contention — nothing here is read by another core),
+/// and it is disclosed rather than fixed because the alternative is packing decisions with no measured
+/// need behind them. It is recorded because the REUSED `repl-ack-rt` / `session-tcp-repl-rt` curves were
+/// recorded at 64 bytes, and because the arithmetic changes when L7 gives a leader many links to walk per
+/// cycle: that is the rung where a layout question earns a measurement.
 pub struct FollowerLink {
     /// The non-blocking follower connection: leader→follower carries raw log bytes, follower→leader carries
     /// control frames (JOIN then ACKs).
@@ -570,6 +607,35 @@ pub struct FollowerLink {
     ctl_buf: [u8; REPL_CONTROL_FRAME_LEN],
     /// Buffered bytes of the in-progress inbound control frame (`0..REPL_CONTROL_FRAME_LEN`).
     ctl_len: usize,
+    /// ★ THE L5.1 ARRIVAL OBSERVATION (SPEC §10 L5.1-AC1) — how many COMPLETE control frames have arrived
+    /// from this follower and been consumed, JOIN or ACK, advancing or NOT. ★
+    ///
+    /// It exists because L5.0's security fix COLLAPSED two facts: since [`ack_poll`](FollowerLink::ack_poll)'s
+    /// work count follows the STATE CHANGE (`advanced as usize`), *"the peer heartbeated at a stale
+    /// position"* and *"the peer sent nothing at all"* both report `0`. The first is a live-but-throttled
+    /// member that MUST stay in the quorum bag; the second is a candidate for exclusion. `absent` is not
+    /// `0` (rule 5), so the observation is BUILT here rather than inferred from a count that cannot carry
+    /// it — and it is deliberately a SEPARATE field from the work count, never a restoration of it.
+    arrivals: u64,
+    /// `arrivals` as it stood when the previous clock window CLOSED. `arrivals != arrivals_at_window` IS
+    /// the v1.17 RE-ANCHOR condition, per LINK (the client's analogue is
+    /// `SessionLiveness::client_frame_since_sample`).
+    ///
+    /// It is derived from the SAME counter [`frames_arrived`](FollowerLink::frames_arrived) publishes,
+    /// deliberately: a second parallel flag would be a duplicate of the rung's root fact that could drift
+    /// from it, and would leave the published observation with no production consumer. The arrival path
+    /// therefore carries ONE increment and nothing else — no clock read, no syscall, no allocation, no
+    /// lock/CAS.
+    arrivals_at_window: u64,
+    /// The cached clock reading this link's progress deadline is measured from. Seeded at the leader's
+    /// construction sample ([`seed_progress_anchor`](FollowerLink::seed_progress_anchor)) and re-anchored
+    /// by every closed window in which a frame ARRIVED — never by a clock this link reads itself.
+    progress_anchor_nanos: u64,
+    /// Whether no control frame has arrived from this follower for `LINK_PROGRESS_TIMEOUT`, so its
+    /// position is EXCLUDED from the quorum bag ([`is_progress_stalled`](FollowerLink::is_progress_stalled)).
+    /// REVOCABLE, unlike `closed`: the next arriving frame re-anchors the deadline and returns this link
+    /// to the bag at the following sample.
+    progress_stalled: bool,
     /// Set once the follower connection failed closed (EOF, a malformed control frame, or a refused JOIN);
     /// the node stops driving this link, and the client CONNECTION is never impaired by it (D17 — it bends,
     /// it does not break). What a close DOES affect from L5.0 on is COMMIT: this link is excluded from the
@@ -600,6 +666,10 @@ impl FollowerLink {
             validated_boundary: 0,
             ctl_buf: [0u8; REPL_CONTROL_FRAME_LEN],
             ctl_len: 0,
+            arrivals: 0,
+            arrivals_at_window: 0,
+            progress_anchor_nanos: 0,
+            progress_stalled: false,
             closed: false,
         }
     }
@@ -672,6 +742,23 @@ impl FollowerLink {
         }
         let frame = self.ctl_buf; // a full 24-byte control frame (Copy array)
         self.ctl_len = 0;
+        // ★ THE ARRIVAL OBSERVATION (L5.1 AC1), recorded HERE — where a COMPLETE frame is taken off the
+        // wire — and NOT where one is validated or where it advances something. ★ One increment is the
+        // whole mechanism: the leader's progress deadline keys on THIS counter moving
+        // (`close_progress_window`), so the fact `frames_arrived` publishes and the fact the timeout
+        // decides on are the same field and cannot drift apart.
+        //
+        // WHY the last byte and not the read: a peer dribbling bytes produces real successful `read`s
+        // forever without ever completing a frame, so an observation keyed on reads (or on bytes, or on
+        // "the socket had something") would hand any peer an unreclaimable seat in the quorum bag for one
+        // byte per progress timeout. `ctl_len` accumulates one frame across partial reads BY DESIGN, so
+        // the completion of that accumulation is the honest event.
+        //
+        // WHY before the JOIN/ACK validation below: a MALFORMED frame, a refused JOIN and an out-of-
+        // contract ack all fail the link CLOSED on the very next lines, and a closed link is excluded from
+        // the quorum bag regardless — so counting the arrival first cannot buy a peer a seat, and it keeps
+        // this the single site where "a frame arrived" is decided.
+        self.arrivals += 1;
         if !self.joined {
             // The handshake: decode + validate the JOIN, set the start cursor, or close fail-closed.
             let (term, position) = match decode_repl_join(&frame) {
@@ -808,6 +895,96 @@ impl FollowerLink {
         self.follower_durable
     }
 
+    /// ★ THE L5.1 ARRIVAL OBSERVATION (SPEC §10 L5.1-AC1). ★ How many COMPLETE control frames have
+    /// ARRIVED from this follower and been consumed since construction — `REPL_JOIN` or `REPL_ACK`,
+    /// ADVANCING or NOT. Monotone non-decreasing.
+    ///
+    /// **Distinct from [`ack_poll`](FollowerLink::ack_poll)'s work count BY CONSTRUCTION:** the work count
+    /// follows the STATE CHANGE (that is L5.0's security fix, and it must stay), this follows the ARRIVAL.
+    /// It is what lets a leader tell *"the peer heartbeated at a stale position"* — a live-but-throttled
+    /// member that MUST stay in the quorum bag — from *"the peer sent nothing at all"*, both of which
+    /// report `0` work since L5.0. A partially delivered frame is NOT an arrival: this moves only when a
+    /// frame's last byte lands.
+    ///
+    /// It publishes the very FIELD the mechanism decides on — not a summary derived from it:
+    /// [`close_progress_window`](FollowerLink::close_progress_window) reads `self.arrivals`, this reads
+    /// `self.arrivals`, and one field with two readers cannot disagree with itself. *(Stated precisely
+    /// because the earlier wording claimed the exclusion path calls this GETTER, which it does not: the
+    /// getter's own callers are the AC1 oracles. The no-drift property comes from the shared field, not
+    /// from a call.)*
+    ///
+    /// It reads NO clock — the link stays clock-free (D21), and the LEADER, which already owns an injected
+    /// [`crate::clock::Clock`], stamps the deadline.
+    pub fn frames_arrived(&self) -> u64 {
+        self.arrivals
+    }
+
+    /// Seed this link's progress deadline anchor to the node's cached clock reading at LEADER
+    /// construction (L5.1) — the peer analogue of `SessionLiveness`'s construction seed, and the reason a
+    /// link built and JOINed seconds BEFORE its leader (the bench leader child's rendezvous) is not
+    /// instantly stalled by time that passed before the leader began serving.
+    pub(crate) fn seed_progress_anchor(&mut self, cached_nanos: u64) {
+        self.progress_anchor_nanos = cached_nanos;
+    }
+
+    /// Discharge this link's PROGRESS deadline for one CLOSED clock window (SPEC §10 L5.1-AC3/AC4).
+    ///
+    /// Called by [`crate::repl_node::LeaderNode`] once per closed window — never per cycle and never with
+    /// a fresh clock read: `cached_nanos` is the node's CACHED reading, so the whole timeout costs the
+    /// duty cycle nothing but the compare below.
+    ///
+    /// ★ THE v1.17 RE-ANCHOR RULE, GENERALIZED FROM THE CLIENT'S SESSION TO A PEER DEADLINE. ★ If
+    /// [`frames_arrived`](FollowerLink::frames_arrived) MOVED in the window this sample closes — the AC1
+    /// observation, and the only fact that can tell a throttled member from a dead one — the deadline is
+    /// re-anchored to the FRESH reading. Without it, a leader that was itself off-CPU — a SIGSTOP, a KVM pause / live
+    /// migration, the k8s freezer cgroup, extreme vCPU steal — resumes holding an anchor stamped in the
+    /// PRE-freeze epoch, compares it against a cache that leapt by the whole frozen span, and declares
+    /// every live peer dead in one cycle while holding their frames in its own receive buffer. That is the
+    /// detector measuring its OWN unavailability, and at n ≥ 3 it is a self-inflicted total loss of
+    /// quorum.
+    ///
+    /// ★ AND THE RE-ANCHOR MUST NOT BECOME IMMUNITY. ★ The discriminator is whether a frame ARRIVED —
+    /// never "was this link ever alive" and never "has the clock leapt". A window with no arrival is NOT
+    /// re-anchored, so a genuinely silent peer still leaves the bag; a fix that re-anchored
+    /// unconditionally, or suspended the timeout after a leap, would trade a false eviction for a worse
+    /// false RETENTION (a frozen in-memory ack counting toward NEW commits forever).
+    ///
+    /// The exclusion is REVOCABLE and is NOT a close: the socket stays open and keeps being streamed to,
+    /// so a member whose frames resume is re-anchored and back in the bag at the next sample.
+    ///
+    /// ★ **THE ANCHOR MUST BE STAMPED FROM THE READING THAT CLOSES THE WINDOW, NOT FROM THE ONE THAT WAS
+    /// CACHED WHILE IT WAS OPEN — AND NO COMMITTED TEST COVERS THAT.** ★ `progress_anchor_nanos` has
+    /// exactly two writers (this line and [`seed_progress_anchor`](FollowerLink::seed_progress_anchor)),
+    /// both taking a reading the leader hands in, which is why the L3.1b epoch straddle has no second
+    /// clock to straddle here. **That is a property of the ONE assignment above, not an impossibility:**
+    /// stamping `cached_nanos` as it stood while the window was open re-creates the v1.17 defect exactly,
+    /// and the Step-4 process seat demonstrated it evicting a live peer on this suite's own rig while the
+    /// whole committed suite stayed green. An arm for it is OWED — do not read the suite's silence here as
+    /// coverage.
+    pub(crate) fn close_progress_window(&mut self, cached_nanos: u64, timeout_nanos: u64) {
+        if self.closed {
+            return; // already excluded, and for a reason a deadline cannot revoke
+        }
+        if self.arrivals != self.arrivals_at_window {
+            self.arrivals_at_window = self.arrivals;
+            self.progress_anchor_nanos = cached_nanos;
+            self.progress_stalled = false;
+            return;
+        }
+        if cached_nanos.saturating_sub(self.progress_anchor_nanos) >= timeout_nanos {
+            self.progress_stalled = true;
+        }
+    }
+
+    /// Whether NO control frame has arrived from this follower for `LINK_PROGRESS_TIMEOUT`, so its
+    /// position must be EXCLUDED from the quorum bag ([`crate::repl_node::LeaderNode`]): a frozen
+    /// in-memory ack dies with its process, so a member that has stopped sending frames must stop counting
+    /// toward NEW commits. A live-but-THROTTLED member — one still heartbeating at a stale position — is
+    /// never this, which is the half of the rung that can actually hurt a cluster.
+    pub(crate) fn is_progress_stalled(&self) -> bool {
+        self.progress_stalled
+    }
+
     /// Whether the follower's `REPL_JOIN` handshake has been received + validated, so streaming has
     /// begun. An OBSERVATION handle: nothing on the client path reads it — a leader ACCEPTS and APPENDS
     /// its client's commands with or without a joined follower (D17). From L5.0 on it does not ANSWER
@@ -833,12 +1010,36 @@ impl FollowerLink {
 
 // ─── The follower runtime: the follower node's duty loop over one leader connection (design §D20) ────────
 
-/// The FOLLOWER node runtime (design §D20): connects to a leader, sends the `REPL_JOIN` handshake, then on
-/// each cycle READS leader log bytes into its [`Follower`] and WRITES a `REPL_ACK` for the latest boundary
-/// it advanced to (at most one ack per cycle, naturally coalescing). One thread, non-blocking duties, no
-/// lock/CAS. Clock-free on the replication path (no heartbeat ack at L4 — a dead follower is TCP EOF, and
-/// nothing consumes leader-side liveness yet; heartbeat acks arrive at L5 with leadership liveness).
-pub struct FollowerNode {
+/// The FOLLOWER node runtime (design §D20; L5.1's heartbeat arm): connects to a leader, sends the
+/// `REPL_JOIN` handshake, then on each cycle READS leader log bytes into its [`Follower`] and WRITES a
+/// `REPL_ACK` — on ADVANCE, or, with no advance for
+/// [`HEARTBEAT_INTERVAL`](crate::liveness::HEARTBEAT_INTERVAL), a re-send of its latest boundary (Aeron's
+/// on-advance-OR-heartbeat shape). At most one ack per cycle, naturally coalescing. One thread,
+/// non-blocking duties, no lock/CAS.
+///
+/// # The follower's FIRST clock (L5.1), and the exact line it may not cross
+///
+/// L4 shipped this runtime clock-free — *"a dead follower is TCP EOF"* — because nothing consumed
+/// leader-side liveness. L5.1's leader-side progress timeout consumes it, so the heartbeat arm exists and
+/// it needs a clock. The clock is INJECTED ([`with_clock`](FollowerNode::with_clock)) and is read on the
+/// SAME bounded [`CLOCK_REFRESH_CYCLES`] cadence the client-facing node uses: **never per received frame
+/// and never per applied frame**, so the REUSED `repl-ack-rt` curve — recorded against a follower that
+/// read no clock at all — is not being spent on a changed hot path. The structural oracle is
+/// `conclave-core/tests/l51_heartbeat_arm.rs::the_followers_new_clock_costs_its_receive_path_no_per_frame_clock_read`.
+///
+/// The [`Follower`] state machine it drives is STILL clock-free (D21): the clock never touches receive,
+/// apply, or the acked frontier, so replicated state stays a pure function of the bytes.
+///
+/// # Why the clock parameter carries a DEFAULT
+///
+/// `C = SystemClock` is what a follower runs unless a caller says otherwise, so naming it is noise at
+/// every site that wants the product's own clock — and, decisively, a bare `FollowerNode` in TYPE position
+/// keeps resolving. That matters beyond taste: the L4.1 D21 oracle
+/// `conclave-core/tests/replication_ack_frontier_is_the_applied_frontier.rs` is a REGISTERED must-survive
+/// guard that names this type in a helper signature, and editing a registered guard to accommodate new
+/// code is a finding even when the edit is only a type annotation. The default means the L5.1 surface
+/// costs that guard **zero lines**.
+pub struct FollowerNode<C: Clock = SystemClock> {
     /// The non-blocking connection to the leader (leader→follower log bytes, follower→leader acks).
     stream: TcpStream,
     /// The receive + apply state machine (design §D21). The socket reads DIRECTLY into its log region
@@ -848,8 +1049,24 @@ pub struct FollowerNode {
     ack_buf: [u8; REPL_CONTROL_FRAME_LEN],
     /// The flush cursor into `ack_buf`; `== REPL_CONTROL_FRAME_LEN` means "no ack pending" (fully sent).
     ack_send_start: usize,
+    /// Whether the pending ack was framed by the HEARTBEAT arm rather than by an advance — so the write
+    /// that flushes it reports ZERO work (see [`ack_poll`](FollowerNode::ack_poll)).
+    pending_ack_is_heartbeat: bool,
     /// The last boundary an ACK was FRAMED for — a new ack is framed only when `acked_position` exceeds it.
     last_acked_sent: Position,
+    /// The injected monotonic clock (L5.1), read ONLY by the cadence sample in
+    /// [`service_cycle`](FollowerNode::service_cycle) — never by the receive/apply duties.
+    clock: C,
+    /// The most recently sampled reading. The heartbeat arm compares THIS (a free field load), never the
+    /// real clock — the L3.1b cached-clock discipline, on the follower.
+    cached_nanos: u64,
+    /// Duty cycles since the last real-clock sample; a sample fires (and this resets) at
+    /// [`CLOCK_REFRESH_CYCLES`].
+    cycles_since_sample: u64,
+    /// The cached reading at which the last ACK — of either kind — was framed. The heartbeat arm fires
+    /// when `cached_nanos - last_beat_nanos >= HEARTBEAT_INTERVAL`, so an ADVANCE resets the interval
+    /// exactly as a heartbeat does ("with no advance for `I`, re-send").
+    last_beat_nanos: u64,
     /// How the follower's duty loop waits when there is no work (D13). **FIXED at
     /// `IdleStrategy::backoff()`** — there is no `with_idle`, and that is the point rather than an
     /// omission: a caller that must vary the regime owns the loop via
@@ -862,24 +1079,48 @@ pub struct FollowerNode {
     closed: bool,
 }
 
-impl FollowerNode {
+impl FollowerNode<SystemClock> {
     /// Connect the follower to a leader `stream` and send the `REPL_JOIN {term: 0, position: 0}` handshake
     /// (a fresh follower streams from the start), then set the stream NON-BLOCKING. `capacity` sizes the
     /// follower's log region (the receive buffer, pre-sized to the workload — bounded memory, D17).
     ///
+    /// The PRODUCTION composition: it runs the monotonic [`SystemClock`] for L5.1's heartbeat arm. A
+    /// caller that owns time — every test in this repo, and any harness whose schedule must be
+    /// deterministic — uses [`with_clock`](FollowerNode::with_clock) instead.
+    ///
     /// # Errors
     /// Returns the socket error if the handshake write or the non-blocking switch fails.
-    pub fn new(mut stream: TcpStream, capacity: usize) -> std::io::Result<FollowerNode> {
+    pub fn new(stream: TcpStream, capacity: usize) -> std::io::Result<FollowerNode<SystemClock>> {
+        FollowerNode::with_clock(stream, capacity, SystemClock::new())
+    }
+}
+
+impl<C: Clock> FollowerNode<C> {
+    /// The same composition as [`new`](FollowerNode::new) over an INJECTED `clock` (L5.1) — the seam the
+    /// heartbeat arm's oracles drive, so no wall-clock enters an assertion and a 30-minute freeze costs no
+    /// wall-clock time. The clock is read ONCE here (seeding the cache and the heartbeat anchor, so time
+    /// that passed before this follower existed is not counted against its first interval) and thereafter
+    /// only on the [`CLOCK_REFRESH_CYCLES`] cadence.
+    ///
+    /// # Errors
+    /// Returns the socket error if the handshake write or the non-blocking switch fails.
+    pub fn with_clock(mut stream: TcpStream, capacity: usize, clock: C) -> std::io::Result<FollowerNode<C>> {
         // Send the fixed 24-byte handshake BLOCKING (setup, never the measured path), THEN go non-blocking.
         stream.set_nodelay(true)?;
         stream.write_all(&encode_repl_join(0, 0))?;
         stream.set_nonblocking(true)?;
+        let seed = clock.now_nanos();
         Ok(FollowerNode {
             stream,
             follower: Follower::with_capacity(capacity),
             ack_buf: [0u8; REPL_CONTROL_FRAME_LEN],
             ack_send_start: REPL_CONTROL_FRAME_LEN, // nothing pending
+            pending_ack_is_heartbeat: false,
             last_acked_sent: 0,
+            clock,
+            cached_nanos: seed,
+            cycles_since_sample: 0,
+            last_beat_nanos: seed,
             idle: IdleStrategy::backoff(),
             closed: false,
         })
@@ -887,7 +1128,9 @@ impl FollowerNode {
 
     /// Run the follower duty loop until `stop` is set (Acquire) OR the connection fails closed (EOF, a
     /// socket error, or a follower fail-closed): each cycle READs leader bytes into the [`Follower`] and
-    /// WRITEs at most one ACK, then idles by the work count. Reads no clock on the replication path.
+    /// WRITEs at most one ACK, then idles by the work count. The only clock read is the
+    /// [`CLOCK_REFRESH_CYCLES`] cadence sample inside [`service_cycle`](FollowerNode::service_cycle);
+    /// receive and apply read none.
     pub fn run(&mut self, stop: &AtomicBool) {
         loop {
             let work = self.service_cycle();
@@ -911,10 +1154,30 @@ impl FollowerNode {
     /// kernel-woken, so a peer that instead parks on an arrival-blind backoff ladder (up to 1 ms) would
     /// add that park to the very percentiles the D4 diff gates — an unfloored second variable under a
     /// one-variable label. A caller that owns the loop injects its own [`crate::idle::IdleStrategy`] and
-    /// its own bound. Reads no clock (the follower stays clock-free on the replication path); a caller
-    /// that wants a time bound owns that clock, off this path.
+    /// its own bound. A caller that wants its OWN time bound still owns that clock, off this path — the
+    /// injected clock here serves the heartbeat arm and nothing else.
+    ///
+    /// ★ IT IS ALSO WHERE THE CLOCK CADENCE TICKS, and that is the whole of L5.1's cost on the follower.
+    /// ★ Once per [`CLOCK_REFRESH_CYCLES`] iterations the real clock is sampled into the cache; every
+    /// other iteration reads a `u64` field. The receive and ack duties themselves are unchanged, and a
+    /// caller driving [`receive_poll`](FollowerNode::receive_poll) / [`ack_poll`](FollowerNode::ack_poll)
+    /// directly gets exactly the L4 behaviour, cache frozen at the construction reading.
     pub fn service_cycle(&mut self) -> usize {
+        self.sample_clock_on_cadence();
         self.receive_poll() + self.ack_poll()
+    }
+
+    /// Refresh the cached reading at most once per [`CLOCK_REFRESH_CYCLES`] duty cycles — the L3.1b
+    /// cached-clock rule (`crate::liveness`), applied to the follower's first clock. The heartbeat arm
+    /// therefore resolves time to one cadence window, which is the SAME resolution the leader's progress
+    /// timeout has, and is why [`HEARTBEAT_INTERVAL`](crate::liveness::HEARTBEAT_INTERVAL) is derived
+    /// against that window rather than chosen.
+    fn sample_clock_on_cadence(&mut self) {
+        self.cycles_since_sample += 1;
+        if self.cycles_since_sample >= CLOCK_REFRESH_CYCLES {
+            self.cached_nanos = self.clock.now_nanos();
+            self.cycles_since_sample = 0;
+        }
     }
 
     /// The RECEIVE duty: read available leader bytes DIRECTLY into the follower's log region (the TRUE
@@ -939,22 +1202,64 @@ impl FollowerNode {
     }
 
     /// The ACK duty (at most one per cycle): frame a NEW `REPL_ACK` for the latest boundary ONLY when the
-    /// previous ack is fully flushed AND [`Follower::acked_position`] has advanced (bounded + naturally
-    /// coalescing — Aeron on-advance cadence, never per-entry), then non-blocking `write` as much as the
-    /// socket accepts (a partial write retains the tail, retried next cycle). Returns `1` if a byte was
-    /// written this cycle, `0` otherwise.
+    /// previous ack is fully flushed AND either [`Follower::acked_position`] has ADVANCED (bounded +
+    /// naturally coalescing — Aeron on-advance cadence, never per-entry) OR — L5.1's HEARTBEAT arm —
+    /// [`HEARTBEAT_INTERVAL`](crate::liveness::HEARTBEAT_INTERVAL) has elapsed on the cached clock with no
+    /// advance, in which case the LATEST boundary is re-sent unchanged. Then non-blocking `write` as much
+    /// as the socket accepts (a partial write retains the tail, retried next cycle).
+    ///
+    /// # The heartbeat is on-advance-OR-interval, and BOTH halves are load-bearing
+    ///
+    /// Dropping the on-advance half would put a whole interval inside every client round trip (the
+    /// leader's commit waits on exactly this frame). Gating the heartbeat on *"there is a boundary to
+    /// re-send"* (`acked > 0`, or "an ack has been sent before") would leave a QUIET cluster — no client
+    /// traffic, which is most clusters most of the time — completely silent, and the leader's per-link
+    /// progress timeout would then fire on every member at once. Position 0 is a legitimate frame boundary
+    /// the leader accepts, so there is nothing to special-case: the heartbeat simply must not be
+    /// conditional on progress.
+    ///
+    /// # DISCLOSED: this function got ~13 instructions longer, and the obvious fix is NOT worth taking
+    ///
+    /// Making [`FollowerNode`] generic shifted the inlining budget here, so the `encode_repl_ack` call and
+    /// a 24-byte stack round-trip that HEAD constant-folded now survive — **an inlining-budget shift, not a
+    /// source pessimization**. Priced by the Step-4.5 drift seat against `repl-ack-rt`'s own recorded
+    /// figures: **~+13 instructions ≈ 4 ns against a 26 224 ns measured min — 0.007–0.015%, about 1/4500 of
+    /// that artifact's own box-to-box spread.** The seat then BUILT the obvious fix (encode through a
+    /// borrow directly into `self.ack_buf`) and measured it **net ≈ zero**.
+    ///
+    /// It is recorded here so the next reader does not rediscover it as a regression and pay for a change
+    /// that buys nothing — the reuse of `repl-ack-rt` rests on this being under the artifact's noise, which
+    /// is a measured statement rather than a hope.
+    ///
+    /// ★ RETURNS `1` ONLY FOR FORWARD PROGRESS — an ADVANCE ack being flushed. A HEARTBEAT flush reports
+    /// `0`. ★ The count feeds `idle.idle(work)`, and a self-timed frame is not evidence that this duty
+    /// loop is keeping up with anything: counting it would reset the D13 ladder once per interval forever,
+    /// on a link where nothing is happening. It would also silently disarm a REAL guard — the bench box-B
+    /// peer fails a connection CLOSED when NEITHER duty does work for its idle deadline
+    /// (`bench/src/probes/repl.rs`), which is what stops a wedged or half-open leader connection from
+    /// holding that peer open until TCP keepalive notices ~2 h later. A heartbeat counted as work re-arms
+    /// that deadline every interval and the guard can never fire again. This is the same rule
+    /// [`FollowerLink::ack_poll`] applies on the leader side, pointed the other way.
     pub fn ack_poll(&mut self) -> usize {
         if self.closed {
             return 0;
         }
         if self.ack_send_start >= REPL_CONTROL_FRAME_LEN {
             let acked = self.follower.acked_position();
-            if acked <= self.last_acked_sent {
-                return 0; // no new boundary to ack
+            let advanced = acked > self.last_acked_sent;
+            // The cached reading only — no clock read on this duty (the REUSED `repl-ack-rt` curve was
+            // recorded against a follower that read none at all).
+            let interval_elapsed = self.cached_nanos.saturating_sub(self.last_beat_nanos) >= HEARTBEAT_INTERVAL_NANOS;
+            if !advanced && !interval_elapsed {
+                return 0; // no new boundary to ack, and the interval has not elapsed
             }
             self.ack_buf = encode_repl_ack(0, acked);
             self.ack_send_start = 0;
+            self.pending_ack_is_heartbeat = !advanced;
             self.last_acked_sent = acked;
+            // An ADVANCE resets the interval exactly as a heartbeat does: the contract is "with no advance
+            // for `I`, re-send", so any frame this follower puts on the wire restarts the countdown.
+            self.last_beat_nanos = self.cached_nanos;
         }
         match self.stream.write(&self.ack_buf[self.ack_send_start..]) {
             Ok(0) => {
@@ -963,7 +1268,7 @@ impl FollowerNode {
             }
             Ok(written) => {
                 self.ack_send_start += written;
-                1
+                usize::from(!self.pending_ack_is_heartbeat)
             }
             Err(ref error) if error.kind() == ErrorKind::WouldBlock => 0, // retain the tail
             Err(_) => {
